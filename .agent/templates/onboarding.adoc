@@ -1,6 +1,6 @@
 :proj: {project}
 
-[[agent-onboarding]]
+[[agent-onboarding-template]]
 = Agent Onboarding Protocol
 
 [IMPORTANT]
