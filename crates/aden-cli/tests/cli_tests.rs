@@ -256,6 +256,7 @@ fn top_level_help_is_focused_but_hidden_commands_remain_callable() {
         "new",
         "gen",
         "check",
+        #[cfg(feature = "view")]
         "view",
         "doctor",
         "store",
@@ -281,6 +282,7 @@ fn top_level_help_is_focused_but_hidden_commands_remain_callable() {
         "watch",
         "suggest",
         "diagnose",
+        #[cfg(feature = "view")]
         "timeline",
         "lint",
         "test",

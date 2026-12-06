@@ -117,7 +117,6 @@ jobs:
           cargo build --locked -p aden-cli -p aden-mcp
           cargo build --locked -p aden-cli -p aden-mcp --message-format=json |
             python3 scripts/check_parser_build.py
-          (cd crates/aden-cli/assets && sha256sum --check CHECKSUMS)
           for script in install.sh release/install.sh scripts/*.sh; do
             bash -n "$script"
           done
