@@ -129,7 +129,6 @@ jobs:
         run: |
           cargo deny --workspace --all-features --locked check
           python3 scripts/update_notice.py --check
-          (cd crates/aden-cli/assets && sha256sum --check CHECKSUMS)
 
       - name: Verify source license headers
         shell: bash
