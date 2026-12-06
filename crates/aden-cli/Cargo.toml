@@ -45,7 +45,7 @@ serde_json = "1.0"
 tempfile = "3"
 
 [features]
-default = ["watch", "view"]
+default = ["watch"]
 watch = ["notify", "ctrlc"]
 # Network fallback for `aden licenses --full` (crates.io / npm / PyPI / deps.dev).
 # Off by default — the offline lockfile/registry table works without it. Opt in
@@ -65,7 +65,7 @@ dense = ["aden-index/dense"]
 # scripts/fetch-bge-model.sh). Pulls ureq only when enabled; offline/air-gapped
 # users place the model files by hand instead.
 model-fetch = ["dep:ureq", "dep:sha2"]
-# Browser graph viewer (`aden view`). ON by default (in `default`); disable with
-# `--no-default-features`. Embeds the vendored, pinned force-graph UMD bundle (MIT)
-# into the binary; no extra crates, no runtime network. See assets/CHECKSUMS.
+# Browser graph viewer (`aden view` and `aden timeline`). OFF by default so
+# shipped binaries stay lean; opt in with `--features view`. Embeds the
+# standalone offline relationship browser (~39 KB HTML/JS, zero third-party JS).
 view = []

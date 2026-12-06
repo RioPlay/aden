@@ -66,7 +66,7 @@ jobs:
       - name: Viewer behavior and security regressions
         run: |
           node --version
-          node --test scripts/test_viewer.cjs scripts/test_simple_viewer.cjs
+          node --test scripts/test_simple_viewer.cjs
 
       - name: Detect editor extension changes
         id: vscode_changes
