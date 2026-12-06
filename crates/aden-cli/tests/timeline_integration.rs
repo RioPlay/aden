@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Integration test for `aden timeline` — builds a two-commit git repo,
 //! runs the binary, and asserts the HTML output contains both versions.
+#![cfg(feature = "view")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
