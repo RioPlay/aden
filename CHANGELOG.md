@@ -9,6 +9,13 @@ All notable changes to aden are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Breaking / Migration Notes
+
+- **Browser viewer moved behind opt-in `--features view` (`aden-cli`)** — Default builds no longer include `aden view` or `aden timeline` (saving ~1.87 MB of embedded HTML/JS in shipped binaries). Users who want the standalone offline browser viewer can build with `cargo build --features view` (`aden viz` Mermaid/DOT/JSON remains in core).
+- **SQLite WAL store format (`aden-store`)** — Replaces the legacy `fjall` store backend with SQLite WAL (`ADNS\x01`). Existing `v0.4.x` derived stores automatically rebuild on the next `aden gen` / read refresh (ADR-009) without touching source files or git-tracked overlays.
+
 ### Added
 
 - **MCP budget enforcement & `--exclude-tests` parity (`aden-cli`, `aden-mcp`)** — Added `aden query --exclude-tests` with MCP parity, exposed `grep` `limit` on the Essential MCP surface, and enforced serialized hard-cap receipts (`enforce_mcp_hard_cap`) with actionable `next_actions` recovery hints.
