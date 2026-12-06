@@ -646,6 +646,31 @@ pub enum EdgeType {
     IsEquivalentTo,
 }
 
+/// Semantic layer an [`EdgeType`] belongs to, allowing structural containment,
+/// test coverage, prose/ADR links, and git co-change to be separated cleanly from
+/// code dependency edges in community detection, sizing, and viewers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum EdgeLayer {
+    CodeDeps,
+    Structure,
+    Tests,
+    Docs,
+    Cochange,
+}
+
+impl EdgeLayer {
+    /// Short canonical identifier shared across CLI/JSON/viewer layers.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EdgeLayer::CodeDeps => "code",
+            EdgeLayer::Structure => "structure",
+            EdgeLayer::Tests => "tests",
+            EdgeLayer::Docs => "docs",
+            EdgeLayer::Cochange => "cochange",
+        }
+    }
+}
+
 impl EdgeType {
     /// Every variant, in declaration order — THE canonical list. Anything that
     /// enumerates edge types (the store load path, censuses, filters) must use
@@ -713,6 +738,47 @@ impl EdgeType {
     /// Returns true if this is a code (structural) edge type.
     pub fn is_code(&self) -> bool {
         !self.is_semantic()
+    }
+
+    /// Canonical edge layer used to separate code dependencies from structural
+    /// hubs, tests, documentation links, and git co-change signals.
+    pub fn layer(&self) -> EdgeLayer {
+        match self {
+            EdgeType::Calls
+            | EdgeType::Uses
+            | EdgeType::UsedBy
+            | EdgeType::Implements
+            | EdgeType::Extends
+            | EdgeType::Imports
+            | EdgeType::Invokes
+            | EdgeType::Mutates
+            | EdgeType::Requires => EdgeLayer::CodeDeps,
+            EdgeType::Contains | EdgeType::PartOf | EdgeType::IsA => EdgeLayer::Structure,
+            EdgeType::Tests | EdgeType::Verifies => EdgeLayer::Tests,
+            EdgeType::AssociatedWith => EdgeLayer::Cochange,
+            EdgeType::Documents
+            | EdgeType::Demonstrates
+            | EdgeType::Mentions
+            | EdgeType::DefinesTerm
+            | EdgeType::Constrains
+            | EdgeType::Justifies
+            | EdgeType::Supersedes
+            | EdgeType::Amends
+            | EdgeType::Explains
+            | EdgeType::RelatesTo
+            | EdgeType::SimilarTo
+            | EdgeType::Causes
+            | EdgeType::Implies
+            | EdgeType::SynonymOf
+            | EdgeType::AntonymOf
+            | EdgeType::PrerequisiteFor
+            | EdgeType::IsEquivalentTo => EdgeLayer::Docs,
+        }
+    }
+
+    /// True for static code dependency edges (`Calls`, `Uses`, `Implements`, etc.).
+    pub fn is_code_dependency(&self) -> bool {
+        self.layer() == EdgeLayer::CodeDeps
     }
 
     /// Returns true if this edge was *inferred* from embeddings (semantic
@@ -906,5 +972,20 @@ mod edge_type_tests {
             EdgeType::Imports.is_code(),
             "EdgeType::Imports must be a code edge"
         );
+    }
+
+    #[test]
+    fn all_edge_types_map_to_expected_layers() {
+        use super::EdgeLayer;
+        for et in EdgeType::ALL {
+            let layer = et.layer();
+            assert!(!layer.as_str().is_empty());
+            assert_eq!(et.is_code_dependency(), layer == EdgeLayer::CodeDeps);
+        }
+        assert_eq!(EdgeType::Calls.layer(), EdgeLayer::CodeDeps);
+        assert_eq!(EdgeType::Contains.layer(), EdgeLayer::Structure);
+        assert_eq!(EdgeType::Tests.layer(), EdgeLayer::Tests);
+        assert_eq!(EdgeType::AssociatedWith.layer(), EdgeLayer::Cochange);
+        assert_eq!(EdgeType::Documents.layer(), EdgeLayer::Docs);
     }
 }

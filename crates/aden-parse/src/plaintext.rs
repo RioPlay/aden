@@ -5,7 +5,7 @@
 //!
 //! Treats plain text files as single documents.
 
-use crate::extractor::{CodeSource, infer_project_name, infer_project_root, project_relative_file};
+use crate::extractor::{CodeSource, infer_project_name_and_root, project_relative_file};
 use aden_core::{Block, Document, NodeType, Result};
 use std::path::Path;
 
@@ -34,8 +34,7 @@ impl crate::extractor::LanguageExtractor for PlainTextExtractor {
 
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let file_source = CodeSource::new(source, path);
-        let crate_name = infer_project_name(path);
-        let project_root = infer_project_root(path);
+        let (crate_name, project_root) = infer_project_name_and_root(path);
         let file_name = project_relative_file(path, &project_root);
 
         // Normalize CRLF→LF first so a Windows file's `\r\n\r\n` paragraph break

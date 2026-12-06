@@ -22,6 +22,7 @@
 
 use crate::graph::AdenGraph;
 use crate::nodes::{AdenEdge, DocumentNode, GraphNode};
+use aden_core::EdgeLayer;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::EdgeRef;
 use std::collections::{BTreeMap, HashMap};
@@ -30,9 +31,11 @@ use std::collections::{BTreeMap, HashMap};
 /// (anchors within a group sorted; groups sorted by size desc then first anchor,
 /// so the output is fully deterministic). Singletons (a symbol in its own
 /// community) are included; callers can filter by size.
-/// `resolution` (γ ≥ 0) tunes cluster granularity: 1.0 is standard modularity;
-/// higher values penalize large communities more, yielding more, smaller, finer
-/// clusters (a principled mitigation of modularity's resolution limit).
+///
+/// Louvain runs on semantic `CodeDeps` edges (excluding synthetic `mod-*`
+/// containment hubs) so structural spokes and git co-change cliques never collapse
+/// distinct call-graph subsystems. For pure-prose graphs without code edges, it
+/// falls back to `Docs`/`Tests` edges, then all non-self edges.
 pub fn detect_communities(
     graph: &AdenGraph<DocumentNode, AdenEdge>,
     resolution: f64,
@@ -50,18 +53,44 @@ pub fn detect_communities(
     let id_of: HashMap<NodeIndex, usize> =
         nodes.iter().enumerate().map(|(i, &ix)| (ix, i)).collect();
 
-    // Undirected weighted adjacency: collapse edge direction, accumulate parallel
-    // edges, drop self-loops. Edge weight is 1 per edge (any type counts as a
-    // dependency tie). adj[a] maps neighbor -> weight.
-    let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
-    for e in graph.graph.edge_references() {
-        let a = id_of[&e.source()];
-        let b = id_of[&e.target()];
-        if a == b {
-            continue;
+    let build_adj = |include_edge: &dyn Fn(&AdenEdge, &str, &str) -> bool| -> (Vec<BTreeMap<usize, f64>>, usize) {
+        let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
+        let mut edge_count = 0usize;
+        for e in graph.graph.edge_references() {
+            let src_anchor = graph.graph[e.source()].anchor();
+            let dst_anchor = graph.graph[e.target()].anchor();
+            let a = id_of[&e.source()];
+            let b = id_of[&e.target()];
+            if a == b || !include_edge(e.weight(), src_anchor, dst_anchor) {
+                continue;
+            }
+            *adj[a].entry(b).or_insert(0.0) += 1.0;
+            *adj[b].entry(a).or_insert(0.0) += 1.0;
+            edge_count += 1;
         }
-        *adj[a].entry(b).or_insert(0.0) += 1.0;
-        *adj[b].entry(a).or_insert(0.0) += 1.0;
+        (adj, edge_count)
+    };
+
+    // Tier 1: semantic CodeDeps edges between real symbols (no mod-* hubs).
+    let (mut adj, count) = build_adj(&|w, s, t| {
+        !s.starts_with("mod-") && !t.starts_with("mod-") && w.edge_type.is_code_dependency()
+    });
+    if count == 0 {
+        // Tier 2: pure-prose or non-code graphs (avoid Structure hubs and Cochange).
+        let (prose_adj, prose_count) = build_adj(&|w, s, t| {
+            !s.starts_with("mod-")
+                && !t.starts_with("mod-")
+                && !matches!(
+                    w.edge_type.layer(),
+                    EdgeLayer::Structure | EdgeLayer::Cochange
+                )
+        });
+        if prose_count > 0 {
+            adj = prose_adj;
+        } else {
+            // Tier 3: structural/cochange-only synthetic graphs.
+            adj = build_adj(&|_, _, _| true).0;
+        }
     }
 
     let labels = louvain(adj, resolution);
@@ -262,5 +291,96 @@ mod tests {
     fn deterministic_across_runs() {
         let edges = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (2, 3)];
         assert_eq!(run(&edges, 6), run(&edges, 6));
+    }
+
+    fn doc_node(anchor: &str) -> DocumentNode {
+        DocumentNode {
+            doc: aden_core::Document {
+                anchor: anchor.to_string(),
+                node_type: aden_core::NodeType::Function,
+                attributes: HashMap::new(),
+                blocks: Vec::new(),
+                source_span: None,
+                metadata: None,
+                confidence: 1.0,
+            },
+            source_path: std::path::PathBuf::new(),
+            parsed: None,
+        }
+    }
+
+    #[test]
+    fn contains_hub_and_cochange_do_not_merge_separate_call_communities() {
+        use aden_core::EdgeType;
+        let mut graph = AdenGraph::<DocumentNode, AdenEdge>::new();
+        let hub = graph.add_node(doc_node("mod-c")).unwrap();
+        let mut add = |name: &str| {
+            graph
+                .add_node(doc_node(&format!("aden://module/c/a.rs#{name}")))
+                .unwrap()
+        };
+        let a0 = add("a0");
+        let a1 = add("a1");
+        let a2 = add("a2");
+        let b0 = add("b0");
+        let b1 = add("b1");
+        let b2 = add("b2");
+        for &(s, t) in &[(a0, a1), (a1, a2), (a0, a2), (b0, b1), (b1, b2), (b0, b2)] {
+            graph.graph.add_edge(
+                s,
+                t,
+                AdenEdge {
+                    edge_type: EdgeType::Calls,
+                },
+            );
+        }
+        for &member in &[a0, a1, a2, b0, b1, b2] {
+            graph.graph.add_edge(
+                hub,
+                member,
+                AdenEdge {
+                    edge_type: EdgeType::Contains,
+                },
+            );
+        }
+        graph.graph.add_edge(
+            a2,
+            b0,
+            AdenEdge {
+                edge_type: EdgeType::AssociatedWith,
+            },
+        );
+
+        let comms: Vec<Vec<String>> = detect_communities(&graph, 1.0)
+            .into_iter()
+            .filter(|c| c.len() >= 2)
+            .collect();
+        assert_eq!(comms.len(), 2, "expected 2 call communities, got {comms:?}");
+    }
+
+    #[test]
+    fn prose_only_graph_falls_back_to_docs_edges() {
+        use aden_core::EdgeType;
+        let mut graph = AdenGraph::<DocumentNode, AdenEdge>::new();
+        let d0 = graph.add_node(doc_node("aden://doc/p/a.adoc")).unwrap();
+        let d1 = graph.add_node(doc_node("aden://doc/p/b.adoc")).unwrap();
+        graph.graph.add_edge(
+            d0,
+            d1,
+            AdenEdge {
+                edge_type: EdgeType::RelatesTo,
+            },
+        );
+
+        let comms: Vec<Vec<String>> = detect_communities(&graph, 1.0)
+            .into_iter()
+            .filter(|c| c.len() >= 2)
+            .collect();
+        assert_eq!(
+            comms.len(),
+            1,
+            "expected prose nodes clustered via fallback: {comms:?}"
+        );
+        assert_eq!(comms[0].len(), 2);
     }
 }

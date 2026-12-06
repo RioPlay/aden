@@ -7,7 +7,7 @@
 //! code. Optional symbol expansion uses stored source spans to expose lexical
 //! structure beneath a script without dumping its contents.
 
-use crate::commands::grep::{Span, load_symbol_spans};
+use crate::commands::grep::{Span, load_symbol_spans, load_symbol_spans_for_files};
 use crate::util::{discover_indexed_relative_files_scoped, find_project_root};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -81,144 +81,170 @@ pub fn cmd_tree(
     let Some(relative_scope) = relative_root.relative_to(&scope) else {
         return Err(format!("Tree scope '{}' is outside project root", path.display()).into());
     };
-    super::ensure_fresh(&root);
-    let mut files = discover_tree_scope_files(&root, &scope)?;
-    if files_only {
-        files.sort_unstable();
-        files.dedup();
-        let outline = files_outline(&files, unlimited);
-        let next_actions = if outline.truncated && scope.is_dir() {
-            let top_dirs: BTreeSet<_> = files
-                .iter()
-                .filter_map(|file| file.strip_prefix(&relative_scope).ok())
-                .filter_map(|file| {
-                    let mut components = file.components();
-                    let first = components.next()?;
-                    components.next().map(|_| first.as_os_str())
-                })
-                .collect();
-            top_dirs
-                .into_iter()
-                .take(3)
-                .filter_map(|dir| super::next_actions::tree_files(&root.join(&relative_scope).join(dir), "Inspect this narrower file scope; other scopes may also contain omitted results"))
-                .collect::<Vec<_>>()
-        } else if files.is_empty() && !relative_scope.as_os_str().is_empty() {
-            super::next_actions::tree_files(&root, "Browse the repository for discovered files")
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if json_output {
-            let payload = super::augment_read_json(
-                &root,
-                serde_json::json!({
-                    "schema_version": 1,
-                    "result_state": if outline.truncated { "truncated" } else { "complete" },
-                    "format": outline.format,
-                    "scope": if relative_scope.as_os_str().is_empty() { ".".into() } else { relative_scope.to_string_lossy().replace('\\', "/") },
-                    "file_count": outline.file_count,
-                    "symbol_count": 0,
-                    "returned_file_count": outline.returned_file_count,
-                    "returned_symbol_count": 0,
-                    "truncated": outline.truncated,
-                    "next_actions": next_actions,
-                    "next_action": outline.truncated.then_some("Rerun tree --files on a project-relative subtree, or use --unlimited explicitly."),
-                    "outline": outline.text,
-                }),
-            );
-            crate::read_worker::emit_machine_body(serde_json::to_string(&payload)?);
-        } else {
-            print!("{}", outline.text);
-            super::next_actions::print(&next_actions);
-        }
-        return Ok(());
-    }
-
-    let symbols_only = symbols_only || json_output;
-    let spans = load_symbol_spans(&root);
-    let mut by_file = BTreeMap::new();
-    let mut dirs = BTreeSet::new();
-    for relative in files {
-        if !symbols_only {
-            let parent = relative.parent().unwrap_or(Path::new(""));
-            let mut current = PathBuf::new();
-            for component in parent.components() {
-                current.push(component);
-                dirs.insert(current.clone());
+    let machine_body = super::generate::run_with_optimistic_freshness(
+        &root,
+        super::generate::FreshPolicy::Explore,
+        json_output,
+        || -> Result<_, Box<dyn std::error::Error>> {
+            let mut files = discover_tree_scope_files(&root, &scope)?;
+            if files_only {
+                files.sort_unstable();
+                files.dedup();
+                let outline = files_outline(&files, unlimited);
+                let next_actions = if outline.truncated && scope.is_dir() {
+                    let top_dirs: BTreeSet<_> = files
+                        .iter()
+                        .filter_map(|file| file.strip_prefix(&relative_scope).ok())
+                        .filter_map(|file| {
+                            let mut components = file.components();
+                            let first = components.next()?;
+                            components.next().map(|_| first.as_os_str())
+                        })
+                        .collect();
+                    top_dirs
+                        .into_iter()
+                        .take(3)
+                        .filter_map(|dir| super::next_actions::tree_files(&root.join(&relative_scope).join(dir), "Inspect this narrower file scope; other scopes may also contain omitted results"))
+                        .collect::<Vec<_>>()
+                } else if files.is_empty() && !relative_scope.as_os_str().is_empty() {
+                    super::next_actions::tree_files(
+                        &root,
+                        "Browse the repository for discovered files",
+                    )
+                    .into_iter()
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                if json_output {
+                    let obs = super::generate::observe_read_freshness(&root);
+                    let payload = super::generate::augment_read_json_observed(
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "result_state": if outline.truncated { "truncated" } else { "complete" },
+                            "format": outline.format,
+                            "scope": if relative_scope.as_os_str().is_empty() { ".".into() } else { relative_scope.to_string_lossy().replace('\\', "/") },
+                            "file_count": outline.file_count,
+                            "symbol_count": 0,
+                            "returned_file_count": outline.returned_file_count,
+                            "returned_symbol_count": 0,
+                            "truncated": outline.truncated,
+                            "next_actions": next_actions,
+                            "next_action": outline.truncated.then_some("Rerun tree --files on a project-relative subtree, or use --unlimited explicitly."),
+                            "outline": outline.text,
+                        }),
+                        &obs,
+                    );
+                    return Ok((Some(serde_json::to_string(&payload)?), Some(obs)));
+                } else {
+                    print!("{}", outline.text);
+                    super::next_actions::print(&next_actions);
+                    return Ok((None, None));
+                }
             }
-        }
-        let key = relative.to_string_lossy().replace('\\', "/");
-        let symbols = spans
-            .get(&key)
-            .map(|items| symbols_for(items))
-            .unwrap_or_default();
-        by_file.insert(relative, symbols);
-    }
 
-    // JSON is the CLI default and the only useful agent view. The graphical
-    // directory tree is `--human` (and `--human --symbols` for a text outline).
-    // Without this, `aden tree` dumps box-drawing art at an LLM even though
-    // `-j` / "JSON is the default" is advertised globally.
-    if symbols_only {
-        let outline = symbol_outline(&by_file, unlimited);
-        let next_actions: Vec<_> = if outline.truncated && scope.is_dir() {
-            // Follow the same code-file filter as the outline. Config and prose
-            // paths sort before source in many projects but cannot reveal the
-            // symbol names omitted by a compact file map.
-            by_file.iter()
-                .filter(|(file, symbols)| !is_prose_file(file) && symbols.iter().any(|symbol| symbol.is_code))
-                .filter_map(|(file, _)| file.strip_prefix(&relative_scope).ok())
-                .filter_map(|file| file.components().next())
-                .map(|component| root.join(&relative_scope).join(component.as_os_str()))
-                .collect::<BTreeSet<_>>().into_iter().take(3)
-                .filter_map(|scope| super::next_actions::tree(&scope, "Inspect this narrower scope; other scopes may also contain omitted results"))
-                .collect()
-        } else if by_file.is_empty() && !relative_scope.as_os_str().is_empty() {
-            super::next_actions::tree(&root, "Browse the repository for indexed source files")
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if json_output {
-            let payload = super::augment_read_json(
-                &root,
-                serde_json::json!({
-                    "schema_version": 1,
-                    "result_state": if outline.truncated { "truncated" } else { "complete" },
-                    "format": outline.format,
-                    "scope": if relative_scope.as_os_str().is_empty() { ".".into() } else { relative_scope.to_string_lossy().replace('\\', "/") },
-                    "file_count": outline.file_count,
-                    "symbol_count": outline.symbol_count,
-                    "returned_file_count": outline.returned_file_count,
-                    "returned_symbol_count": outline.returned_symbol_count,
-                    "truncated": outline.truncated,
-                    "next_actions": next_actions,
-                    "next_action": outline.truncated.then_some(
-                        if outline.format == "file-map-v1" {
-                            "Rerun tree on a project-relative subtree for symbol names and line ranges, or use --unlimited."
-                        } else {
-                            "Rerun tree --symbols on a project-relative subtree, or use --unlimited explicitly."
-                        }
-                    ),
-                    "outline": outline.text,
-                }),
-            );
-            crate::read_worker::emit_machine_body(serde_json::to_string(&payload)?);
-        } else {
-            print!("{}", outline.text);
-            super::next_actions::print(&next_actions);
-        }
-        return Ok(());
-    }
+            let symbols_only = symbols_only || json_output;
+            let spans = if relative_scope.as_os_str().is_empty() {
+                load_symbol_spans(&root)
+            } else {
+                let scope_files: BTreeSet<String> = files
+                    .iter()
+                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                    .collect();
+                load_symbol_spans_for_files(&root, &scope_files)
+            };
+            let mut by_file = BTreeMap::new();
+            let mut dirs = BTreeSet::new();
+            for relative in files {
+                if !symbols_only {
+                    let parent = relative.parent().unwrap_or(Path::new(""));
+                    let mut current = PathBuf::new();
+                    for component in parent.components() {
+                        current.push(component);
+                        dirs.insert(current.clone());
+                    }
+                }
+                let key = relative.to_string_lossy().replace('\\', "/");
+                let symbols = spans
+                    .get(&key)
+                    .map(|items| symbols_for(items))
+                    .unwrap_or_default();
+                by_file.insert(relative, symbols);
+            }
 
-    let label = root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("project");
-    println!("{label}/  ({} indexed files)", by_file.len());
-    render_dir(Path::new(""), 0, depth, symbol_depth, &dirs, &by_file, "");
+            // JSON is the CLI default and the only useful agent view. The graphical
+            // directory tree is `--human` (and `--human --symbols` for a text outline).
+            // Without this, `aden tree` dumps box-drawing art at an LLM even though
+            // `-j` / "JSON is the default" is advertised globally.
+            if symbols_only {
+                let outline = symbol_outline(&by_file, unlimited);
+                let next_actions: Vec<_> = if outline.truncated && scope.is_dir() {
+                    // Follow the same code-file filter as the outline. Config and prose
+                    // paths sort before source in many projects but cannot reveal the
+                    // symbol names omitted by a compact file map.
+                    by_file.iter()
+                        .filter(|(file, symbols)| !is_prose_file(file) && symbols.iter().any(|symbol| symbol.is_code))
+                        .filter_map(|(file, _)| file.strip_prefix(&relative_scope).ok())
+                        .filter_map(|file| file.components().next())
+                        .map(|component| root.join(&relative_scope).join(component.as_os_str()))
+                        .collect::<BTreeSet<_>>().into_iter().take(3)
+                        .filter_map(|scope| super::next_actions::tree(&scope, "Inspect this narrower scope; other scopes may also contain omitted results"))
+                        .collect()
+                } else if by_file.is_empty() && !relative_scope.as_os_str().is_empty() {
+                    super::next_actions::tree(
+                        &root,
+                        "Browse the repository for indexed source files",
+                    )
+                    .into_iter()
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                if json_output {
+                    let obs = super::generate::observe_read_freshness(&root);
+                    let payload = super::generate::augment_read_json_observed(
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "result_state": if outline.truncated { "truncated" } else { "complete" },
+                            "format": outline.format,
+                            "scope": if relative_scope.as_os_str().is_empty() { ".".into() } else { relative_scope.to_string_lossy().replace('\\', "/") },
+                            "file_count": outline.file_count,
+                            "symbol_count": outline.symbol_count,
+                            "returned_file_count": outline.returned_file_count,
+                            "returned_symbol_count": outline.returned_symbol_count,
+                            "truncated": outline.truncated,
+                            "next_actions": next_actions,
+                            "next_action": outline.truncated.then_some(
+                                if outline.format == "file-map-v1" {
+                                    "Rerun tree on a project-relative subtree for symbol names and line ranges, or use --unlimited."
+                                } else {
+                                    "Rerun tree --symbols on a project-relative subtree, or use --unlimited explicitly."
+                                }
+                            ),
+                            "outline": outline.text,
+                        }),
+                        &obs,
+                    );
+                    return Ok((Some(serde_json::to_string(&payload)?), Some(obs)));
+                } else {
+                    print!("{}", outline.text);
+                    super::next_actions::print(&next_actions);
+                    return Ok((None, None));
+                }
+            }
+
+            let label = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project");
+            println!("{label}/  ({} indexed files)", by_file.len());
+            render_dir(Path::new(""), 0, depth, symbol_depth, &dirs, &by_file, "");
+            Ok((None, None))
+        },
+    )?;
+    if let Some(body) = machine_body {
+        crate::read_worker::emit_machine_body(body);
+    }
     Ok(())
 }
 

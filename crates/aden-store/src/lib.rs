@@ -159,6 +159,9 @@ pub struct FileRecord {
     pub disposition: Option<String>,
 }
 
+/// Visitor callback receiving `(anchor, raw_postcard_document_bytes)` without deserializing.
+pub type RawDocVisitor<'a> = dyn FnMut(&str, &[u8]) -> Result<(), StoreError> + 'a;
+
 /// The storage interface for the Aden knowledge graph.
 ///
 /// This trait abstracts away the underlying storage engine. Implementations
@@ -189,6 +192,18 @@ pub trait GraphStorage: Send + Sync {
             on_doc(anchor, doc)?;
         }
         Ok(())
+    }
+
+    /// Visit every stored document in ascending anchor order, yielding raw
+    /// Postcard-encoded `Document` bytes matching [`serialize_document`] after
+    /// [`deserialize_document`] rehydration. Returns `Ok(true)` when handled, or
+    /// `Ok(false)` when callers must fall back to [`Self::visit_documents_ordered`].
+    fn visit_raw_documents_ordered(
+        &self,
+        _on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        _on_raw_doc: &mut RawDocVisitor<'_>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
     }
 
     /// Read only anchor + source-span projections. Implementations should stream

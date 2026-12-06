@@ -7,7 +7,34 @@
 //! language requires ~50 lines: define tree-sitter queries for functions,
 //! types, and modules, then wire into `parse_file` via the extension map.
 
+use std::cell::RefCell;
 use std::path::Path;
+
+std::thread_local! {
+    static TS_PARSER: RefCell<(Option<tree_sitter::Language>, tree_sitter::Parser)> =
+        RefCell::new((None, tree_sitter::Parser::new()));
+}
+
+/// Parse `source` using a reusable per-thread Tree-sitter parser.
+///
+/// The `RefCell` borrow is released as soon as `Parser::parse` returns so
+/// nested parses during AST inspection cannot trigger a double-borrow panic.
+pub(crate) fn parse_with_ts_language(
+    language: &tree_sitter::Language,
+    source: &str,
+) -> std::result::Result<Option<tree_sitter::Tree>, tree_sitter::LanguageError> {
+    TS_PARSER.with(|slot| {
+        let mut state = slot.borrow_mut();
+        let (cached_lang, parser) = &mut *state;
+        if cached_lang.as_ref() != Some(language) {
+            parser.set_language(language)?;
+            *cached_lang = Some(language.clone());
+        } else {
+            parser.reset();
+        }
+        Ok(parser.parse(source, None))
+    })
+}
 
 /// Convert tree-sitter source text from a node.
 pub fn node_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> &'a str {
@@ -73,39 +100,78 @@ pub fn extract_doc_comments(node: tree_sitter::Node, source: &str) -> Vec<String
 /// C#, Kotlin, and Python classes.
 pub fn extract_type_idents(ty: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in ty.chars() {
+    let mut start: Option<usize> = None;
+    for (idx, ch) in ty.char_indices() {
         if ch.is_alphanumeric() || ch == '_' {
-            cur.push(ch);
-        } else {
-            push_type_ident(&mut out, &cur);
-            cur.clear();
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            push_type_ident(&mut out, &ty[s..idx]);
         }
     }
-    push_type_ident(&mut out, &cur);
+    if let Some(s) = start {
+        push_type_ident(&mut out, &ty[s..]);
+    }
     out
 }
 
 fn push_type_ident(out: &mut Vec<String>, ident: &str) {
-    let Some(first) = ident.chars().next() else {
-        return;
-    };
     // Types are PascalCase by convention; a lowercase ident is a primitive,
     // keyword, or builtin (`str`, `int`, `usize`, `dyn`, `mut`, …) — skip it.
-    if !first.is_ascii_uppercase() {
+    if !ident.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
         return;
     }
-    const SKIP: &[&str] = &[
-        // Rust std
-        "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "HashMap", "HashSet", "BTreeMap",
-        "BTreeSet", "Cow", "Path", "PathBuf", "Self", "Ok", "Err", "Some", "None", "VecDeque",
-        "Cell", "RefCell", "Mutex", "RwLock", "Duration", "Instant",
-        // cross-language builtins / container generics
-        "List", "Dict", "Set", "Map", "Tuple", "Any", "Optional", "Union", "Array", "Object",
-        "Promise", "Number", "Boolean", "Void", "Sequence", "Iterable", "Iterator", "Callable",
-        "Type", "None", "True", "False",
-    ];
-    if SKIP.contains(&ident) {
+    if matches!(
+        ident,
+        "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Rc"
+            | "Arc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Cow"
+            | "Path"
+            | "PathBuf"
+            | "Self"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "None"
+            | "VecDeque"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "Duration"
+            | "Instant"
+            | "List"
+            | "Dict"
+            | "Set"
+            | "Map"
+            | "Tuple"
+            | "Any"
+            | "Optional"
+            | "Union"
+            | "Array"
+            | "Object"
+            | "Promise"
+            | "Number"
+            | "Boolean"
+            | "Void"
+            | "Sequence"
+            | "Iterable"
+            | "Iterator"
+            | "Callable"
+            | "Type"
+            | "True"
+            | "False"
+    ) {
         return;
     }
     if !out.iter().any(|x| x == ident) {

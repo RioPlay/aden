@@ -332,3 +332,119 @@ fn temporary_open_failure_does_not_remove_existing_path_or_snapshot() {
     assert!(temporary_path(&dest).is_dir());
     assert_eq!(std::fs::read(&dest).unwrap(), published);
 }
+
+#[test]
+fn raw_streamed_snapshot_is_byte_for_byte_identical_to_stored_payload_and_revision() {
+    fn fnv1a_hex(bytes: &[u8]) -> String {
+        let mut h = 0xcbf29ce484222325_u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    // Part 1: strict byte-for-byte identity when HashMap fields have <= 1 entry
+    // (multiple HashMap entries randomize key order under RandomState on deserialize).
+    for count in [0usize, 1, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_dest = dir.path().join("raw.snapshot");
+        let legacy_dest = dir.path().join("legacy.snapshot");
+        let storage = aden_store::Storage::new(dir.path().join("store").to_str().unwrap()).unwrap();
+        let mut docs = Vec::with_capacity(count);
+        for n in 0..count {
+            let mut document = GeneratedStorage::document(&format!("{n:06}"));
+            if n % 2 == 1 {
+                document.source_span = None;
+                document.attributes.clear();
+            }
+            docs.push(document);
+        }
+        storage.put_documents_bulk_canonical(&docs).unwrap();
+        if count >= 2 {
+            storage
+                .put_edge("000000", "000001", EdgeType::Calls)
+                .unwrap();
+        }
+        let (_orphans, raw_rev) =
+            prepare_from_storage_with_orphans_and_revision(&raw_dest, &storage).unwrap();
+        let raw_bytes = std::fs::read(temporary_path(&raw_dest)).unwrap();
+        assert_eq!(raw_rev, fnv1a_hex(&raw_bytes));
+
+        let edges = storage.get_all_edges().unwrap();
+        let payload = StoredPayload {
+            docs: StoredDocuments {
+                storage: &storage,
+                error: RefCell::new(None),
+                collect_anchors: true,
+                anchors: RefCell::new(Vec::new()),
+                needs_resort: Cell::new(false),
+            },
+            edges: &edges,
+        };
+        write_payload_to_temp(&legacy_dest, &payload).unwrap();
+        let legacy_bytes = std::fs::read(temporary_path(&legacy_dest)).unwrap();
+
+        assert_eq!(
+            raw_bytes, legacy_bytes,
+            "raw-streamed snapshot must match StoredPayload byte-for-byte for count={count}"
+        );
+        assert_eq!(
+            decode_snapshot(&raw_bytes).unwrap(),
+            decode_snapshot(&legacy_bytes).unwrap()
+        );
+        drop(storage);
+    }
+
+    // Part 2: canonical span rehydration + semantic parity when attributes hold span metadata.
+    for count in [1usize, 12] {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_dest = dir.path().join("raw.snapshot");
+        let legacy_dest = dir.path().join("legacy.snapshot");
+        let storage = aden_store::Storage::new(dir.path().join("store").to_str().unwrap()).unwrap();
+        let mut docs = Vec::with_capacity(count);
+        for n in 0..count {
+            let mut document = GeneratedStorage::document(&format!("{n:06}"));
+            if n % 3 == 0 {
+                // Span persisted only in attributes -> must rehydrate cleanly.
+                let span = document.source_span.take().unwrap();
+                document.attributes.extend(span.to_attributes());
+            } else if n % 3 == 1 {
+                // Span-less note/prose document.
+                document.source_span = None;
+                document.attributes.clear();
+            }
+            docs.push(document);
+        }
+        storage.put_documents_bulk_canonical(&docs).unwrap();
+        if count >= 2 {
+            storage
+                .put_edge("000000", "000001", EdgeType::Calls)
+                .unwrap();
+        }
+        let (_orphans, raw_rev) =
+            prepare_from_storage_with_orphans_and_revision(&raw_dest, &storage).unwrap();
+        let raw_bytes = std::fs::read(temporary_path(&raw_dest)).unwrap();
+        assert_eq!(raw_rev, fnv1a_hex(&raw_bytes));
+
+        let edges = storage.get_all_edges().unwrap();
+        let payload = StoredPayload {
+            docs: StoredDocuments {
+                storage: &storage,
+                error: RefCell::new(None),
+                collect_anchors: true,
+                anchors: RefCell::new(Vec::new()),
+                needs_resort: Cell::new(false),
+            },
+            edges: &edges,
+        };
+        write_payload_to_temp(&legacy_dest, &payload).unwrap();
+        let legacy_bytes = std::fs::read(temporary_path(&legacy_dest)).unwrap();
+
+        let decoded_raw = decode_snapshot(&raw_bytes).unwrap();
+        let decoded_legacy = decode_snapshot(&legacy_bytes).unwrap();
+        assert_eq!(decoded_raw, decoded_legacy);
+        assert!(decoded_raw.0["000000"].source_span.is_some());
+        drop(storage);
+    }
+}

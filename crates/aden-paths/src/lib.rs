@@ -128,10 +128,138 @@ pub fn with_read_root_scope<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FastGitProbe {
+    Found(PathBuf),
+    NoGit,
+    NeedGitBinary,
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn git_config_is_standard_worktree(config_path: &Path) -> bool {
+    use std::io::Read;
+    const LIMIT: u64 = 64 * 1024;
+    let Ok(meta) = config_path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > LIMIT {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(config_path) else {
+        return false;
+    };
+    let mut bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > LIMIT {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        // Any include section can alter core.bare / core.worktree out-of-band.
+        if line.starts_with('[') && contains_ascii_ci(line, "include") {
+            return false;
+        }
+        let without_comment = line.split(['#', ';']).next().unwrap_or(line).trim();
+        if let Some((key, val)) = without_comment.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            if k.eq_ignore_ascii_case("worktree") {
+                return false;
+            }
+            if k.eq_ignore_ascii_case("bare") && !v.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        } else if without_comment.eq_ignore_ascii_case("bare") {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_git_env_override() -> bool {
+    const GIT_ENV_OVERRIDES: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_INDEX_FILE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ];
+    GIT_ENV_OVERRIDES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+fn try_fast_git_toplevel(canon: &Path) -> FastGitProbe {
+    if has_git_env_override() {
+        return FastGitProbe::NeedGitBinary;
+    }
+    for dir in canon.ancestors() {
+        // Inside `.git/` or a bare repo: HEAD appears before an enclosing `.git` dir.
+        match dir.join("HEAD").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return FastGitProbe::NeedGitBinary,
+        }
+        match dir.join(".git").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return FastGitProbe::NeedGitBinary,
+            Ok(meta) => {
+                // Linked worktrees / submodules use a `.git` file or custom layout.
+                if !meta.file_type().is_dir() {
+                    return FastGitProbe::NeedGitBinary;
+                }
+                let dot_git = dir.join(".git");
+                if !matches!(
+                    dot_git.join("commondir").symlink_metadata(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return FastGitProbe::NeedGitBinary;
+                }
+                let valid_layout = dot_git.join("HEAD").is_file()
+                    && dot_git.join("objects").is_dir()
+                    && dot_git.join("refs").is_dir()
+                    && git_config_is_standard_worktree(&dot_git.join("config"));
+                if valid_layout {
+                    return FastGitProbe::Found(strip_verbatim(dir));
+                }
+                return FastGitProbe::NeedGitBinary;
+            }
+        }
+    }
+    FastGitProbe::NoGit
+}
+
 fn resolve_canonical_root(canon: &Path, can_probe_git_markers: bool) -> PathBuf {
-    if (!can_probe_git_markers || git_discovery_may_apply(canon))
-        && let Some(top) = git_toplevel(canon)
-    {
+    let git_top = if !can_probe_git_markers {
+        git_toplevel(canon)
+    } else {
+        match try_fast_git_toplevel(canon) {
+            FastGitProbe::Found(top) => Some(top),
+            FastGitProbe::NoGit => None,
+            FastGitProbe::NeedGitBinary => git_toplevel(canon),
+        }
+    };
+    if let Some(top) = git_top {
         return top;
     }
     let mut current = canon.to_path_buf();
@@ -167,23 +295,7 @@ fn resolve_canonical_root(canon: &Path, can_probe_git_markers: bool) -> PathBuf 
     canon.to_path_buf()
 }
 
-fn git_discovery_may_apply(canon: &Path) -> bool {
-    // GIT_DIR can select a repository with no on-disk marker in this ancestry.
-    // Leave repository placement and discovery overrides to Git itself.
-    let git_environment = [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    ]
-    .into_iter()
-    .any(|name| std::env::var_os(name).is_some());
-    git_environment || canon.ancestors().any(could_have_git_marker)
-}
-
+#[cfg(test)]
 fn could_have_git_marker(dir: &Path) -> bool {
     // Git probes .git files and directories, then looks for a bare repository
     // in the ancestor itself, which requires HEAD. A candidate of any type or
@@ -1103,6 +1215,77 @@ mod tests {
                     assert!(guard_creatable_root(&home, false).is_err());
                 }
             });
+        });
+    }
+
+    #[test]
+    fn fast_git_toplevel_matches_git_and_defers_special_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        let nested_plain = plain.join("a/b");
+        std::fs::create_dir_all(&nested_plain).unwrap();
+        let nested_canon = nested_plain.canonicalize().unwrap();
+        assert_eq!(try_fast_git_toplevel(&nested_canon), FastGitProbe::NoGit);
+
+        let repo = dir.path().join("repo");
+        let sub = repo.join("crates/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        let dot_git = repo.join(".git");
+        std::fs::create_dir_all(dot_git.join("objects")).unwrap();
+        std::fs::create_dir_all(dot_git.join("refs")).unwrap();
+        std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            dot_git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[branch \"feature/worktree\"]\n",
+        )
+        .unwrap();
+
+        let sub_canon = sub.canonicalize().unwrap();
+        let expected_repo = strip_verbatim(&repo.canonicalize().unwrap());
+        assert_eq!(
+            try_fast_git_toplevel(&sub_canon),
+            FastGitProbe::Found(expected_repo)
+        );
+        assert_eq!(
+            try_fast_git_toplevel(&dot_git.canonicalize().unwrap()),
+            FastGitProbe::NeedGitBinary
+        );
+        assert_eq!(
+            try_fast_git_toplevel(&dot_git.join("objects").canonicalize().unwrap()),
+            FastGitProbe::NeedGitBinary
+        );
+
+        // `worktree = ...` or `bare = true` or `[include]` must fall back to git binary.
+        let cfg = dot_git.join("config");
+        let orig_cfg = std::fs::read_to_string(&cfg).unwrap();
+        for override_line in [
+            "\tbare = true\n",
+            "\tworktree = /elsewhere\n",
+            "[include]\n\tpath = x\n",
+        ] {
+            std::fs::write(&cfg, format!("{orig_cfg}{override_line}")).unwrap();
+            assert_eq!(
+                try_fast_git_toplevel(&sub_canon),
+                FastGitProbe::NeedGitBinary
+            );
+        }
+        std::fs::write(&cfg, orig_cfg).unwrap();
+
+        // Linked worktree / submodule `.git` file falls back to git binary.
+        let wt = dir.path().join("worktree");
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+        assert_eq!(
+            try_fast_git_toplevel(&wt.join("sub").canonicalize().unwrap()),
+            FastGitProbe::NeedGitBinary
+        );
+
+        // GIT_DIR env override defers to git binary.
+        with_env("GIT_DIR", Some("/tmp/fake.git"), || {
+            assert_eq!(
+                try_fast_git_toplevel(&sub_canon),
+                FastGitProbe::NeedGitBinary
+            );
         });
     }
 

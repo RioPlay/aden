@@ -50,12 +50,8 @@ impl LanguageExtractor for PhpResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("php")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         let namespace = infer_php_namespace(path, source);
@@ -578,97 +574,89 @@ fn emit_php_symbol(
     })
 }
 
-const PHP_SKIP_CALLEES: &[&str] = &[
-    "echo",
-    "print",
-    "die",
-    "exit",
-    "isset",
-    "unset",
-    "empty",
-    "eval",
-    "include",
-    "require",
-    "strlen",
-    "count",
-    "sizeof",
-    "array_merge",
-    "array_filter",
-    "array_map",
-    "array_reduce",
-    "explode",
-    "implode",
-    "substr",
-    "strpos",
-    "str_replace",
-    "preg_match",
-    "preg_replace",
-    "trim",
-    "ltrim",
-    "rtrim",
-    "strtolower",
-    "strtoupper",
-    "ucfirst",
-    "lcfirst",
-    "date",
-    "time",
-    "strtotime",
-    "microtime",
-    "gmdate",
-    "json_encode",
-    "json_decode",
-    "serialize",
-    "unserialize",
-    "file_get_contents",
-    "file_put_contents",
-    "fopen",
-    "fclose",
-    "fread",
-    "fwrite",
-    "header",
-    "http_response_code",
-    "setcookie",
-    "session_start",
-    "session_destroy",
-    "mysql_connect",
-    "mysql_query",
-    "mysqli_query",
-    "PDO",
-    "prepare",
-    "execute",
-    "fetch",
-    "fetchAll",
-    "var_dump",
-    "print_r",
-    "debug_backtrace",
-    "debug_print_backtrace",
-    "class_exists",
-    "method_exists",
-    "property_exists",
-    "is_array",
-    "is_string",
-    "is_int",
-    "is_numeric",
-    "array_push",
-    "array_pop",
-    "array_shift",
-    "array_unshift",
-    "array_key_exists",
-    "in_array",
-    "new",
-    "clone",
-    "__construct",
-    "__destruct",
-    "__toString",
-    "__invoke",
-    "__get",
-    "__set",
-    "__call",
-    "__callStatic",
-];
-
 fn is_php_std_noise(name: &str) -> bool {
-    PHP_SKIP_CALLEES.contains(&name) || name.starts_with("__")
+    name.starts_with("__")
+        || matches!(
+            name,
+            "echo"
+                | "print"
+                | "die"
+                | "exit"
+                | "isset"
+                | "unset"
+                | "empty"
+                | "eval"
+                | "include"
+                | "require"
+                | "strlen"
+                | "count"
+                | "sizeof"
+                | "array_merge"
+                | "array_filter"
+                | "array_map"
+                | "array_reduce"
+                | "explode"
+                | "implode"
+                | "substr"
+                | "strpos"
+                | "str_replace"
+                | "preg_match"
+                | "preg_replace"
+                | "trim"
+                | "ltrim"
+                | "rtrim"
+                | "strtolower"
+                | "strtoupper"
+                | "ucfirst"
+                | "lcfirst"
+                | "date"
+                | "time"
+                | "strtotime"
+                | "microtime"
+                | "gmdate"
+                | "json_encode"
+                | "json_decode"
+                | "serialize"
+                | "unserialize"
+                | "file_get_contents"
+                | "file_put_contents"
+                | "fopen"
+                | "fclose"
+                | "fread"
+                | "fwrite"
+                | "header"
+                | "http_response_code"
+                | "setcookie"
+                | "session_start"
+                | "session_destroy"
+                | "mysql_connect"
+                | "mysql_query"
+                | "mysqli_query"
+                | "PDO"
+                | "prepare"
+                | "execute"
+                | "fetch"
+                | "fetchAll"
+                | "var_dump"
+                | "print_r"
+                | "debug_backtrace"
+                | "debug_print_backtrace"
+                | "class_exists"
+                | "method_exists"
+                | "property_exists"
+                | "is_array"
+                | "is_string"
+                | "is_int"
+                | "is_numeric"
+                | "array_push"
+                | "array_pop"
+                | "array_shift"
+                | "array_unshift"
+                | "array_key_exists"
+                | "in_array"
+                | "new"
+                | "clone"
+        )
 }
 
 fn extract_php_call_sites(node: tree_sitter::Node, source: &str) -> Vec<(String, usize)> {

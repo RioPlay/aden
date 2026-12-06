@@ -6,7 +6,7 @@
 //! Extracts headings, code blocks, and links from AsciiDoc files.
 
 use crate::extractor::{
-    CodeSource, extract_code_references, infer_project_name, infer_project_root, make_anchor,
+    CodeSource, extract_code_references, infer_project_name_and_root, make_anchor,
     project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Result, SourceSpan};
@@ -39,8 +39,7 @@ impl crate::extractor::LanguageExtractor for AsciiDocExtractor {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let file_source = CodeSource::new(source, path);
         let mut docs = Vec::new();
-        let crate_name = infer_project_name(path);
-        let project_root = infer_project_root(path);
+        let (crate_name, project_root) = infer_project_name_and_root(path);
         let file_name = project_relative_file(path, &project_root);
 
         let (attributes, local_custom_attrs, _, document_title) = parse_document_attributes(source);

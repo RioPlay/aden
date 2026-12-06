@@ -260,6 +260,22 @@ fn walk_indexed_source_files_scoped(
     Ok(())
 }
 
+fn compute_relative_dir(dir: &Path, root: &Path, root_norm: &Path) -> Option<PathBuf> {
+    if dir == root {
+        return Some(PathBuf::new());
+    }
+    let dir_norm = aden_paths::strip_verbatim(dir);
+    if dir_norm == root_norm {
+        return Some(PathBuf::new());
+    }
+    dir_norm
+        .strip_prefix(root_norm)
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| dir.strip_prefix(root).ok().map(Path::to_path_buf))
+        .or_else(|| aden_paths::relative_to(root, dir))
+}
+
 fn walk_files_with_dispositions(
     dir: &Path,
     root: &Path,
@@ -271,11 +287,21 @@ fn walk_files_with_dispositions(
     let root_norm = aden_paths::strip_verbatim(
         &std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
     );
-    walk_files_with_dispositions_inner(dir, root, &root_norm, supported, filter, collect)
+    let initial_rel = compute_relative_dir(dir, root, &root_norm);
+    walk_files_with_dispositions_inner(
+        dir,
+        initial_rel.as_deref(),
+        root,
+        &root_norm,
+        supported,
+        filter,
+        collect,
+    )
 }
 
 fn walk_files_with_dispositions_inner(
     dir: &Path,
+    rel_dir: Option<&Path>,
     root: &Path,
     root_norm: &Path,
     supported: &std::collections::HashSet<&'static str>,
@@ -289,14 +315,9 @@ fn walk_files_with_dispositions_inner(
         if file_type.is_symlink() {
             continue;
         }
-        let rel = {
-            let path_norm = aden_paths::strip_verbatim(&path);
-            path_norm
-                .strip_prefix(root_norm)
-                .ok()
-                .map(Path::to_path_buf)
-                .or_else(|| path.strip_prefix(root).ok().map(Path::to_path_buf))
-                .or_else(|| aden_paths::relative_to(root, &path))
+        let rel = match rel_dir {
+            Some(base) => Some(base.join(entry.file_name())),
+            None => compute_relative_dir(&path, root, root_norm),
         };
         if file_type.is_dir() {
             // Policy exclusions and nested-repository boundaries both prune
@@ -307,7 +328,15 @@ fn walk_files_with_dispositions_inner(
             {
                 continue;
             }
-            walk_files_with_dispositions_inner(&path, root, root_norm, supported, filter, collect)?;
+            walk_files_with_dispositions_inner(
+                &path,
+                rel.as_deref(),
+                root,
+                root_norm,
+                supported,
+                filter,
+                collect,
+            )?;
             continue;
         }
         if !file_type.is_file() {
@@ -357,15 +386,25 @@ fn walk_supported_files(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Normalize the project root once. Per-entry canonicalize is too expensive
     // on large trees; read_dir children inherit the walk root's spelling, so a
-    // single strip_verbatim of root + each path is enough for ignore keys.
+    // single strip_verbatim of root + relative path join is enough for ignore keys.
     let root_norm = aden_paths::strip_verbatim(
         &std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
     );
-    walk_supported_files_inner(dir, root, &root_norm, supported, filter, out)
+    let initial_rel = compute_relative_dir(dir, root, &root_norm);
+    walk_supported_files_inner(
+        dir,
+        initial_rel.as_deref(),
+        root,
+        &root_norm,
+        supported,
+        filter,
+        out,
+    )
 }
 
 fn walk_supported_files_inner(
     dir: &Path,
+    rel_dir: Option<&Path>,
     root: &Path,
     root_norm: &Path,
     supported: &std::collections::HashSet<&'static str>,
@@ -383,20 +422,13 @@ fn walk_supported_files_inner(
         }
 
         // Honor .adenignore / .adenallow / built-in ignores (relative to root).
-        // Windows: `\\?\` vs plain drive roots used to make strip_prefix fail
-        // and disable every ignore — grep then walked target/ for ~30s.
-        let rel = {
-            let p_norm = aden_paths::strip_verbatim(&p);
-            p_norm
-                .strip_prefix(root_norm)
-                .ok()
-                .map(|r| r.to_path_buf())
-                .or_else(|| p.strip_prefix(root).ok().map(|r| r.to_path_buf()))
-                .or_else(|| aden_paths::relative_to(root, &p))
+        let rel = match rel_dir {
+            Some(base) => Some(base.join(entry.file_name())),
+            None => compute_relative_dir(&p, root, root_norm),
         };
         match rel {
-            Some(rel)
-                if !filter.should_descend(&rel, file_type.is_dir().then_some(p.as_path())) =>
+            Some(ref rel)
+                if !filter.should_descend(rel, file_type.is_dir().then_some(p.as_path())) =>
             {
                 continue;
             }
@@ -405,7 +437,15 @@ fn walk_supported_files_inner(
         }
 
         if file_type.is_dir() {
-            walk_supported_files_inner(&p, root, root_norm, supported, filter, out)?;
+            walk_supported_files_inner(
+                &p,
+                rel.as_deref(),
+                root,
+                root_norm,
+                supported,
+                filter,
+                out,
+            )?;
         } else if file_type.is_file()
             && is_supported_source_file(&p, |extension| supported.contains(extension))
         {
@@ -872,6 +912,15 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
 
     use rayon::prelude::*;
 
+    let root = find_project_root(path);
+    let canon_path_norm = aden_paths::strip_verbatim(
+        &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    );
+    let path_rel_to_root = canon_path_norm
+        .strip_prefix(&root)
+        .ok()
+        .map(Path::to_path_buf);
+
     // Read each on-disk doc once in parallel to collect anchors, refs, and incomplete-contract checks.
     // `collect_refs` (not a per-line `find_refs` loop) skips delimited
     // listing/literal blocks so `<<x>>` examples inside ----/.... code blocks
@@ -882,6 +931,7 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
         anchors: HashSet<String>,
         refs: Vec<String>,
         incomplete: Option<String>,
+        adoc_text: Option<String>,
     }
     let parsed_docs = doc_files
         .par_iter()
@@ -890,17 +940,21 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
             let anchors = collect_anchors(&text);
             let refs = collect_refs(&text);
             let incomplete = incomplete_contract_warning(p, &text);
+            let keep_text = p.extension().and_then(|e| e.to_str()) == Some("adoc");
             Ok(ParsedCheckDoc {
                 path: p,
                 anchors,
                 refs,
                 incomplete,
+                adoc_text: keep_text.then_some(text),
             })
         })
         .collect::<std::io::Result<Vec<_>>>()?;
 
     let mut doc_refs: Vec<(&PathBuf, Vec<String>)> = Vec::with_capacity(parsed_docs.len());
     let mut incomplete_contracts: Vec<String> = Vec::new();
+    let mut preloaded_adoc: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for doc in parsed_docs {
         all_anchors.extend(doc.anchors);
         if !doc.refs.is_empty() {
@@ -908,6 +962,15 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
         }
         if let Some(msg) = doc.incomplete {
             incomplete_contracts.push(msg);
+        }
+        if let Some(text) = doc.adoc_text {
+            let rel_opt = path_rel_to_root
+                .as_ref()
+                .and_then(|base| doc.path.strip_prefix(path).ok().map(|tail| base.join(tail)))
+                .or_else(|| doc.path.strip_prefix(&root).ok().map(Path::to_path_buf));
+            if let Some(rel) = rel_opt {
+                preloaded_adoc.insert(normalize_sep(&rel), text);
+            }
         }
     }
 
@@ -992,8 +1055,6 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
         }
     }
 
-    let root = find_project_root(path);
-
     let hash_issues = check_hashes(&graph, &root);
     if hash_issues.is_empty() {
         messages.push("INFO: All source_hash values valid.".to_string());
@@ -1023,7 +1084,7 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
     // Documentation path references: catch prose docs that point at a repo file
     // which has MOVED or been renamed (the `aden://` anchor case is covered by
     // typed-edge/BrokenReference checks above; this covers raw path strings).
-    let doc_path_issues = check_doc_path_references(&root);
+    let doc_path_issues = check_doc_path_references_with_preloaded(&root, &preloaded_adoc);
     if doc_path_issues.is_empty() {
         messages.push("INFO: All documentation path references resolve.".to_string());
     } else {
@@ -1047,8 +1108,16 @@ pub fn perform_check(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Err
 /// relative to the doc's own directory, or to the repo root when it starts with a
 /// real top-level directory. URLs, anchors, globs, and placeholders are
 /// skipped. Lines with `aden:allow-path` are exempt.
+#[cfg_attr(not(test), allow(dead_code))]
 fn check_doc_path_references(root: &Path) -> Vec<String> {
-    use std::collections::HashSet;
+    check_doc_path_references_with_preloaded(root, &std::collections::HashMap::new())
+}
+
+fn check_doc_path_references_with_preloaded(
+    root: &Path,
+    preloaded: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
 
     let top_dirs: HashSet<String> = match std::fs::read_dir(root) {
         Ok(rd) => rd
@@ -1078,17 +1147,23 @@ fn check_doc_path_references(root: &Path) -> Vec<String> {
     let per_doc: Vec<Vec<(String, String)>> = docs
         .par_iter()
         .map(|doc| {
-            let Ok(content) = std::fs::read_to_string(doc) else {
-                return Vec::new();
+            let rel_path = doc.strip_prefix(root).unwrap_or(doc);
+            let rel_key = normalize_sep(rel_path);
+            let owned_content;
+            let content = if let Some(cached) = preloaded.get(&rel_key) {
+                cached.as_str()
+            } else {
+                let Ok(read) = std::fs::read_to_string(doc) else {
+                    return Vec::new();
+                };
+                owned_content = read;
+                owned_content.as_str()
             };
-            let rel_doc = doc
-                .strip_prefix(root)
-                .unwrap_or(doc)
-                .to_string_lossy()
-                .to_string();
+            let rel_doc = rel_path.to_string_lossy().to_string();
             let doc_dir = doc.parent().unwrap_or(root);
             let mut in_fence = false;
             let mut doc_seen: HashSet<String> = HashSet::new();
+            let mut exists_cache: HashMap<PathBuf, bool> = HashMap::new();
             let mut doc_findings: Vec<(String, String)> = Vec::new();
             for (i, line) in content.lines().enumerate() {
                 let t = line.trim_start();
@@ -1105,20 +1180,27 @@ fn check_doc_path_references(root: &Path) -> Vec<String> {
                     .chain(ADOC_LINK_RE.captures_iter(&scan_line))
                     .filter_map(|c| c.get(1).map(|m| m.as_str()));
                 for target in targets {
-                    if let Some(resolved) = resolve_doc_link(target, doc_dir, root, &top_dirs)
-                        && !resolved.exists()
-                    {
-                        let key = format!("{rel_doc}|{target}");
-                        if doc_seen.insert(key.clone()) {
-                            doc_findings.push((
-                                key,
-                                format!(
-                                    "ERROR: {}:{} link references missing path '{}' (moved/renamed?)",
-                                    rel_doc,
-                                    i + 1,
-                                    target
-                                ),
-                            ));
+                    if let Some(resolved) = resolve_doc_link(target, doc_dir, root, &top_dirs) {
+                        let exists = if let Some(&cached) = exists_cache.get(&resolved) {
+                            cached
+                        } else {
+                            let present = resolved.exists();
+                            exists_cache.insert(resolved, present);
+                            present
+                        };
+                        if !exists {
+                            let key = format!("{rel_doc}|{target}");
+                            if doc_seen.insert(key.clone()) {
+                                doc_findings.push((
+                                    key,
+                                    format!(
+                                        "ERROR: {}:{} link references missing path '{}' (moved/renamed?)",
+                                        rel_doc,
+                                        i + 1,
+                                        target
+                                    ),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1258,27 +1340,16 @@ fn collect_store_entries(path: &Path) -> Vec<(PathBuf, String)> {
             .collect();
     }
 
-    let Ok(storage) = Storage::open_existing(store_str) else {
+    let Ok(storage) = Storage::open_read_only(store_str) else {
         return Vec::new();
     };
-    let Ok(docs) = storage.get_all_documents() else {
-        return Vec::new();
-    };
-    // `get_all_documents` returns a HashMap → `into_values()` yields a NON-deterministic
-    // order. That order feeds the index build and decides anchor-collision winners (two
-    // files can share a basename-anchor, e.g. `router_test.go#TestRouter`), perturbing
-    // the index and making retrieval non-reproducible. Sort by (anchor, source_file) so
-    // the build — and the collision winner — is identical regardless of store order.
-    let mut docs: Vec<_> = docs.into_values().collect();
-    docs.sort_by(|a, b| {
-        a.anchor.cmp(&b.anchor).then_with(|| {
-            a.attributes
-                .get("source_file")
-                .cmp(&b.attributes.get("source_file"))
-        })
-    });
-    docs.into_iter()
-        .map(|doc| {
+    let out = std::cell::RefCell::new(Vec::new());
+    let res = storage.visit_documents_ordered(
+        &mut |count| {
+            out.borrow_mut().reserve(count);
+            Ok(())
+        },
+        &mut |_anchor, doc| {
             // Use the recorded source file as the synthetic path when available
             // so snippets and locate-style lookups point at the real code.
             let synthetic = doc
@@ -1286,9 +1357,15 @@ fn collect_store_entries(path: &Path) -> Vec<(PathBuf, String)> {
                 .get("source_file")
                 .cloned()
                 .unwrap_or_else(|| doc.anchor.clone());
-            (PathBuf::from(synthetic), index_text(&doc))
-        })
-        .collect()
+            out.borrow_mut()
+                .push((PathBuf::from(synthetic), index_text(&doc)));
+            Ok(())
+        },
+    );
+    if res.is_err() {
+        return Vec::new();
+    }
+    out.into_inner()
 }
 
 /// Emit a store `Document` as AsciiDoc for the search index, with *volatile* metadata
@@ -1297,11 +1374,20 @@ fn collect_store_entries(path: &Path) -> Vec<(PathBuf, String)> {
 /// tokens and makes the index non-deterministic. (It stays in the on-disk/store
 /// contract — this only affects what gets tokenised into the index.)
 fn index_text(doc: &aden_core::Document) -> String {
-    aden_emit::emit_document(doc)
-        .lines()
-        .filter(|l| !l.trim_start().starts_with(":last-verified:"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let emitted = aden_emit::emit_document(doc);
+    let mut out = String::with_capacity(emitted.len());
+    let mut first = true;
+    for line in emitted.lines() {
+        if line.trim_start().starts_with(":last-verified:") {
+            continue;
+        }
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(line);
+    }
+    out
 }
 
 /// Load the search index from disk cache, or build and cache it.
@@ -1682,14 +1768,68 @@ pub fn query_index_with_navigation(
     root: &Path,
 ) -> Vec<aden_index::SearchResult> {
     let base = query_index(index, query);
-    if std::env::var_os("ADEN_NAV_FUSION_OFF").is_some()
-        || !results_are_predominantly_prose(&base)
-        || results_are_chronological(&base)
-        || native_top_file_consensus(&base, root) >= 3
-    {
+    if std::env::var_os("ADEN_NAV_FUSION_OFF").is_some() {
+        return base;
+    }
+    if !results_are_predominantly_prose(&base) {
+        return diversify_code_tail(base, root);
+    }
+    if results_are_chronological(&base) || native_top_file_consensus(&base, root) >= 3 {
         return base;
     }
     fuse_conventional_file_rank(index, base, query, root)
+}
+
+/// Cap single-file dominance across ranks `5..20` for code queries while leaving
+/// top 5 intact and preserving total results (deferred hits sit just after 20).
+fn diversify_code_tail(
+    base: Vec<aden_index::SearchResult>,
+    root: &Path,
+) -> Vec<aden_index::SearchResult> {
+    const KEEP_TOP: usize = 5;
+    const WINDOW_END: usize = 20;
+    const MAX_PER_FILE: usize = 3;
+
+    if base.len() <= KEEP_TOP {
+        return base;
+    }
+    let original_scores: Vec<f64> = base.iter().map(|r| r.score).collect();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(base.len());
+    let mut deferred = Vec::new();
+    let mut tail = Vec::new();
+
+    for (idx, item) in base.into_iter().enumerate() {
+        let key = source_key(&item.source_path, root);
+        if idx < KEEP_TOP {
+            if !key.is_empty() {
+                *counts.entry(key).or_default() += 1;
+            }
+            out.push(item);
+        } else if out.len() < WINDOW_END {
+            let count = if key.is_empty() {
+                0
+            } else {
+                counts.get(&key).copied().unwrap_or(0)
+            };
+            if count < MAX_PER_FILE {
+                if !key.is_empty() {
+                    counts.insert(key, count + 1);
+                }
+                out.push(item);
+            } else {
+                deferred.push(item);
+            }
+        } else {
+            tail.push(item);
+        }
+    }
+    out.extend(deferred);
+    out.extend(tail);
+    for (result, score) in out.iter_mut().zip(original_scores) {
+        result.score = score;
+    }
+    out
 }
 
 fn results_are_predominantly_prose(results: &[aden_index::SearchResult]) -> bool {
@@ -2241,14 +2381,49 @@ pub fn extract_joined_attribute(doc: &aden_core::Document, key: &str) -> Vec<Str
 /// via the gen cache (file → anchors recorded by gen itself), so the whole
 /// pass costs one `git log` — no store scan. Non-repos and git failures
 /// degrade to no edges.
-pub fn cochange_pairs(
-    root: &std::path::Path,
+/// Fetch raw non-merge commit file lists for co-change analysis.
+/// Split from [`cochange_pairs_from_log`] so callers can overlap the `git log`
+/// subprocess with source parsing before `cache.entries` is finalized.
+pub fn fetch_git_cochange_log(root: &std::path::Path) -> Option<String> {
+    const COCHANGE_COMMITS: &str = "1000";
+
+    let has_git = std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+        || root.ancestors().any(|dir| dir.join(".git").exists());
+    if !has_git {
+        return None;
+    }
+
+    let out = std::process::Command::new("git")
+        .args([
+            "log",
+            "--no-merges",
+            "-n",
+            COCHANGE_COMMITS,
+            "--pretty=format:@@",
+            "--name-only",
+        ])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Pair-count modules from a pre-fetched git log output using `cache.entries`.
+pub fn cochange_pairs_from_log(
     cache: &crate::types::GenCache,
+    log: Option<&str>,
 ) -> Vec<crate::types::CochangePair> {
     use std::collections::BTreeMap;
-    const COCHANGE_COMMITS: &str = "1000";
     const COCHANGE_MAX_FILES: usize = 20;
     const COCHANGE_THRESHOLD: u32 = 3;
+
+    let Some(log) = log else {
+        return Vec::new();
+    };
 
     // Repo-relative file → file-level anchor: the `#`-stripped prefix of the
     // file's first symbol anchor (code files have exactly one). Files with no
@@ -2271,25 +2446,6 @@ pub fn cochange_pairs(
     for (f, a) in &file_anchor {
         anchor_file.entry(a.as_str()).or_insert(f);
     }
-
-    let Ok(out) = std::process::Command::new("git")
-        .args([
-            "log",
-            "--no-merges",
-            "-n",
-            COCHANGE_COMMITS,
-            "--pretty=format:@@",
-            "--name-only",
-        ])
-        .current_dir(root)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let log = String::from_utf8_lossy(&out.stdout);
 
     let mut counts: BTreeMap<(String, String), u32> = BTreeMap::new();
     for block in log.split("@@") {
@@ -2360,6 +2516,54 @@ mod tests {
         assert!(results_are_predominantly_prose(&results));
         results[0] = retrieval_result("aden://module/repo/extra", "lib.rs", 1.0);
         assert!(!results_are_predominantly_prose(&results));
+    }
+
+    #[test]
+    fn diversify_code_tail_preserves_top5_and_bounds_ranks_5_to_20() {
+        let root = Path::new(".");
+        let mut results = Vec::new();
+        for i in 0..8 {
+            results.push(retrieval_result(
+                &format!("aden://module/c/src/hot.rs#hot_{i}"),
+                "src/hot.rs",
+                100.0 - i as f64,
+            ));
+        }
+        for i in 0..6 {
+            results.push(retrieval_result(
+                &format!("aden://module/c/src/mid.rs#mid_{i}"),
+                "src/mid.rs",
+                80.0 - i as f64,
+            ));
+        }
+        for i in 0..16 {
+            results.push(retrieval_result(
+                &format!("aden://module/c/src/other_{i}.rs#other_{i}"),
+                &format!("src/other_{i}.rs"),
+                50.0 - i as f64,
+            ));
+        }
+        let total = results.len();
+        let diversified = diversify_code_tail(results, root);
+        assert_eq!(diversified.len(), total);
+        for (i, item) in diversified.iter().enumerate().take(5) {
+            assert_eq!(item.anchor, format!("aden://module/c/src/hot.rs#hot_{i}"));
+        }
+        let hot_in_top20 = diversified
+            .iter()
+            .take(20)
+            .filter(|r| r.source_path == Path::new("src/hot.rs"))
+            .count();
+        let mid_in_top20 = diversified
+            .iter()
+            .take(20)
+            .filter(|r| r.source_path == Path::new("src/mid.rs"))
+            .count();
+        assert_eq!(hot_in_top20, 5, "ranks 5..20 must add 0 more hot.rs hits");
+        assert_eq!(mid_in_top20, 3, "ranks 5..20 must cap mid.rs at 3 hits");
+        for pair in diversified.windows(2) {
+            assert!(pair[0].score >= pair[1].score);
+        }
     }
 
     #[test]
