@@ -2,7 +2,73 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use aden_store::{GraphStorage, StoreError};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+
+/// Lookup abstraction over the symbol-name index so owned (`Cow`) and borrowed
+/// (`&str`) maps work identically in production linking and unit tests.
+trait NameLookup<'a> {
+    fn get_cands(&self, key: &str) -> Option<&[&'a str]>;
+    fn contains_name(&self, key: &str) -> bool {
+        self.get_cands(key).is_some()
+    }
+}
+
+impl<'a> NameLookup<'a> for HashMap<&str, Vec<&'a str>> {
+    fn get_cands(&self, key: &str) -> Option<&[&'a str]> {
+        self.get(key).map(Vec::as_slice)
+    }
+}
+
+impl<'a> NameLookup<'a> for HashMap<Cow<'_, str>, Vec<&'a str>> {
+    fn get_cands(&self, key: &str) -> Option<&[&'a str]> {
+        self.get(key).map(Vec::as_slice)
+    }
+}
+
+/// Strip balanced `<...>` generic argument/parameter lists from a symbol or
+/// call path without consuming `->` arrows, and collapse turbofish `::::`
+/// separators into `::` (e.g. `Vec::<i32>::new` → `Vec::new`,
+/// `Boxed<T>::new` → `Boxed::new`).
+fn strip_balanced_generics(input: &str) -> Cow<'_, str> {
+    if !input.contains('<') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let len = ch.len_utf8();
+        if ch == '<' {
+            depth += 1;
+        } else if ch == '>' && depth > 0 {
+            // Do not treat the `>` of `->` as closing a generic list.
+            let prev_is_dash = i > 0 && bytes[i - 1] == b'-';
+            if !prev_is_dash {
+                depth -= 1;
+            }
+        } else if depth == 0 {
+            out.push(ch);
+        }
+        i += len;
+    }
+    while out.contains("::::") {
+        out = out.replace("::::", "::");
+    }
+    Cow::Owned(out)
+}
+
+/// Normalize a Rust crate/module name for cross-crate comparison (`aden_store` ↔ `aden-store`).
+fn crate_names_match(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes().zip(b.bytes()).all(|(x, y)| {
+            let nx = if x == b'_' { b'-' } else { x };
+            let ny = if y == b'_' { b'-' } else { y };
+            nx.eq_ignore_ascii_case(&ny)
+        })
+}
 
 /// The per-kind edge record slices `link_store_edges` writes, bundled into one
 /// argument. Every record is the same shape (anchor -> target list); the field
@@ -122,10 +188,10 @@ fn is_adr_doc_anchor(anchor: &str) -> bool {
 /// an unrelated method (`Index::finalize`) while the call is an external trait
 /// method. Bare exact names may still unique-win across crates (real public
 /// API calls); only the `recv.method` / `Type::method` fallback is strict.
-fn resolve_callee<'a>(
+fn resolve_callee<'a, I: NameLookup<'a> + ?Sized>(
     callee: &str,
     caller: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
 ) -> Option<&'a str> {
     // A language extractor may prove a lexical same-file target. An explicit
     // anchor is authoritative and must never fall back to a different symbol.
@@ -146,20 +212,61 @@ fn resolve_callee<'a>(
     if let Some(method) = strip_self_receiver(callee)
         && is_plain_ident(method)
         && let Some(qualified) = enclosing_qualified(caller, method)
-        && let Some(t) = name_index.get(qualified.as_str())
+        && let Some(t) = name_index.get_cands(qualified.as_str())
         && let Some(r) = pick(t)
     {
         return Some(r);
     }
-    if let Some(t) = name_index.get(callee)
+    let norm = strip_balanced_generics(callee);
+    let norm_ref = norm.as_ref();
+    if let Some(t) = name_index.get_cands(norm_ref)
         && let Some(r) = pick(t)
     {
         return Some(r);
     }
-    let base = callee.rsplit(['.', ':']).next().unwrap_or(callee);
-    if base != callee
+    // Cross-crate / module-qualified Rust path resolution (e.g.
+    // `aden_store::SqliteStorage::open_read_only_pinned_revision` or
+    // `crate::sub::Widget::new`): match progressively shorter `::`-qualified
+    // suffixes while scoping candidates to the leading crate so same-name
+    // decoys in unrelated crates are never linked.
+    if let Some((head, mut tail)) = norm_ref.split_once("::") {
+        let target_crate = match head {
+            "crate" | "self" | "super" => caller_crate,
+            "" => None,
+            other => Some(other),
+        };
+        while let Some(suffix) = Some(tail).filter(|s| s.contains("::")) {
+            if let Some(cands) = name_index.get_cands(suffix)
+                && let Some(expected_crate) = target_crate
+            {
+                let matched: Vec<&'a str> = cands
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        module_from_anchor(c).is_some_and(|m| crate_names_match(m, expected_crate))
+                    })
+                    .collect();
+                if matched.len() == 1 {
+                    return Some(matched[0]);
+                }
+                if let Some(r) = pick(&matched) {
+                    return Some(r);
+                }
+            }
+            match suffix.split_once("::") {
+                Some((_, next)) => tail = next,
+                None => break,
+            }
+        }
+        // Explicit static/type-qualified calls (`Vec::new`, `HashSet::new`,
+        // `Other::foo`) must never fall back to a different type's same-file
+        // method via bare trailing name.
+        return None;
+    }
+    let base = norm_ref.rsplit('.').next().unwrap_or(norm_ref);
+    if base != norm_ref
         && !base.is_empty()
-        && let Some(t) = name_index.get(base)
+        && let Some(t) = name_index.get_cands(base)
         && let Some(r) = pick_local_same_module(t, caller_file, caller_crate)
     {
         return Some(r);
@@ -227,9 +334,9 @@ fn is_known_ts_external(callee: &str) -> bool {
     )
 }
 
-fn ts_module_callee<'a>(
+fn ts_module_callee<'a, 'b, I: NameLookup<'b> + ?Sized>(
     callee: &'a str,
-    name_index: &HashMap<&str, Vec<&str>>,
+    name_index: &I,
 ) -> Option<(&'a str, &'a str)> {
     if callee.contains("::") {
         return None;
@@ -259,8 +366,8 @@ fn ts_module_callee<'a>(
         && (specifier.contains('/')
             || is_known_ts_external(callee)
             || (!matches!(package, "this" | "super")
-                && !name_index.contains_key(package)
-                && !name_index.contains_key(callee)))
+                && !name_index.contains_name(package)
+                && !name_index.contains_name(callee)))
     {
         return Some((specifier, symbol));
     }
@@ -423,10 +530,10 @@ fn pick_imported_symbol<'a>(
     Ok(None)
 }
 
-fn resolve_callee_with_files<'a>(
+fn resolve_callee_with_files<'a, I: NameLookup<'a> + ?Sized>(
     callee: &str,
     caller: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
     files: &TsFileIndex<'a>,
     is_callable: &mut impl FnMut(&'a str) -> Result<bool, StoreError>,
 ) -> Result<Option<&'a str>, StoreError> {
@@ -528,16 +635,16 @@ const UNAMBIGUOUS_NAME_FLOOR: usize = 4;
 /// false-positive guard validated in the prose-mention-autolink research).
 /// Candidates are filtered to code-backed module anchors first, so a doc
 /// heading that happens to share the name cannot create ambiguity.
-fn resolve_unambiguous_code<'a>(
+fn resolve_unambiguous_code<'a, I: NameLookup<'a> + ?Sized>(
     name: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
 ) -> Option<&'a str> {
     let lookup = |key: &str| -> Option<&'a str> {
         if key.len() < UNAMBIGUOUS_NAME_FLOOR {
             return None;
         }
         let mut code_cands = name_index
-            .get(key)?
+            .get_cands(key)?
             .iter()
             .copied()
             .filter(|a| is_code_module_anchor(a));
@@ -575,25 +682,25 @@ fn is_code_module_anchor(anchor: &str) -> bool {
 /// trailing-segment fallback (unlike `resolve_callee`): for `Implements`/
 /// `Mutates` targets a bare-method fallback could forge an edge to an
 /// unrelated same-named symbol, which is worse than no edge.
-fn resolve_exact<'a>(
+fn resolve_exact<'a, I: NameLookup<'a> + ?Sized>(
     name: &str,
     caller: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
 ) -> Option<&'a str> {
     if name.starts_with("aden://module/") {
         return resolve_anchor_target(name, name_index);
     }
-    let cands = name_index.get(name)?;
+    let cands = name_index.get_cands(name)?;
     pick_local(cands, anchor_file(caller), module_from_anchor(caller))
 }
 
-fn resolve_anchor_target<'a>(
+fn resolve_anchor_target<'a, I: NameLookup<'a> + ?Sized>(
     target: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
 ) -> Option<&'a str> {
     let (_, fragment) = target.rsplit_once('#')?;
     name_index
-        .get(fragment)?
+        .get_cands(fragment)?
         .iter()
         .copied()
         .find(|candidate| *candidate == target)
@@ -610,10 +717,10 @@ fn resolve_anchor_target<'a>(
 ///
 /// Every step is an EXACT lookup via [`resolve_exact`]; an external trait
 /// (`fmt::Display`) simply resolves nowhere and produces no edge.
-fn resolve_implements<'a>(
+fn resolve_implements<'a, I: NameLookup<'a> + ?Sized>(
     target: &str,
     caller: &str,
-    name_index: &HashMap<&str, Vec<&'a str>>,
+    name_index: &I,
 ) -> Option<&'a str> {
     if target.starts_with("aden://module/") {
         return resolve_anchor_target(target, name_index);
@@ -834,16 +941,16 @@ enum DropReason {
 
 /// Classify a callee that did not link. Import and builtin spellings should
 /// never count an unrelated project symbol with the same trailing name.
-fn classify_drop(
+fn classify_drop<'a, I: NameLookup<'a> + ?Sized>(
     callee: &str,
     caller_file: Option<&str>,
-    name_index: &HashMap<&str, Vec<&str>>,
+    name_index: &I,
 ) -> DropReason {
     let from_ts = caller_file.is_some_and(|file| ts_file_stem(file).is_some());
     if has_explicit_ts_module_prefix(callee) || (from_ts && is_known_ts_external(callee)) {
         return DropReason::Unresolved;
     }
-    let count = |name: &str| name_index.get(name).map(|c| c.len()).unwrap_or(0);
+    let count = |name: &str| name_index.get_cands(name).map(|c| c.len()).unwrap_or(0);
     if count(callee) > 0 {
         // The full (qualified) name itself is defined somewhere — a genuine
         // internal name collision the locality heuristic couldn't break.
@@ -883,27 +990,42 @@ fn classify_drop(
         DropReason::Ambiguous
     }
 }
-fn build_symbol_name_index(anchors: &HashSet<String>) -> HashMap<&str, Vec<&str>> {
-    let mut name_index: HashMap<&str, Vec<&str>> = HashMap::new();
+fn build_symbol_name_index(anchors: &HashSet<String>) -> HashMap<Cow<'_, str>, Vec<&str>> {
+    let mut name_index: HashMap<Cow<'_, str>, Vec<&str>> = HashMap::new();
     for anchor in anchors {
         if let Some(hash) = anchor.rfind('#') {
             let name = &anchor[hash + 1..];
             if name.starts_with("macro-api::") || name.is_empty() {
                 continue;
             }
-            name_index.entry(name).or_default().push(anchor.as_str());
+            name_index
+                .entry(Cow::Borrowed(name))
+                .or_default()
+                .push(anchor.as_str());
+            if name.contains('<') {
+                let stripped = strip_balanced_generics(name);
+                if stripped.as_ref() != name && !stripped.is_empty() {
+                    name_index
+                        .entry(Cow::Owned(stripped.into_owned()))
+                        .or_default()
+                        .push(anchor.as_str());
+                }
+            }
             if let Some(method) = name.rsplit(['.', ':']).next()
                 && method != name
                 && !method.is_empty()
             {
-                name_index.entry(method).or_default().push(anchor.as_str());
+                name_index
+                    .entry(Cow::Borrowed(method))
+                    .or_default()
+                    .push(anchor.as_str());
             }
         } else if anchor.starts_with("aden://doc/")
             && let Some(fragment) = anchor.rsplit('/').next()
             && !fragment.is_empty()
         {
             name_index
-                .entry(fragment)
+                .entry(Cow::Borrowed(fragment))
                 .or_default()
                 .push(anchor.as_str());
         }
@@ -2009,7 +2131,7 @@ mod link_tests {
         );
         // External trait (`Display::fmt`): nothing resolves → no edge.
         assert_eq!(
-            resolve_implements("Display::fmt", caller, &HashMap::new()),
+            resolve_implements("Display::fmt", caller, &HashMap::<&str, Vec<&str>>::new()),
             None
         );
         // CRITICAL: a same-named method elsewhere must not be picked up.
