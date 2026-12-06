@@ -1,0 +1,252 @@
+// Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Focused positive & negative regression fixtures for Rust call-edge accuracy:
+//! - External static type calls (`Vec::new`, `HashSet::new`) never hijack a
+//!   same-file method (`Widget::new`).
+//! - Generic impl calls (`Boxed::<i32>::new`) resolve to `Boxed<T>::new` while
+//!   `Vec::<i32>::new` stays unlinked.
+//! - Cross-crate `use path as Alias` calls (`use store_pkg::SqliteStorage as
+//!   Storage; Storage::open_read_only_pinned_revision(...)`) resolve to the
+//!   aliased crate across both fresh and incremental `gen`, while a same-name
+//!   decoy in an unrelated crate stays unlinked.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "aden-edge-accuracy-{label}-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn scaffold_files(label: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let root = unique_dir(label);
+    let project = root.join("project");
+    let data = root.join("data");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    for (rel, body) in files {
+        let p = project.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, body).unwrap();
+    }
+    (project, data)
+}
+
+fn run_gen(project: &Path, data: &Path) {
+    let out = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args(["gen", "."])
+        .current_dir(project)
+        .env("ADEN_DATA_DIR", data)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "aden gen failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args([
+            "query",
+            "--backlinks",
+            symbol,
+            "--depth",
+            "1",
+            "--format",
+            "json",
+        ])
+        .current_dir(project)
+        .env("ADEN_DATA_DIR", data)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "aden query failed for {symbol}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    val["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["depth"].as_u64() == Some(1))
+        .filter(|item| {
+            item["via_edge_types"]
+                .as_array()
+                .is_some_and(|edges| edges.iter().any(|e| e.as_str() == Some("Calls")))
+        })
+        .filter_map(|item| item["anchor"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn external_type_static_calls_do_not_link_to_same_file_method() {
+    let src = r#"
+use std::collections::HashSet;
+
+pub struct Widget;
+impl Widget {
+    pub fn new() -> Self {
+        Widget
+    }
+}
+
+pub fn make_widget() -> Widget {
+    Widget::new()
+}
+
+pub fn uses_std() {
+    let _v: Vec<i32> = Vec::new();
+    let _s: HashSet<i32> = HashSet::new();
+}
+"#;
+    let (project, data) = scaffold_files("std-static", &[("src/lib.rs", src)]);
+    run_gen(&project, &data);
+
+    let callers = direct_call_backlinks(&project, &data, "Widget::new");
+    assert!(
+        callers.iter().any(|a| a.ends_with("#make_widget")),
+        "expected make_widget to call Widget::new; got {callers:?}"
+    );
+    assert!(
+        !callers.iter().any(|a| a.ends_with("#uses_std")),
+        "Vec::new / HashSet::new must NOT link to Widget::new; got {callers:?}"
+    );
+}
+
+#[test]
+fn generic_impl_static_call_resolves_to_generic_method() {
+    let src = r#"
+pub struct Boxed<T>(pub T);
+impl<T> Boxed<T> {
+    pub fn new(v: T) -> Self {
+        Boxed(v)
+    }
+}
+
+pub fn build_boxed() -> Boxed<i32> {
+    Boxed::<i32>::new(42)
+}
+
+pub fn uses_vec() {
+    let _v = Vec::<i32>::new();
+}
+"#;
+    let (project, data) = scaffold_files("generic-static", &[("src/lib.rs", src)]);
+    run_gen(&project, &data);
+
+    let callers = direct_call_backlinks(&project, &data, "Boxed<T>::new");
+    assert!(
+        callers.iter().any(|a| a.ends_with("#build_boxed")),
+        "expected build_boxed to call Boxed<T>::new; got {callers:?}"
+    );
+    assert!(
+        !callers.iter().any(|a| a.ends_with("#uses_vec")),
+        "Vec::<i32>::new must NOT link to Boxed<T>::new; got {callers:?}"
+    );
+}
+
+#[test]
+fn rust_use_alias_links_cross_crate_caller_and_rejects_same_name_decoy() {
+    let store_toml = "[package]\nname = \"store-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let store_rs = r#"
+pub struct SqliteStorage;
+impl SqliteStorage {
+    pub fn open_read_only_pinned_revision(_path: &str, _rev: &str) -> Self {
+        SqliteStorage
+    }
+}
+"#;
+    let decoy_toml = "[package]\nname = \"decoy-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let decoy_rs = r#"
+pub struct SqliteStorage;
+impl SqliteStorage {
+    pub fn open_read_only_pinned_revision(_path: &str, _rev: &str) -> Self {
+        SqliteStorage
+    }
+}
+"#;
+    let graph_toml = "[package]\nname = \"graph-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let graph_rs = r#"
+use store_pkg::SqliteStorage as Storage;
+
+pub fn open_store_with_revision(path: &str, rev: &str) -> Storage {
+    Storage::open_read_only_pinned_revision(path, rev)
+}
+"#;
+    let (project, data) = scaffold_files(
+        "rust-use-alias",
+        &[
+            ("crates/store-pkg/Cargo.toml", store_toml),
+            ("crates/store-pkg/src/lib.rs", store_rs),
+            ("crates/decoy-pkg/Cargo.toml", decoy_toml),
+            ("crates/decoy-pkg/src/lib.rs", decoy_rs),
+            ("crates/graph-pkg/Cargo.toml", graph_toml),
+            ("crates/graph-pkg/src/lib.rs", graph_rs),
+        ],
+    );
+
+    // 1. Fresh index
+    run_gen(&project, &data);
+    let real_anchor = "aden://module/store-pkg/src#SqliteStorage::open_read_only_pinned_revision";
+    let decoy_anchor = "aden://module/decoy-pkg/src#SqliteStorage::open_read_only_pinned_revision";
+
+    let real_callers = direct_call_backlinks(&project, &data, real_anchor);
+    assert!(
+        real_callers
+            .iter()
+            .any(|a| a.ends_with("#open_store_with_revision")),
+        "expected aliased caller to link to store-pkg; got {real_callers:?}"
+    );
+    let decoy_callers = direct_call_backlinks(&project, &data, decoy_anchor);
+    assert!(
+        decoy_callers.is_empty(),
+        "same-name decoy in decoy-pkg must stay unlinked; got {decoy_callers:?}"
+    );
+
+    // 2. Incremental refresh after editing the caller file
+    let updated_graph_rs = format!(
+        "{graph_rs}\npub fn second_caller(p: &str, r: &str) -> Storage {{\n    Storage::open_read_only_pinned_revision(p, r)\n}}\n"
+    );
+    std::fs::write(
+        project.join("crates/graph-pkg/src/lib.rs"),
+        updated_graph_rs,
+    )
+    .unwrap();
+    run_gen(&project, &data);
+
+    let real_callers_after = direct_call_backlinks(&project, &data, real_anchor);
+    assert!(
+        real_callers_after
+            .iter()
+            .any(|a| a.ends_with("#open_store_with_revision"))
+            && real_callers_after
+                .iter()
+                .any(|a| a.ends_with("#second_caller")),
+        "expected both aliased callers after incremental gen; got {real_callers_after:?}"
+    );
+    let decoy_callers_after = direct_call_backlinks(&project, &data, decoy_anchor);
+    assert!(
+        decoy_callers_after.is_empty(),
+        "decoy must stay unlinked after incremental gen; got {decoy_callers_after:?}"
+    );
+}
