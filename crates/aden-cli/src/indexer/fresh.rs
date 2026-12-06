@@ -626,8 +626,8 @@ pub(crate) fn run_with_optimistic_freshness<T, E, F>(
 where
     F: FnMut() -> Result<(T, Option<ReadObservation>), E>,
 {
-    run_with_optimistic_freshness_with(path, use_optimistic, op, |target| {
-        ensure_fresh_with_policy(target, policy);
+    run_with_optimistic_freshness_with(path, use_optimistic, op, |target, already_stale| {
+        ensure_fresh_with_policy_known_stale(target, policy, already_stale);
     })
 }
 
@@ -639,7 +639,7 @@ fn run_with_optimistic_freshness_with<T, E, F, R>(
 ) -> Result<T, E>
 where
     F: FnMut() -> Result<(T, Option<ReadObservation>), E>,
-    R: FnMut(&Path),
+    R: FnMut(&Path, bool),
 {
     if use_optimistic && let Some(expected_rev) = can_attempt_optimistic_read(path) {
         set_refresh_cause(0);
@@ -655,14 +655,22 @@ where
                 return Ok(value);
             }
             Err(err) if skip_auto_gen_on_read() => return Err(err),
+            Ok((_, Some(obs))) => {
+                // The optimistic read already fingerprinted the live tree and observed
+                // staleness — pass that through so ensure_fresh skips a duplicate scan.
+                let already_stale = obs.freshness != Freshness::Current;
+                refresh(path, already_stale);
+                let (value, _) = op()?;
+                return Ok(value);
+            }
             _ => {
-                refresh(path);
+                refresh(path, false);
                 let (value, _) = op()?;
                 return Ok(value);
             }
         }
     }
-    refresh(path);
+    refresh(path, false);
     let (value, _) = op()?;
     Ok(value)
 }
@@ -772,6 +780,14 @@ pub fn ensure_fresh_decision(path: &Path) {
 }
 
 pub fn ensure_fresh_with_policy(path: &Path, policy: FreshPolicy) {
+    ensure_fresh_with_policy_known_stale(path, policy, false);
+}
+
+fn ensure_fresh_with_policy_known_stale(
+    path: &Path,
+    policy: FreshPolicy,
+    already_observed_stale: bool,
+) {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::EnsureFresh);
     set_refresh_cause(0);
     let authoritative_deadline = begin_authoritative_deadline();
@@ -797,14 +813,14 @@ pub fn ensure_fresh_with_policy(path: &Path, policy: FreshPolicy) {
     }
 
     if skip_auto {
-        if index_is_stale_for_project(&paths) {
+        if already_observed_stale || index_is_stale_for_project(&paths) {
             set_refresh_cause(5);
             enforce_authoritative(&paths);
         }
         complete_authoritative_deadline(authoritative_deadline);
         return;
     }
-    if !index_is_stale_for_project(&paths) {
+    if !already_observed_stale && !index_is_stale_for_project(&paths) {
         complete_authoritative_deadline(authoritative_deadline);
         return;
     }
@@ -1123,7 +1139,9 @@ mod skip_auto_gen_tests {
         std::fs::write(&src, "pub fn one() {}\n").unwrap();
 
         crate::indexer::r#gen::cmd_gen_silent(root).unwrap();
-        let refresh = |p: &Path| {
+        let last_already_stale = std::cell::Cell::new(None);
+        let refresh = |p: &Path, already_stale: bool| {
+            last_already_stale.set(Some(already_stale));
             crate::indexer::r#gen::cmd_gen_silent(p).unwrap();
         };
 
@@ -1162,6 +1180,11 @@ mod skip_auto_gen_tests {
                 dirty_calls, 2,
                 "dirty optimistic read must refresh and retry once"
             );
+            assert_eq!(
+                last_already_stale.get(),
+                Some(true),
+                "dirty optimistic read must tell ensure_fresh it already observed staleness"
+            );
             assert_eq!(refreshed["freshness"], "current");
 
             // Concurrent revision bump mid-read on a clean tree must also trigger retry.
@@ -1184,6 +1207,11 @@ mod skip_auto_gen_tests {
             assert_eq!(
                 raced_calls, 2,
                 "revision mismatch mid-read must refresh and retry once"
+            );
+            assert_eq!(
+                last_already_stale.get(),
+                Some(false),
+                "clean tree with revision race must not assert staleness"
             );
             assert_eq!(raced["freshness"], "current");
         });

@@ -108,18 +108,24 @@ fn understand_includes_verified_source_and_unambiguous_relationship_directions()
     assert!(compact["source"].get("indexed_end_line").is_none());
     assert!(compact["source"].get("last_line_complete").is_none());
     assert!(
-        report["backlinks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|node| node["anchor"].as_str().unwrap().ends_with("#caller"))
+        report["backlinks"].as_array().unwrap().iter().any(|node| {
+            node["anchor"].as_str().unwrap().ends_with("#caller")
+                && node["file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("graph.rs"))
+                && node["start_line"].as_u64() == Some(1)
+        }),
+        "expected caller backlink with file+start_line: {report}"
     );
     assert!(
-        report["impact"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|node| node["anchor"].as_str().unwrap().ends_with("#dependency"))
+        report["impact"].as_array().unwrap().iter().any(|node| {
+            node["anchor"].as_str().unwrap().ends_with("#dependency")
+                && node["file"]
+                    .as_str()
+                    .is_some_and(|f| f.ends_with("graph.rs"))
+                && node["start_line"].as_u64() == Some(5)
+        }),
+        "expected dependency impact with file+start_line: {report}"
     );
     assert!(
         !report["context"]
