@@ -731,6 +731,19 @@ pub fn node_to_json(node: &aden_graph::DocumentNode, depth: usize) -> serde_json
         serde_json::Value::String(resolve_node_type(node)),
     );
     map.insert("depth".to_string(), serde_json::Value::from(depth as u64));
+    // Surface exact definition location directly on relationship items so agents
+    // can jump straight from `understand`/`query` to `read`/edit without an extra
+    // `locate` or `grep` round-trip. Additive keys — existing consumers are unaffected.
+    if let Some(span) = &node.doc.source_span {
+        map.insert(
+            "file".to_string(),
+            serde_json::Value::String(span.file.clone()),
+        );
+        map.insert(
+            "start_line".to_string(),
+            serde_json::Value::from(span.start_line as u64),
+        );
+    }
     // Phase 6 (provenance): surface the node's confidence so readers can weight
     // generated/derived content. Additive key — existing consumers are unaffected.
     if let Some(c) = serde_json::Number::from_f64(node.doc.confidence) {

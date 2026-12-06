@@ -9,6 +9,11 @@ All notable changes to aden are documented here. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Direct `file` + `start_line` on relationship items (`aden understand`, `aden query`)** — `node_to_json` now surfaces `file` and `start_line` from in-memory `source_span` metadata directly on `backlinks` and `impact` items, letting agents jump straight to `read`/edit without an extra `locate` or `grep` call.
+- **Deduplicated pre-refresh source fingerprinting (`aden-cli`)** — When an optimistic read already observed staleness via `source_fingerprint`, `ensure_fresh_with_policy` skips the duplicate pre-refresh full-tree hash pass while preserving post-refresh dirty re-arm and final receipt verification.
+
 ## [0.5.0] - 2026-12-06
 
 ### Breaking / Migration Notes
