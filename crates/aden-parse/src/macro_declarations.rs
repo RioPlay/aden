@@ -19,7 +19,7 @@
 //! bytes. Spliced macro or API name identifiers are conservatively opaque.
 
 use crate::extractor::{
-    CodeSource, infer_project_name, infer_project_root, make_anchor, project_relative_file,
+    CodeSource, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, SourceSpan};
 use std::collections::HashMap;
@@ -337,10 +337,11 @@ fn discover_with_rules(source: &str, path: &Path, rules: &HashMap<String, usize>
         token.start = offsets[token.start];
         token.end = offsets[token.end - 1] + 1;
     }
+    let (module, project_root) = infer_project_name_and_root(path);
     let context = EmitContext {
         code: CodeSource::new(source, path),
-        module: infer_project_name(path),
-        file: project_relative_file(path, &infer_project_root(path)),
+        module,
+        file: project_relative_file(path, &project_root),
         newlines: source
             .bytes()
             .enumerate()

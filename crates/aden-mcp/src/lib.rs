@@ -238,7 +238,7 @@ Known unique symbol -> understand for source and relationships, asm({"from":"hel
 
 Graph relationships may be inferred. Missing results do not prove absence. Check ambiguity, coverage, source verification and truncation; refine with grep/read as needed. A file read makes no graph-freshness claim. Use native Git/build/test tools for history and external verification.
 
-path defaults to the client workspace. At most two distinct calls run concurrently; retry server_busy after one completes. ADEN_MCP_SURFACE=standard or full enables additional tools."#;
+path defaults to the client workspace. At most two distinct calls run concurrently; retry server_busy after one completes. ADEN_MCP_SURFACE=standard (check, impact-diff, status, diagnose, lint, test, list, communities) or full enables additional tools."#;
 
 // ── Tool declaration ──────────────────────────────────────────
 
@@ -284,7 +284,7 @@ fn essential_arg_visible(tool: &str, arg: &str) -> bool {
                 | "start_byte"
         ),
         "tree" => matches!(arg, "path" | "symbols"),
-        "grep" => matches!(arg, "pattern" | "path" | "regex"),
+        "grep" => matches!(arg, "pattern" | "path" | "regex" | "limit"),
         "locate" => matches!(arg, "symbol" | "caller_of" | "path"),
         "understand" => matches!(arg, "symbol" | "path"),
         "query" => matches!(
@@ -1005,6 +1005,34 @@ fn prepare_generation_cli_args(
 /// deliberately omits expert tuning knobs, reducing the schema repeatedly sent
 /// to models. Standard/Full and direct schema inspection retain the complete
 /// compatibility surface.
+fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str> {
+    if compact {
+        return match (tool, arg) {
+            ("read", "file") => Some("File"),
+            ("read", "path") => Some("Root"),
+            ("grep", "limit") => Some("Max"),
+            _ => None,
+        };
+    }
+    match (tool, arg) {
+        ("read", "file") => Some("Source file path relative to project root"),
+        (_, "path") => Some("Project directory (defaults to workspace root)"),
+        ("locate" | "understand", "symbol") => Some("Symbol name or canonical aden:// anchor"),
+        ("asm" | "query", "from") => Some("Starting symbol name or aden:// anchor"),
+        ("query", "backlinks") => Some("Target symbol or anchor for incoming references"),
+        ("query", "impact") => Some("Target symbol or anchor for outgoing dependencies"),
+        ("query", "exclude_tests") => Some("Exclude test/spec nodes from traversal results"),
+        (_, "limit") => Some("Maximum matches to return"),
+        ("read", "start_line") => Some("1-based inclusive start line"),
+        ("read", "end_line") => Some("1-based inclusive end line"),
+        ("read", "max_bytes") => Some("Maximum response bytes to return"),
+        ("query" | "asm", "depth") => Some("Maximum graph traversal hops"),
+        ("query", "max_results") => Some("Maximum nodes returned including seed"),
+        ("asm", "budget") => Some("Maximum output token budget"),
+        _ => None,
+    }
+}
+
 fn tool_from_spec_for_surface(spec: &ToolSpec, surface: Tier) -> Tool {
     let compact = surface == Tier::Essential && tool_tier(spec.name) == Tier::Essential;
     let mut props = serde_json::Map::new();
@@ -1031,6 +1059,9 @@ fn tool_from_spec_for_surface(spec: &ToolSpec, surface: Tier) -> Tool {
         }
         if let Some(default) = arg_default(spec.name, arg_name) {
             p.insert("default".to_string(), default);
+        }
+        if let Some(desc) = arg_description(spec.name, arg_name, compact) {
+            p.insert("description".to_string(), serde_json::json!(desc));
         }
         props.insert(arg_name.to_string(), serde_json::Value::Object(p));
     }
@@ -1160,7 +1191,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "read",
         title: "Read an explicit source range",
-        description: "Read scoped UTF-8 source without indexing. path is the exact boundary; project exclusions apply. Inclusive 1-based lines; defaults: 200 lines, 8192 bytes; file cap 16 MiB. Returns text, ranges and change hash. Pass continuation as next read arguments. No graph-freshness claim.",
+        description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (workspace root default); exclusions apply. Inclusive 1-based lines; defaults 200 lines, 8192 bytes; 16 MiB cap. Returns text, ranges, change hash, continuation args. No graph-freshness claim.",
         args: &[
             ("file", "string"),
             ("path", "string"),
@@ -1175,7 +1206,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "tree",
         title: "Outline the codebase",
-        description: "Bounded project map; symbols=true by default. Large scopes return code files and symbol counts; narrow path for names and line ranges. symbols=false lists all discoverable source files, including documents and files without symbols.",
+        description: "Bounded project map (symbols=true default). Large scopes return code files and symbol counts; narrow path for names and lines. symbols=false lists all discoverable files including docs.",
         args: &[
             ("path", "string"),
             ("symbols", "boolean"),
@@ -1201,7 +1232,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "understand",
         title: "Understand a symbol",
-        description: "Definition, verified source, incoming references and outgoing dependencies. Defaults to compact-v2. Resolve ambiguity with locate; missing dynamic/local/test symbols are not proof of absence. Check source completeness before edits.",
+        description: "Definition, verified source, incoming refs and outgoing deps (compact-v2 default). Resolve ambiguity with locate; missing dynamic/local/test symbols are not proof of absence.",
         args: &[
             ("symbol", "string"),
             ("path", "string"),
@@ -1284,6 +1315,7 @@ static TOOLS: &[ToolSpec] = &[
             ("impact", "string"),
             ("format", "string"),
             ("max_results", "integer"),
+            ("exclude_tests", "boolean"),
         ],
         effect: Effect::Read,
     },
@@ -3025,6 +3057,113 @@ fn attach_execution_receipt(
 const MINIMAL_INCOMPLETE_RECEIPT: &str =
     r#"{"context_receipt":{"schema_version":1},"incomplete":true}"#;
 
+fn over_budget_recovery_receipt(
+    tool: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    max_bytes: usize,
+    truncated_fields: &[&str],
+) -> String {
+    let bounded_arg_str = |key: &str| {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| s.len() <= 256)
+            .map(str::to_string)
+    };
+    let next_action = match tool {
+        "grep" => {
+            let mut next_args = serde_json::Map::new();
+            if let Some(pat) = bounded_arg_str("pattern") {
+                next_args.insert("pattern".into(), pat.into());
+            }
+            if let Some(path) = bounded_arg_str("path") {
+                next_args.insert("path".into(), path.into());
+            }
+            next_args.insert("limit".into(), 20.into());
+            serde_json::json!({
+                "tool": "grep",
+                "arguments": next_args,
+                "reason": "Retry with smaller limit or narrower path",
+            })
+        }
+        "read" => {
+            let mut next_args = serde_json::Map::new();
+            if let Some(file) = bounded_arg_str("file") {
+                next_args.insert("file".into(), file.into());
+            }
+            if let Some(start) = args.get("start_line").and_then(serde_json::Value::as_u64) {
+                next_args.insert("start_line".into(), start.into());
+            }
+            next_args.insert("max_bytes".into(), 4096.into());
+            serde_json::json!({
+                "tool": "read",
+                "arguments": next_args,
+                "reason": "Retry with smaller line range or max_bytes",
+            })
+        }
+        "asm" => {
+            let mut next_args = serde_json::Map::new();
+            if let Some(from) = bounded_arg_str("from") {
+                next_args.insert("from".into(), from.into());
+            }
+            next_args.insert("depth".into(), 1.into());
+            next_args.insert("budget".into(), 2048.into());
+            serde_json::json!({
+                "tool": "asm",
+                "arguments": next_args,
+                "reason": "Retry with depth=1 and smaller budget",
+            })
+        }
+        "query" => {
+            let mut next_args = serde_json::Map::new();
+            for key in ["from", "backlinks", "impact"] {
+                if let Some(v) = bounded_arg_str(key) {
+                    next_args.insert(key.into(), v.into());
+                    break;
+                }
+            }
+            next_args.insert("depth".into(), 1.into());
+            next_args.insert("max_results".into(), 16.into());
+            serde_json::json!({
+                "tool": "query",
+                "arguments": next_args,
+                "reason": "Retry with depth=1 and max_results=16",
+            })
+        }
+        "ask" => serde_json::json!({
+            "tool": "ask",
+            "arguments": { "budget": 2048, "expand": false },
+            "reason": "Retry with expand=false and smaller budget",
+        }),
+        _ => serde_json::json!({
+            "tool": tool,
+            "arguments": {},
+            "reason": "Retry with a smaller budget, depth, limit, or narrower path",
+        }),
+    };
+    let full = serde_json::json!({
+        "context_receipt": { "schema_version": 1 },
+        "incomplete": true,
+        "response_bytes_truncated": true,
+        "truncated_fields": truncated_fields,
+        "next_actions": [next_action],
+    })
+    .to_string();
+    if full.len() <= max_bytes {
+        return full;
+    }
+    let compact = serde_json::json!({
+        "context_receipt": { "schema_version": 1 },
+        "incomplete": true,
+        "truncated_fields": truncated_fields,
+    })
+    .to_string();
+    if compact.len() <= max_bytes {
+        compact
+    } else {
+        MINIMAL_INCOMPLETE_RECEIPT.to_string()
+    }
+}
+
 /// Enforce the caller's strict budget after MCP's own envelope is serialized.
 /// JSON keys and string escaping are response bytes too.
 #[doc(hidden)]
@@ -3035,7 +3174,7 @@ pub fn enforce_mcp_response_budget(
 ) -> String {
     if tool == "grep" && response.len() > 64 * 1024 {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(response) else {
-            return MINIMAL_INCOMPLETE_RECEIPT.to_string();
+            return over_budget_recovery_receipt(tool, args, 64 * 1024, &["response"]);
         };
         if value.to_string().len() <= 64 * 1024 {
             return value.to_string();
@@ -3045,7 +3184,7 @@ pub fn enforce_mcp_response_budget(
                 .get_mut("matches")
                 .and_then(serde_json::Value::as_array_mut)
             else {
-                return MINIMAL_INCOMPLETE_RECEIPT.to_string();
+                return over_budget_recovery_receipt(tool, args, 64 * 1024, &["matches"]);
             };
             let removed = matches.pop().is_some();
             let returned = matches.len();
@@ -3072,20 +3211,25 @@ pub fn enforce_mcp_response_budget(
                 return if serialized.len() <= 64 * 1024 {
                     serialized
                 } else {
-                    MINIMAL_INCOMPLETE_RECEIPT.to_string()
+                    over_budget_recovery_receipt(
+                        tool,
+                        args,
+                        64 * 1024,
+                        &["matches", "execution", "next_actions"],
+                    )
                 };
             }
         }
     }
     if !matches!(tool, "ask" | "asm") {
-        return enforce_mcp_hard_cap(response);
+        return enforce_mcp_hard_cap(tool, args, response);
     }
     let strict = args
         .get("strict")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
     if !strict {
-        return enforce_mcp_hard_cap(response);
+        return enforce_mcp_hard_cap(tool, args, response);
     }
     let default_budget = if tool == "ask" { 4096 } else { 8192 };
     let budget = args
@@ -3094,9 +3238,9 @@ pub fn enforce_mcp_response_budget(
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(default_budget);
     if response.len().div_ceil(4) <= budget {
-        enforce_mcp_hard_cap(response)
+        enforce_mcp_hard_cap(tool, args, response)
     } else {
-        MINIMAL_INCOMPLETE_RECEIPT.to_string()
+        over_budget_recovery_receipt(tool, args, budget.saturating_mul(4), &["context"])
     }
 }
 
@@ -3105,12 +3249,16 @@ const MCP_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 /// Apply one final serialized ceiling to every MCP response after execution
 /// metadata has been attached. Preserve trust receipts and result counts while
 /// removing tail payloads and marking the response as truncated.
-fn enforce_mcp_hard_cap(response: &str) -> String {
+fn enforce_mcp_hard_cap(
+    tool: &str,
+    args: &serde_json::Map<String, serde_json::Value>,
+    response: &str,
+) -> String {
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(response) else {
         return if response.len() <= MCP_RESPONSE_MAX_BYTES {
             response.to_string()
         } else {
-            MINIMAL_INCOMPLETE_RECEIPT.to_string()
+            over_budget_recovery_receipt(tool, args, MCP_RESPONSE_MAX_BYTES, &["response"])
         };
     };
     let mut serialized = value.to_string();
@@ -3118,7 +3266,7 @@ fn enforce_mcp_hard_cap(response: &str) -> String {
         return serialized;
     }
     let Some(object) = value.as_object_mut() else {
-        return MINIMAL_INCOMPLETE_RECEIPT.to_string();
+        return over_budget_recovery_receipt(tool, args, MCP_RESPONSE_MAX_BYTES, &["response"]);
     };
     object.insert("response_bytes_truncated".into(), true.into());
     object.insert("truncated".into(), true.into());
@@ -3243,7 +3391,7 @@ fn enforce_mcp_hard_cap(response: &str) -> String {
     if serialized.len() <= MCP_RESPONSE_MAX_BYTES {
         serialized
     } else {
-        MINIMAL_INCOMPLETE_RECEIPT.to_string()
+        over_budget_recovery_receipt(tool, args, MCP_RESPONSE_MAX_BYTES, &["response"])
     }
 }
 
@@ -5694,5 +5842,44 @@ mod tests {
                 "{tool}.{arg} enum should contain {val}, got {en:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_description_and_essential_grep_limit_and_recovery_stub() {
+        let server = AdenMcpServer::new(PathBuf::from("."));
+        let read_tool = server.get_tool("read").unwrap();
+        let desc = read_tool.description.as_deref().unwrap_or("");
+        assert!(desc.contains("`file` is the source file"));
+        assert!(desc.contains("`path` is the project directory"));
+
+        let read_props = read_tool.input_schema.get("properties").unwrap();
+        assert!(read_props["file"].get("description").is_some());
+        assert!(read_props["path"].get("description").is_some());
+
+        let grep_schema = tool_from_spec_for_surface(
+            TOOLS.iter().find(|t| t.name == "grep").unwrap(),
+            Tier::Essential,
+        );
+        let grep_props = grep_schema.input_schema.get("properties").unwrap();
+        assert!(
+            grep_props.get("limit").is_some(),
+            "Essential grep must expose limit"
+        );
+        assert!(grep_props["limit"].get("description").is_some());
+
+        let mut args = serde_json::Map::new();
+        args.insert("from".into(), "foo".into());
+        args.insert("budget".into(), 200.into());
+        let huge = serde_json::json!({
+            "context_receipt": { "schema_version": 1 },
+            "context": "x".repeat(4000)
+        })
+        .to_string();
+        let stub = enforce_mcp_response_budget("asm", &args, &huge);
+        let parsed: serde_json::Value = serde_json::from_str(&stub).unwrap();
+        assert_eq!(parsed["incomplete"], true);
+        assert_eq!(parsed["response_bytes_truncated"], true);
+        assert_eq!(parsed["next_actions"][0]["tool"], "asm");
+        assert!(stub.len() <= 200 * 4);
     }
 }

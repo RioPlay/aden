@@ -200,15 +200,47 @@ fn machine_ignore_lines_from(data_root: &Path) -> Vec<String> {
 /// its files belong to another project and are never first-party source.
 const NESTED_REPO_MARKERS: &[&str] = &[".git", ".hg", ".svn", ".jj", ".pijul"];
 
+std::thread_local! {
+    static FILTER_PATH_SCRATCH: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+fn with_normalized_slashes<R>(path: &Path, f: impl FnOnce(&str) -> R) -> R {
+    if let Some(s) = path.to_str()
+        && !s.contains('\\')
+    {
+        return f(s);
+    }
+    FILTER_PATH_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            buf.clear();
+            let raw = path.to_string_lossy();
+            for ch in raw.chars() {
+                buf.push(if ch == '\\' { '/' } else { ch });
+            }
+            f(&buf)
+        } else {
+            let owned = path.to_string_lossy().replace('\\', "/");
+            f(&owned)
+        }
+    })
+}
+
 /// Whether `dir` is a separate repository nested inside the project.
 ///
 /// Call this for subdirectories only: the project root itself carries a marker
 /// by definition. A `.git` *file* (gitfile) counts, which is what a submodule
 /// or worktree checkout uses.
 pub fn is_nested_repository(dir: &Path) -> bool {
-    NESTED_REPO_MARKERS
-        .iter()
-        .any(|marker| dir.join(marker).exists())
+    let mut candidate = dir.to_path_buf();
+    for marker in NESTED_REPO_MARKERS {
+        candidate.push(marker);
+        if candidate.exists() {
+            return true;
+        }
+        candidate.pop();
+    }
+    false
 }
 
 /// Universal credential/secret detection. This is a security floor applied at
@@ -220,21 +252,18 @@ pub fn is_nested_repository(dir: &Path) -> bool {
 /// Matching is by filename / extension / parent directory — never repo layout —
 /// so it stays language- and project-agnostic.
 pub fn is_secret_path(relative: &Path) -> bool {
-    let rel = relative.to_string_lossy().replace('\\', "/");
-
     // Any path segment that is a well-known credential directory.
     const SECRET_DIRS: &[&str] = &[
         ".ssh", ".gnupg", ".aws", ".azure", ".kube", "secrets", "secret",
     ];
-    if rel.split('/').any(|seg| SECRET_DIRS.contains(&seg)) {
+    let has_secret_dir = with_normalized_slashes(relative, |rel| {
+        rel.split('/').any(|seg| SECRET_DIRS.contains(&seg))
+    });
+    if has_secret_dir {
         return true;
     }
 
-    let name = relative
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let name = relative.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
     // Exact credential filenames.
     const SECRET_NAMES: &[&str] = &[
@@ -256,11 +285,20 @@ pub fn is_secret_path(relative: &Path) -> bool {
         "kubeconfig",
         ".dockercfg",
     ];
-    if SECRET_NAMES.contains(&name.as_str()) {
+    if SECRET_NAMES.iter().any(|s| name.eq_ignore_ascii_case(s)) {
         return true;
     }
     // dotenv variants (.env.local, .env.production, …) and GCP service accounts.
-    if name.starts_with(".env.") || (name.starts_with("service-account") && name.ends_with(".json"))
+    if name
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(".env."))
+        || (name.len() >= 20
+            && name
+                .get(..15)
+                .is_some_and(|p| p.eq_ignore_ascii_case("service-account"))
+            && name
+                .get(name.len() - 5..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".json")))
     {
         return true;
     }
@@ -280,7 +318,7 @@ pub fn is_secret_path(relative: &Path) -> bool {
         "tfstate", "tfvars",
     ];
     if let Some(ext) = relative.extension().and_then(|e| e.to_str())
-        && SECRET_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+        && SECRET_EXTS.iter().any(|s| ext.eq_ignore_ascii_case(s))
     {
         return true;
     }
@@ -554,17 +592,18 @@ impl AdenFilter {
     /// Determine if a path relative to the project root should be skipped.
     pub fn should_skip(&self, relative: &Path) -> bool {
         // Normalize separators so Windows backslash paths match slash patterns.
-        let rel_str = relative.to_string_lossy().replace('\\', "/");
-        let matched_ignore = rel_str
-            .split('/')
-            .any(|part| self.ignore_dirs.contains(part))
-            || self.ignore_patterns.iter().any(|r| r.matches(&rel_str));
-        if !matched_ignore {
-            return false;
-        }
-        // If allowed, don't skip
-        let matched_allow = self.allow_patterns.iter().any(|r| r.matches(&rel_str));
-        !matched_allow
+        with_normalized_slashes(relative, |rel_str| {
+            let matched_ignore = rel_str
+                .split('/')
+                .any(|part| self.ignore_dirs.contains(part))
+                || self.ignore_patterns.iter().any(|r| r.matches(rel_str));
+            if !matched_ignore {
+                return false;
+            }
+            // If allowed, don't skip
+            let matched_allow = self.allow_patterns.iter().any(|r| r.matches(rel_str));
+            !matched_allow
+        })
     }
 }
 

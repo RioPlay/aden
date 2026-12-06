@@ -43,12 +43,8 @@ impl LanguageExtractor for GoResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("go")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         let module_path = find_go_module(path);
@@ -624,54 +620,53 @@ fn resolve_go_callee(
 }
 
 fn is_go_std_noise(name: &str) -> bool {
-    const SKIP: &[&str] = &[
-        "len",
-        "cap",
-        "make",
-        "new",
-        "append",
-        "copy",
-        "delete",
-        "close",
-        "panic",
-        "recover",
-        "print",
-        "println",
-        "string",
-        "int",
-        "float64",
-        "bool",
-        "error",
-        "range",
-        "map",
-        "chan",
-        "select",
-        "defer",
-        "fmt.Sprintf",
-        "fmt.Printf",
-        "fmt.Println",
-        "fmt.Print",
-        "fmt.Fprintf",
-        "fmt.Sprintf",
-        "fmt.Errorf",
-        "strings.Join",
-        "strings.Split",
-        "strings.Trim",
-        "strconv.Itoa",
-        "strconv.Atoi",
-        "time.Now",
-        "time.Sleep",
-        "os.Open",
-        "os.Create",
-        "os.Exit",
-        "io.Copy",
-        "io.ReadAll",
-        "io.WriteString",
-        "bytes.Buffer",
-        "bytes.NewBuffer",
-        "bytes.NewBufferString",
-    ];
-    SKIP.contains(&name)
+    matches!(
+        name,
+        "len"
+            | "cap"
+            | "make"
+            | "new"
+            | "append"
+            | "copy"
+            | "delete"
+            | "close"
+            | "panic"
+            | "recover"
+            | "print"
+            | "println"
+            | "string"
+            | "int"
+            | "float64"
+            | "bool"
+            | "error"
+            | "range"
+            | "map"
+            | "chan"
+            | "select"
+            | "defer"
+            | "fmt.Sprintf"
+            | "fmt.Printf"
+            | "fmt.Println"
+            | "fmt.Print"
+            | "fmt.Fprintf"
+            | "fmt.Errorf"
+            | "strings.Join"
+            | "strings.Split"
+            | "strings.Trim"
+            | "strconv.Itoa"
+            | "strconv.Atoi"
+            | "time.Now"
+            | "time.Sleep"
+            | "os.Open"
+            | "os.Create"
+            | "os.Exit"
+            | "io.Copy"
+            | "io.ReadAll"
+            | "io.WriteString"
+            | "bytes.Buffer"
+            | "bytes.NewBuffer"
+            | "bytes.NewBufferString"
+    )
 }
 
 fn node_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> &'a str {

@@ -469,6 +469,9 @@ pub fn assemble_with_anchors_mmr(
     };
 
     const MAX_VISITED_NODES: usize = 10_000;
+    const MAX_OVERSIZED_SKIPS: usize = 8;
+    let mut skipped_oversized = 0usize;
+    let mut deferred_llm_fallback: Option<(NodeIndex, String)> = None;
     while let Some((node, depth)) = queue.pop_front() {
         if visited.len() >= MAX_VISITED_NODES {
             break; // DoS guard: hard limit on nodes processed
@@ -510,6 +513,8 @@ pub fn assemble_with_anchors_mmr(
         if tokens + sep <= remaining {
             // Document (plus its preceding separator) fits entirely — include it.
             total_tokens += tokens + sep;
+            skipped_oversized = 0;
+            deferred_llm_fallback = None;
             visited.insert(node);
             included.push(node);
             if let Some(ts) = toks {
@@ -517,11 +522,23 @@ pub fn assemble_with_anchors_mmr(
             }
             result.push(text);
             record_import_tables(&mut seen_imports, doc, import_tables);
+        } else if !result.is_empty()
+            && skipped_oversized < MAX_OVERSIZED_SKIPS
+            && remaining > sep + 16
+            && !queue.is_empty()
+        {
+            visited.insert(node);
+            skipped_oversized += 1;
+            if opts.llm_mode && deferred_llm_fallback.is_none() {
+                deferred_llm_fallback = Some((node, text));
+            }
+            continue;
         } else if opts.llm_mode && remaining.saturating_sub(sep) > 32 {
             // LLM mode: partial inclusion — truncate so the doc PLUS its
             // preceding separator fit within the remaining budget.
             let truncated = truncate_to_tokens(&text, remaining.saturating_sub(sep));
             total_tokens += estimate_tokens(&truncated) + sep;
+            deferred_llm_fallback = None;
             visited.insert(node);
             included.push(node);
             result.push(truncated);
@@ -533,6 +550,19 @@ pub fn assemble_with_anchors_mmr(
         // Add neighbors in deterministic, structural-priority order.
         for neighbor in ordered_neighbors(graph, node, &opts.edge_types, walk_relevance) {
             queue.push_back((neighbor, depth + 1));
+        }
+    }
+
+    if opts.llm_mode
+        && let Some((node, text)) = deferred_llm_fallback
+    {
+        let remaining = opts.token_budget.saturating_sub(total_tokens);
+        let sep = if result.is_empty() { 0 } else { sep_cost };
+        if remaining.saturating_sub(sep) > 32 {
+            let truncated = truncate_to_tokens(&text, remaining.saturating_sub(sep));
+            total_tokens += estimate_tokens(&truncated) + sep;
+            included.push(node);
+            result.push(truncated);
         }
     }
 
@@ -2715,5 +2745,97 @@ mod tests {
         assert_eq!(documents[0]["source"]["text"], "fn verified_hydration() {}");
         assert_eq!(documents[0]["source"]["hash_verified"], true);
         assert!(documents[1..].iter().all(|doc| doc.get("source").is_none()));
+    }
+
+    #[test]
+    fn skips_oversized_neighbor_and_includes_subsequent_fitting_neighbor() {
+        let mut graph = AdenGraph::<DocumentNode, AdenEdge>::new();
+        let seed = graph
+            .add_node(node_with_text("seed", "short seed"))
+            .unwrap();
+        let huge_text = "word ".repeat(300);
+        let huge = graph
+            .add_node(node_with_text("alpha_big", &huge_text))
+            .unwrap();
+        let small = graph
+            .add_node(node_with_text("zeta_small", "small neighbor"))
+            .unwrap();
+        graph.graph.add_edge(
+            seed,
+            huge,
+            AdenEdge {
+                edge_type: EdgeType::Calls,
+            },
+        );
+        graph.graph.add_edge(
+            seed,
+            small,
+            AdenEdge {
+                edge_type: EdgeType::Calls,
+            },
+        );
+
+        let opts = AssemblyOptions {
+            start_anchor: "seed".into(),
+            token_budget: 90,
+            max_depth: 1,
+            llm_mode: false,
+            ..Default::default()
+        };
+        let (_text, anchors) = assemble_with_anchors(&graph, &opts).unwrap();
+        assert!(anchors.contains(&"seed".to_string()));
+        assert!(
+            anchors.contains(&"zeta_small".to_string()),
+            "should skip oversized neighbor and still include zeta_small; got {anchors:?}"
+        );
+    }
+
+    #[test]
+    fn llm_mode_keeps_truncated_oversized_fallback_when_remaining_queue_is_exhausted() {
+        let mut graph = AdenGraph::<DocumentNode, AdenEdge>::new();
+        let seed = graph
+            .add_node(node_with_text("seed", "short seed"))
+            .unwrap();
+        let huge_text = "word ".repeat(300);
+        let huge = graph
+            .add_node(node_with_text("alpha_big", &huge_text))
+            .unwrap();
+        let deep = graph
+            .add_node(node_with_text("beta_deep", "beyond max depth"))
+            .unwrap();
+        graph.graph.add_edge(
+            seed,
+            huge,
+            AdenEdge {
+                edge_type: EdgeType::Calls,
+            },
+        );
+        graph.graph.add_edge(
+            seed,
+            seed,
+            AdenEdge {
+                edge_type: EdgeType::Calls,
+            },
+        );
+        graph.graph.add_edge(
+            huge,
+            deep,
+            AdenEdge {
+                edge_type: EdgeType::Calls,
+            },
+        );
+
+        let opts = AssemblyOptions {
+            start_anchor: "seed".into(),
+            token_budget: 90,
+            max_depth: 1,
+            llm_mode: true,
+            ..Default::default()
+        };
+        let (_text, anchors) = assemble_with_anchors(&graph, &opts).unwrap();
+        assert!(
+            anchors.contains(&"alpha_big".to_string()),
+            "LLM mode should fall back to truncated alpha_big when later queued nodes do not render; got {anchors:?}"
+        );
     }
 }

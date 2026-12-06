@@ -816,6 +816,16 @@ fn open_heal_storage(path: &Path) -> Option<aden_store::Storage> {
     Storage::open_existing(store_path.to_str()?).ok()
 }
 
+fn clear_published_read_artifacts(root: &Path) {
+    let snapshot_path = aden_paths::graph_snapshot_file(root);
+    match std::fs::remove_file(&snapshot_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("WARN: Failed to invalidate snapshot: {e}"),
+    }
+    crate::indexer::fresh::clear_freshness_manifest(root);
+}
+
 /// Apply the three-way merge engine to a store-resident contract anchor.
 ///
 /// * **Clean merge** — writes the fresh `Document` and updated base snapshot to
@@ -891,9 +901,11 @@ fn apply_merge_to_store(
         // override commits the document, lazy base marker, source projection
         // and symbol index in one transaction.
         storage.put_documents_bulk_canonical(&[fresh_doc])?;
+        let _ = storage.put_meta("graph_revision", "");
         storage.flush().map_err(|error| {
             format!("Repair committed for {anchor}, but durability is unconfirmed: {error}")
         })?;
+        clear_published_read_artifacts(&root);
         Ok(MergeApplyOutcome::Applied)
     } else {
         // Conflicts: persist a MergeReconcile proposal with [proposed] markers.
@@ -1392,39 +1404,25 @@ pub fn cmd_heal_gc(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| crate::util::normalize_sep(s.strip_prefix(&root).unwrap_or(s)))
         .collect();
 
-    let docs = storage
-        .get_all_documents()
-        .map_err(|e| format!("Failed to read store: {}", e))?;
-
     let mut stale: Vec<String> = Vec::new();
     let mut kept = 0usize;
-    for (anchor, doc) in &docs {
-        // Never GC synthesized hubs or nodes not tied to a source file.
-        if anchor.starts_with("mod-") {
-            kept += 1;
-            continue;
-        }
-        match doc.attributes.get("source_file") {
-            Some(src) => {
-                // A node is stale when its source is no longer a LIVE source
-                // file — i.e. it is not in the set `discover_source_files`
-                // returns. That set already honours `.adenignore`/`.adenallow`
-                // and the built-in ignores, so this single condition covers all
-                // three reconciled cases under the store-first model:
-                //   1. source deleted from disk            → not live → pruned
-                //   2. source newly excluded by .adenignore → not live → pruned
-                //   3. source still indexed                 → live    → kept
-                // gen stops indexing an ignored file, so leaving its stale node
-                // in the store would be drift; GC removes it.
-                if !live.contains(src) {
-                    stale.push(anchor.clone());
-                } else {
-                    kept += 1;
-                }
+    storage
+        .visit_documents_ordered(&mut |_| Ok(()), &mut |anchor, doc| {
+            // Synthesized hubs and nodes without a source_file survive GC.
+            // Source discovery excludes removed and newly ignored files alike.
+            if !anchor.starts_with("mod-")
+                && doc
+                    .attributes
+                    .get("source_file")
+                    .is_some_and(|src| !live.contains(src))
+            {
+                stale.push(anchor);
+            } else {
+                kept += 1;
             }
-            None => kept += 1, // no source_file → not a prunable code symbol
-        }
-    }
+            Ok(())
+        })
+        .map_err(|e| format!("Failed to read store: {}", e))?;
 
     let mut removed = 0usize;
     for anchor in &stale {
@@ -1436,24 +1434,34 @@ pub fn cmd_heal_gc(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => eprintln!("  WARN: failed to remove {}: {}", anchor, e),
         }
     }
+    if removed > 0 {
+        let _ = storage.put_meta("graph_revision", "");
+    }
     storage
         .flush()
         .map_err(|e| format!("Store flush failed: {}", e))?;
+    if removed > 0 {
+        clear_published_read_artifacts(&root);
+    }
+
+    let contracts_dir = root.join("contracts");
+    let overlays_dir = root.join(".aden").join("overlays");
+    let has_contracts = contracts_dir.is_dir();
+    let has_overlays = overlays_dir.is_dir();
+    let live_anchors = if has_contracts || has_overlays {
+        storage
+            .get_all_anchors()
+            .map_err(|e| format!("Failed to read live anchors: {}", e))?
+    } else {
+        std::collections::HashSet::new()
+    };
 
     // Prune orphaned contract adoc files from contracts/ whose anchor no longer
     // exists in the knowledge graph. These accumulate when symbols are renamed or
     // refactored — gen creates new contracts but never deletes old ones.
-    let contracts_dir = root.join("contracts");
     let mut contracts_removed = 0usize;
     let mut contracts_kept = 0usize;
-    if contracts_dir.is_dir() {
-        // Build the live anchor set from the (now-cleaned) store.
-        let live_anchors: std::collections::HashSet<String> = storage
-            .get_all_documents()
-            .unwrap_or_default()
-            .into_keys()
-            .collect();
-
+    if has_contracts {
         for entry in walkdir::WalkDir::new(&contracts_dir)
             .follow_links(false)
             .into_iter()
@@ -1499,14 +1507,8 @@ pub fn cmd_heal_gc(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Overlays are human/agent-authored and git-tracked, so silently removing
     // one would destroy durable intent — exactly what the merge gate protects.
     // GC only reports them; the human decides whether to delete or re-point.
-    let overlays_dir = root.join(".aden").join("overlays");
     let mut orphan_overlays: Vec<String> = Vec::new();
-    if overlays_dir.is_dir() {
-        let live_anchors: std::collections::HashSet<String> = storage
-            .get_all_documents()
-            .unwrap_or_default()
-            .into_keys()
-            .collect();
+    if has_overlays {
         for entry in std::fs::read_dir(&overlays_dir)
             .into_iter()
             .flatten()

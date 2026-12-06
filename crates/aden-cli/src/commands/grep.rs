@@ -102,8 +102,6 @@ pub fn cmd_grep(
     };
     let root = find_project_root(scope_dir);
     let _stale_hint = super::StaleHintGuard::new(&root, json);
-    // Keep the graph current so enclosing-symbol resolution is accurate.
-    super::ensure_fresh(&root);
 
     // Build the matcher. Literal substring by default (the common case and the
     // fastest); opt into regex explicitly.
@@ -127,248 +125,262 @@ pub fn cmd_grep(
         }
     };
 
-    // Scope the search to PATH. A file searches just that file; a subdirectory
-    // searches under it; the project root searches everything. Previously the
-    // PATH argument only selected the project root for discovery, so
-    // `grep <pat> some/file.rs` silently scanned the WHOLE repo (and could dump
-    // megabytes when it matched minified asset lines). Symbol attribution still
-    // keys off the project root, so hits keep their enclosing-symbol tags.
-    let files: Vec<std::path::PathBuf> = if scope.is_file() {
-        vec![scope.clone()]
-    } else {
-        let directory = normalized_search_scope(&scope, &root)?;
-        discover_source_files_scoped(&directory, &root)?
-    };
-    // Load the span projection only if an eligible match needs attribution.
-    // Workers share the first lookup. Symbol-only counts still need spans.
-    let spans_by_file = LazyLock::new(|| load_symbol_spans(&root));
-    let relative_root = aden_paths::RelativeRoot::new(&root);
-    // Retain candidates for at most one parallel file batch at a time. Each
-    // batch keeps up to one page per worker, then folds that bounded set into
-    // the globally ordered top-K. This avoids allocating previews for every
-    // file in a large corpus while keeping file reads parallel.
-    let retained_limit = limit.min(MAX_RETAINED_MATCHES);
-    let batch_size = rayon::current_num_threads().max(1);
-    let mut total = 0usize;
-    let mut matches: Vec<Match> = Vec::new();
-    for file_batch in files.chunks(batch_size) {
-        // Once the page is full, its last key is an immutable cutoff for this batch.
-        // Later paths, and same-path lines at/after the cutoff, cannot enter
-        // the stable global top-K.
-        let cutoff = if retained_limit > 0 && matches.len() == retained_limit {
-            matches.last().map(|hit| (hit.file.as_str(), hit.line))
-        } else {
-            None
-        };
-        let per_file: Vec<(usize, Vec<Match>)> = file_batch
-            .par_iter()
-            .map(|file| {
-                let rel_str = relative_root
-                    .relative_to(file)
-                    .map(|rel| normalize_sep(&rel))
-                    .unwrap_or_else(|| {
-                        let rel = file.strip_prefix(&root).unwrap_or(file);
-                        normalize_sep(rel)
-                    });
-                let last_eligible_line = match cutoff {
-                    Some((file, _)) if rel_str.as_str() > file => 0,
-                    Some((file, line)) if rel_str == file => line - 1,
-                    _ => usize::MAX,
+    let (matches, total, envelope, returned, regex_hint) =
+        super::generate::run_with_optimistic_freshness(
+            &root,
+            super::generate::FreshPolicy::Explore,
+            true,
+            || -> Result<_, Box<dyn std::error::Error>> {
+                // Scope the search to PATH. A file searches just that file; a subdirectory
+                // searches under it; the project root searches everything. Previously the
+                // PATH argument only selected the project root for discovery, so
+                // `grep <pat> some/file.rs` silently scanned the WHOLE repo (and could dump
+                // megabytes when it matched minified asset lines). Symbol attribution still
+                // keys off the project root, so hits keep their enclosing-symbol tags.
+                let files: Vec<std::path::PathBuf> = if scope.is_file() {
+                    vec![scope.clone()]
+                } else {
+                    let directory = normalized_search_scope(&scope, &root)?;
+                    discover_source_files_scoped(&directory, &root)?
                 };
-                let mut hits = Vec::new();
-                let mut count = 0usize;
-                let spans_for_file = LazyCell::new(|| spans_by_file.get(&rel_str));
-                let file_handle = match std::fs::File::open(file) {
-                    Ok(file) => file,
-                    Err(_) => return (0, Vec::new()),
-                };
-                let mut reader = BufReader::with_capacity(GREP_SCAN_BUFFER_BYTES, file_handle);
-                let literal_skip =
-                    (!regex && !ignore_case && !pattern.is_empty()).then_some(pattern);
-                let result = scan_utf8_lines(&mut reader, literal_skip, |line, line_no| {
-                    let Some(found) = find_match(line) else {
-                        return;
-                    };
-                    let keep = line_no <= last_eligible_line && hits.len() < retained_limit;
-                    let enclosing = if symbol_only {
-                        let Some(span) =
-                            spans_for_file.and_then(|spans| enclosing_symbol(spans, line_no))
-                        else {
-                            return;
-                        };
-                        Some(span)
+                // Load the span projection only if an eligible match needs attribution.
+                // Workers share the first lookup. Symbol-only counts still need spans.
+                let spans_by_file = LazyLock::new(|| load_symbol_spans(&root));
+                let relative_root = aden_paths::RelativeRoot::new(&root);
+                // Retain candidates for at most one parallel file batch at a time. Each
+                // batch keeps up to one page per worker, then folds that bounded set into
+                // the globally ordered top-K. This avoids allocating previews for every
+                // file in a large corpus while keeping file reads parallel.
+                let retained_limit = limit.min(MAX_RETAINED_MATCHES);
+                let batch_size = rayon::current_num_threads().max(1);
+                let mut total = 0usize;
+                let mut matches: Vec<Match> = Vec::new();
+                for file_batch in files.chunks(batch_size) {
+                    // Once the page is full, its last key is an immutable cutoff for this batch.
+                    // Later paths, and same-path lines at/after the cutoff, cannot enter
+                    // the stable global top-K.
+                    let cutoff = if retained_limit > 0 && matches.len() == retained_limit {
+                        matches.last().map(|hit| (hit.file.as_str(), hit.line))
                     } else {
                         None
                     };
-                    count += 1;
-                    if keep {
-                        let preview = match_preview(line, &found);
-                        hits.push(Match {
-                            file: rel_str.clone(),
-                            line: line_no,
-                            text: line[preview.clone()].to_string(),
-                            text_truncated: preview.start > 0 || preview.end < line.len(),
-                            text_start_byte: preview.start,
-                            text_end_byte: preview.end,
-                            match_start_byte: found.start,
-                            match_end_byte: found.end,
-                            line_bytes: line.len(),
-                            symbol: enclosing.map(|sp| short_name(&sp.anchor)),
-                            anchor: enclosing.map(|sp| sp.anchor.clone()),
-                        });
+                    let per_file: Vec<(usize, Vec<Match>)> = file_batch
+                        .par_iter()
+                        .map(|file| {
+                            let rel_str = relative_root
+                                .relative_to(file)
+                                .map(|rel| normalize_sep(&rel))
+                                .unwrap_or_else(|| {
+                                    let rel = file.strip_prefix(&root).unwrap_or(file);
+                                    normalize_sep(rel)
+                                });
+                            let last_eligible_line = match cutoff {
+                                Some((file, _)) if rel_str.as_str() > file => 0,
+                                Some((file, line)) if rel_str == file => line - 1,
+                                _ => usize::MAX,
+                            };
+                            let mut hits = Vec::new();
+                            let mut count = 0usize;
+                            let spans_for_file = LazyCell::new(|| spans_by_file.get(&rel_str));
+                            let file_handle = match std::fs::File::open(file) {
+                                Ok(file) => file,
+                                Err(_) => return (0, Vec::new()),
+                            };
+                            let mut reader =
+                                BufReader::with_capacity(GREP_SCAN_BUFFER_BYTES, file_handle);
+                            let literal_skip =
+                                (!regex && !ignore_case && !pattern.is_empty()).then_some(pattern);
+                            let result =
+                                scan_utf8_lines(&mut reader, literal_skip, |line, line_no| {
+                                    let Some(found) = find_match(line) else {
+                                        return;
+                                    };
+                                    let keep = line_no <= last_eligible_line
+                                        && hits.len() < retained_limit;
+                                    let enclosing = if symbol_only {
+                                        let Some(span) = spans_for_file
+                                            .and_then(|spans| enclosing_symbol(spans, line_no))
+                                        else {
+                                            return;
+                                        };
+                                        Some(span)
+                                    } else {
+                                        None
+                                    };
+                                    count += 1;
+                                    if keep {
+                                        let preview = match_preview(line, &found);
+                                        hits.push(Match {
+                                            file: rel_str.clone(),
+                                            line: line_no,
+                                            text: line[preview.clone()].to_string(),
+                                            text_truncated: preview.start > 0
+                                                || preview.end < line.len(),
+                                            text_start_byte: preview.start,
+                                            text_end_byte: preview.end,
+                                            match_start_byte: found.start,
+                                            match_end_byte: found.end,
+                                            line_bytes: line.len(),
+                                            symbol: enclosing.map(|sp| short_name(&sp.anchor)),
+                                            anchor: enclosing.map(|sp| sp.anchor.clone()),
+                                        });
+                                    }
+                                });
+                            if result.is_err() {
+                                // Match read_to_string: invalid UTF-8 or a read error drops
+                                // all earlier hits and counts for this file.
+                                return (0, Vec::new());
+                            }
+                            (count, hits)
+                        })
+                        .collect();
+                    let previous_len = matches.len();
+                    for (count, hits) in per_file {
+                        total += count;
+                        matches.extend(hits);
                     }
-                });
-                if result.is_err() {
-                    // Match read_to_string: invalid UTF-8 or a read error drops
-                    // all earlier hits and counts for this file.
-                    return (0, Vec::new());
+                    if matches.len() != previous_len {
+                        matches.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+                        matches.truncate(retained_limit);
+                    }
                 }
-                (count, hits)
-            })
-            .collect();
-        let previous_len = matches.len();
-        for (count, hits) in per_file {
-            total += count;
-            matches.extend(hits);
-        }
-        if matches.len() != previous_len {
-            matches.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
-            matches.truncate(retained_limit);
-        }
-    }
 
-    // Ordinary hits need attribution only after file validation and global top-K.
-    // Symbol-only mode already resolved spans while scanning. A normal search
-    // normalizes spans only for files that produced a retained hit.
-    if !symbol_only {
-        let mut files = BTreeSet::new();
-        for hit in &matches {
-            files.insert(hit.file.clone());
-        }
-        let spans_for_hits = load_symbol_spans_for_files(&root, &files);
-        for hit in &mut matches {
-            if let Some(span) = spans_for_hits
-                .get(&hit.file)
-                .and_then(|spans| enclosing_symbol(spans, hit.line))
-            {
-                hit.symbol = Some(short_name(&span.anchor));
-                hit.anchor = Some(span.anchor.clone());
-            }
-        }
-    }
+                // Ordinary hits need attribution only after file validation and global top-K.
+                // Symbol-only mode already resolved spans while scanning. A normal search
+                // normalizes spans only for files that produced a retained hit.
+                if !symbol_only {
+                    let mut files = BTreeSet::new();
+                    for hit in &matches {
+                        files.insert(hit.file.clone());
+                    }
+                    let spans_for_hits = load_symbol_spans_for_files(&root, &files);
+                    for hit in &mut matches {
+                        if let Some(span) = spans_for_hits
+                            .get(&hit.file)
+                            .and_then(|spans| enclosing_symbol(spans, hit.line))
+                        {
+                            hit.symbol = Some(short_name(&span.anchor));
+                            hit.anchor = Some(span.anchor.clone());
+                        }
+                    }
+                }
 
-    // A literal search that finds nothing but whose pattern carries regex
-    // metacharacters is almost always a misfired regex — e.g. `Ready|ready`
-    // matched literally, pipe and all, hits nothing. A human sees the empty
-    // result and adjusts; an agent consuming `{"total": 0}` would wrongly
-    // conclude the term is absent. Surface a hint so "zero means absent" stays
-    // trustworthy. Fires only on zero results, so a successful search is never
-    // cluttered and behavior never changes.
-    let regex_hint = (total == 0 && !regex && looks_like_regex(pattern)).then_some(
-        "pattern was matched literally but contains regex metacharacters; \
-         retry with regex=true for alternation/classes, or ignore_case=true for case folding",
-    );
+                // A literal search that finds nothing but whose pattern carries regex
+                // metacharacters is almost always a misfired regex — e.g. `Ready|ready`
+                // matched literally, pipe and all, hits nothing. A human sees the empty
+                // result and adjusts; an agent consuming `{"total": 0}` would wrongly
+                // conclude the term is absent. Surface a hint so "zero means absent" stays
+                // trustworthy. Fires only on zero results, so a successful search is never
+                // cluttered and behavior never changes.
+                let regex_hint = (total == 0 && !regex && looks_like_regex(pattern)).then_some(
+                    "pattern was matched literally but contains regex metacharacters; \
+                     retry with regex=true for alternation/classes, or ignore_case=true for case folding",
+                );
 
-    let mut envelope = bounded_json(&root, &matches, total, limit, regex_hint);
-    let returned = envelope["returned"].as_u64().unwrap_or(0) as usize;
-    let mut actions = Vec::new();
-    // Choose from source evidence already on this page. Never execute a predicted call.
-    let visible = &matches[..returned];
-    if !regex && !ignore_case && is_identifier(pattern) {
-        let exact = visible
-            .iter()
-            .filter(|hit| hit.symbol.as_deref() == Some(pattern));
-        let mut anchors = exact.clone().filter_map(|hit| hit.anchor.as_deref());
-        if let Some(anchor) = anchors.next() {
-            let needs_resolution = returned != total
-                || exact.clone().any(|hit| hit.text_truncated)
-                || anchors.any(|other| other != anchor);
-            let action = if needs_resolution {
-                super::next_actions::locate_symbol(
-                    pattern,
-                    &root,
-                    "Resolve the matching definitions before choosing callers",
-                )
-            } else {
-                super::next_actions::backlinks(
-                    anchor,
-                    &root,
-                    "Find direct callers and references to this symbol",
-                )
-            };
-            actions.extend(action);
-        } else if scope.is_file()
-            && visible
-                .iter()
-                .any(|hit| !hit.text_truncated && looks_like_call(hit, pattern))
-        {
-            // A file-scoped search may show only an invocation. Its enclosing
-            // anchor belongs to the caller, so resolve the searched name first.
-            actions.extend(super::next_actions::locate_symbol(
-                pattern,
-                &root,
-                "Resolve this name at project scope before following its references",
-            ));
-        }
-    }
-    if actions.is_empty()
-        && returned == total
-        && let Some(anchor) = visible.first().and_then(|hit| hit.anchor.as_deref())
-        && visible
-            .iter()
-            .all(|hit| !hit.text_truncated && hit.anchor.as_deref() == Some(anchor))
-    {
-        actions.extend(super::next_actions::inspect(
-            anchor,
-            &root,
-            "Inspect the source and relationships of the enclosing symbol",
-        ));
-    }
-    if actions.is_empty()
-        && (total == 0
-            || total > returned
-            || matches.iter().take(returned).any(|m| m.text_truncated))
-    {
-        for m in matches.iter().take(returned) {
-            // A clipped understand result can lead here via a file-scoped
-            // search. Sending the same symbol back to understand would repeat
-            // that request indefinitely for a large one-line definition.
-            let action = if scope.is_file() && m.text_truncated {
-                None
-            } else if let Some(anchor) = &m.anchor {
-                super::next_actions::inspect(
-                    anchor,
-                    &root,
-                    "Read the enclosing symbol for this search hit",
-                )
-            } else if scope.is_dir() && !regex && !ignore_case && !symbol_only {
-                super::next_actions::search(
-                    pattern,
-                    &root.join(&m.file),
-                    "Narrow the search to a file containing this term",
-                )
-            } else {
-                None
-            };
-            if let Some(action) = action
-                && !actions.contains(&action)
-            {
-                actions.push(action);
-            }
-            if actions.len() == 3 {
-                break;
-            }
-        }
-        if actions.is_empty() {
-            actions.extend(super::next_actions::tree(
-                scope_dir,
-                "Browse the searched directory to choose a narrower scope or different term",
-            ));
-        }
-    }
-    envelope["next_actions"] = serde_json::json!(actions);
-    let envelope = cap_serialized_response(envelope, total, limit);
-    let returned = envelope["returned"].as_u64().unwrap_or(0) as usize;
+                let (mut envelope, obs) =
+                    bounded_json_observed(&root, &matches, total, limit, regex_hint);
+                let returned = envelope["returned"].as_u64().unwrap_or(0) as usize;
+                let mut actions = Vec::new();
+                // Choose from source evidence already on this page. Never execute a predicted call.
+                let visible = &matches[..returned];
+                if !regex && !ignore_case && is_identifier(pattern) {
+                    let exact = visible
+                        .iter()
+                        .filter(|hit| hit.symbol.as_deref() == Some(pattern));
+                    let mut anchors = exact.clone().filter_map(|hit| hit.anchor.as_deref());
+                    if let Some(anchor) = anchors.next() {
+                        let needs_resolution = returned != total
+                            || exact.clone().any(|hit| hit.text_truncated)
+                            || anchors.any(|other| other != anchor);
+                        let action = if needs_resolution {
+                            super::next_actions::locate_symbol(
+                                pattern,
+                                &root,
+                                "Resolve the matching definitions before choosing callers",
+                            )
+                        } else {
+                            super::next_actions::backlinks(
+                                anchor,
+                                &root,
+                                "Find direct callers and references to this symbol",
+                            )
+                        };
+                        actions.extend(action);
+                    } else if scope.is_file()
+                        && visible
+                            .iter()
+                            .any(|hit| !hit.text_truncated && looks_like_call(hit, pattern))
+                    {
+                        // A file-scoped search may show only an invocation. Its enclosing
+                        // anchor belongs to the caller, so resolve the searched name first.
+                        actions.extend(super::next_actions::locate_symbol(
+                            pattern,
+                            &root,
+                            "Resolve this name at project scope before following its references",
+                        ));
+                    }
+                }
+                if actions.is_empty()
+                    && returned == total
+                    && let Some(anchor) = visible.first().and_then(|hit| hit.anchor.as_deref())
+                    && visible
+                        .iter()
+                        .all(|hit| !hit.text_truncated && hit.anchor.as_deref() == Some(anchor))
+                {
+                    actions.extend(super::next_actions::inspect(
+                        anchor,
+                        &root,
+                        "Inspect the source and relationships of the enclosing symbol",
+                    ));
+                }
+                if actions.is_empty()
+                    && (total == 0
+                        || total > returned
+                        || matches.iter().take(returned).any(|m| m.text_truncated))
+                {
+                    for m in matches.iter().take(returned) {
+                        // A clipped understand result can lead here via a file-scoped
+                        // search. Sending the same symbol back to understand would repeat
+                        // that request indefinitely for a large one-line definition.
+                        let action = if scope.is_file() && m.text_truncated {
+                            None
+                        } else if let Some(anchor) = &m.anchor {
+                            super::next_actions::inspect(
+                                anchor,
+                                &root,
+                                "Read the enclosing symbol for this search hit",
+                            )
+                        } else if scope.is_dir() && !regex && !ignore_case && !symbol_only {
+                            super::next_actions::search(
+                                pattern,
+                                &root.join(&m.file),
+                                "Narrow the search to a file containing this term",
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(action) = action
+                            && !actions.contains(&action)
+                        {
+                            actions.push(action);
+                        }
+                        if actions.len() == 3 {
+                            break;
+                        }
+                    }
+                    if actions.is_empty() {
+                        actions.extend(super::next_actions::tree(
+                            scope_dir,
+                            "Browse the searched directory to choose a narrower scope or different term",
+                        ));
+                    }
+                }
+                envelope["next_actions"] = serde_json::json!(actions);
+                let envelope = cap_serialized_response(envelope, total, limit);
+                let returned = envelope["returned"].as_u64().unwrap_or(0) as usize;
+                Ok(((matches, total, envelope, returned, regex_hint), Some(obs)))
+            },
+        )?;
 
     if json {
         crate::read_worker::emit_machine_body(serde_json::to_string(&envelope)?);
@@ -488,14 +500,18 @@ pub(super) fn load_symbol_spans_for(
 /// Spans for files that already produced hits. Other stored paths are not
 /// canonicalized: a repository-sized snapshot otherwise normalizes every node
 /// for a single page of matches.
-fn load_symbol_spans_for_files(
+pub(super) fn load_symbol_spans_for_files(
     root: &Path,
     files: &BTreeSet<String>,
 ) -> HashMap<String, Vec<Span>> {
     if files.is_empty() {
         return HashMap::new();
     }
-    let records = load_span_records(root, None)
+    let _trace = crate::read_trace::span(crate::read_trace::Stage::SourceSpans);
+    if let Some(records) = try_read_coherent_store_spans(root, None, Some(files)) {
+        return group_source_spans(root, records);
+    }
+    let records = load_span_records_inner(root, None)
         .into_iter()
         .filter(|(_, span)| span_file_matches_hits(&span.file, files));
     group_source_spans(root, records)
@@ -509,11 +525,61 @@ enum VerifiedSnapshot {
     RevisionRejected,
 }
 
+fn try_read_coherent_store_spans(
+    root: &Path,
+    anchors: Option<&BTreeSet<String>>,
+    files: Option<&BTreeSet<String>>,
+) -> Option<Vec<(String, aden_core::SourceSpan)>> {
+    use aden_store::{GraphStorage, Storage};
+
+    let (store_path, is_legacy) = aden_paths::resolve_read_store(root);
+    let writer_active = matches!(
+        aden_core::lock::inspect_lock(&aden_core::lock::store_lock_path(&store_path)),
+        aden_core::lock::LockState::Active(_)
+    );
+    if writer_active || !Storage::has_current_format_marker(&store_path) {
+        return None;
+    }
+    let storage = Storage::open_read_only(store_path.to_str()?).ok()?;
+    let coherent = if std::env::var_os("ADEN_STORE").is_some()
+        || is_legacy
+        || !aden_paths::graph_snapshot_file(root).is_file()
+    {
+        true
+    } else if let Some(expected) = crate::indexer::fresh::published_revision(root) {
+        storage.get_meta("graph_revision").ok().flatten().as_deref() == Some(expected.as_str())
+    } else {
+        true
+    };
+    if !coherent {
+        return None;
+    }
+    match (files, anchors) {
+        (Some(hit_files), _) => storage
+            .get_source_spans_for_files(hit_files, |rel| span_file_matches_hits(rel, hit_files))
+            .ok(),
+        (None, Some(keys)) => storage
+            .get_source_spans_for(keys.iter().map(String::as_str))
+            .ok(),
+        (None, None) => storage.get_source_spans().ok(),
+    }
+}
+
 fn load_span_records(
     root: &Path,
     anchors: Option<&BTreeSet<String>>,
 ) -> Vec<(String, aden_core::SourceSpan)> {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::SourceSpans);
+    load_span_records_inner(root, anchors)
+}
+
+fn load_span_records_inner(
+    root: &Path,
+    anchors: Option<&BTreeSet<String>>,
+) -> Vec<(String, aden_core::SourceSpan)> {
+    if let Some(records) = try_read_coherent_store_spans(root, anchors, None) {
+        return records;
+    }
     let snapshot_first =
         std::env::var_os("ADEN_STORE").is_none() && !aden_paths::resolve_read_store(root).1;
     let allow_unchecked_snapshot = if snapshot_first {
@@ -579,15 +645,23 @@ fn read_store_or_fresh_spans(
     use aden_store::{GraphStorage, Storage};
 
     let (store_path, _) = aden_paths::resolve_read_store(root);
-    let projected = store_path
-        .to_str()
-        .and_then(|path| Storage::open_existing(path).ok())
-        .and_then(|storage| match anchors {
-            Some(keys) => storage
-                .get_source_spans_for(keys.iter().map(String::as_str))
-                .ok(),
-            None => storage.get_source_spans().ok(),
-        });
+    let writer_active = matches!(
+        aden_core::lock::inspect_lock(&aden_core::lock::store_lock_path(&store_path)),
+        aden_core::lock::LockState::Active(_)
+    );
+    let projected = (!writer_active)
+        .then(|| {
+            store_path
+                .to_str()
+                .and_then(|path| Storage::open_read_only(path).ok())
+                .and_then(|storage| match anchors {
+                    Some(keys) => storage
+                        .get_source_spans_for(keys.iter().map(String::as_str))
+                        .ok(),
+                    None => storage.get_source_spans().ok(),
+                })
+        })
+        .flatten();
     projected.unwrap_or_else(|| {
         if !allow_unchecked_snapshot {
             return Vec::new();
@@ -836,13 +910,13 @@ fn display_pattern(pattern: &str) -> String {
 
 /// Budget the actual serialized response, not just preview lengths: paths,
 /// anchors, escaped control characters and freshness all consume context too.
-fn bounded_json(
+fn bounded_json_observed(
     root: &Path,
     matches: &[Match],
     total: usize,
     limit: usize,
     hint: Option<&str>,
-) -> serde_json::Value {
+) -> (serde_json::Value, super::generate::ReadObservation) {
     let page: Vec<_> = matches
         .iter()
         .map(|m| serde_json::to_value(m).unwrap())
@@ -859,8 +933,9 @@ fn bounded_json(
     if let Some(h) = hint {
         env["hint"] = serde_json::Value::String(h.to_string());
     }
-    let env = super::augment_read_json(root, env);
-    cap_serialized_response(env, total, limit)
+    let obs = super::generate::observe_read_freshness(root);
+    let env = super::generate::augment_read_json_observed(env, &obs);
+    (cap_serialized_response(env, total, limit), obs)
 }
 
 fn cap_serialized_response(

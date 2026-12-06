@@ -62,6 +62,9 @@ impl Paths {
             Err(e) => Err(e.into()),
         }
     }
+    pub(super) fn has_recovery_journal(&self) -> bool {
+        self.file("recovery.json").try_exists().unwrap_or(true)
+    }
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }

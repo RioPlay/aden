@@ -83,11 +83,27 @@ fn understand_includes_verified_source_and_unambiguous_relationship_directions()
     }
     assert!(
         compact["backlinks"]
-            .as_array()
+            .as_object()
             .unwrap()
-            .iter()
-            .all(|node| node.get("inferred").is_none())
+            .values()
+            .filter_map(|v| v.as_array())
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .any(|sym| sym == "caller"),
+        "expected grouped caller in compact backlinks: {compact}"
     );
+    assert!(
+        compact["impact"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v.as_array())
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .any(|sym| sym == "dependency"),
+        "expected grouped dependency in compact impact: {compact}"
+    );
+    assert!(compact.get("test_backlinks").is_none());
     assert!(compact["source"].get("indexed_start_line").is_none());
     assert!(compact["source"].get("indexed_end_line").is_none());
     assert!(compact["source"].get("last_line_complete").is_none());
@@ -187,4 +203,56 @@ fn understand_sanitizes_source_only_when_rendering_for_a_terminal() {
         "terminal escape leaked: {human:?}"
     );
     assert!(!human.contains('\u{7}'), "terminal bell leaked: {human:?}");
+}
+
+#[test]
+fn understand_separates_test_callers_in_full_and_compact_v2() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::create_dir_all(root.path().join("tests")).unwrap();
+    std::fs::write(
+        root.path().join("src/lib.rs"),
+        "pub fn target_api() {}\npub fn prod_caller() { target_api(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("tests/sample_test.rs"),
+        "#[test]\nfn test_calls_api() { target_api(); }\n",
+    )
+    .unwrap();
+    aden(root.path(), data.path(), &["gen", "."]);
+
+    let full = aden(root.path(), data.path(), &["understand", "target_api", "."]);
+    let full_json: serde_json::Value = serde_json::from_slice(&full.stdout).unwrap();
+    let backlinks = full_json["backlinks"].as_array().unwrap();
+    let prod_idx = backlinks
+        .iter()
+        .position(|b| b["anchor"].as_str().unwrap().contains("prod_caller"))
+        .expect("prod_caller backlink");
+    let test_idx = backlinks
+        .iter()
+        .position(|b| b["anchor"].as_str().unwrap().contains("test_calls_api"))
+        .expect("test_calls_api backlink");
+    assert!(
+        prod_idx < test_idx,
+        "production caller should sort before test caller: {backlinks:#?}"
+    );
+    assert!(backlinks[prod_idx].get("is_test").is_none());
+    assert_eq!(backlinks[test_idx]["is_test"], true);
+
+    let compact = aden(
+        root.path(),
+        data.path(),
+        &["understand", "target_api", ".", "--profile", "compact-v2"],
+    );
+    let compact_json: serde_json::Value = serde_json::from_slice(&compact.stdout).unwrap();
+    assert!(compact_json["backlinks"]["src/lib.rs"].is_array());
+    assert!(
+        compact_json["backlinks"]
+            .get("tests/sample_test.rs")
+            .is_none()
+    );
+    assert_eq!(compact_json["test_backlinks"]["count"], 1);
+    assert!(compact_json["test_backlinks"]["by_file"]["tests/sample_test.rs"].is_array());
 }

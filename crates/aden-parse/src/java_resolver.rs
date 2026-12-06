@@ -47,12 +47,8 @@ impl LanguageExtractor for JavaResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("java")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         let module_path = infer_java_package(path, source);
@@ -658,56 +654,54 @@ fn emit_java_symbol(
 }
 
 /// Standard-library and common utility functions to exclude from call-graph extraction.
-const JAVA_SKIP_CALLEES: &[&str] = &[
-    "toString",
-    "equals",
-    "hashCode",
-    "clone",
-    "compareTo",
-    "length",
-    "size",
-    "isEmpty",
-    "get",
-    "put",
-    "add",
-    "remove",
-    "clear",
-    "iterator",
-    "stream",
-    "forEach",
-    "map",
-    "filter",
-    "collect",
-    "println",
-    "print",
-    "printf",
-    "format",
-    "valueOf",
-    "parseInt",
-    "parseDouble",
-    "System",
-    "out",
-    "err",
-    "in",
-    "assertEquals",
-    "assertTrue",
-    "assertFalse",
-    "assertNull",
-    "assertNotNull",
-    "getLogger",
-    "log",
-    "info",
-    "warn",
-    "error",
-    "debug",
-    "of",
-    "builder",
-    "build",
-];
-
 fn is_java_std_noise(name: &str) -> bool {
-    JAVA_SKIP_CALLEES.contains(&name)
-        || name.starts_with("get") && name.len() <= 6
+    matches!(
+        name,
+        "toString"
+            | "equals"
+            | "hashCode"
+            | "clone"
+            | "compareTo"
+            | "length"
+            | "size"
+            | "isEmpty"
+            | "get"
+            | "put"
+            | "add"
+            | "remove"
+            | "clear"
+            | "iterator"
+            | "stream"
+            | "forEach"
+            | "map"
+            | "filter"
+            | "collect"
+            | "println"
+            | "print"
+            | "printf"
+            | "format"
+            | "valueOf"
+            | "parseInt"
+            | "parseDouble"
+            | "System"
+            | "out"
+            | "err"
+            | "in"
+            | "assertEquals"
+            | "assertTrue"
+            | "assertFalse"
+            | "assertNull"
+            | "assertNotNull"
+            | "getLogger"
+            | "log"
+            | "info"
+            | "warn"
+            | "error"
+            | "debug"
+            | "of"
+            | "builder"
+            | "build"
+    ) || name.starts_with("get") && name.len() <= 6
         || name.starts_with("set") && name.len() <= 6
 }
 

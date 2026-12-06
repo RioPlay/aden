@@ -48,12 +48,8 @@ impl LanguageExtractor for CSharpResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("csharp")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         let namespace = infer_cs_namespace(path, source);
@@ -640,90 +636,88 @@ fn emit_cs_symbol(
     })
 }
 
-const CS_SKIP_CALLEES: &[&str] = &[
-    "ToString",
-    "Equals",
-    "GetHashCode",
-    "Clone",
-    "CompareTo",
-    "GetType",
-    "GetTypeCode",
-    "Length",
-    "Count",
-    "Capacity",
-    "ToList",
-    "ToArray",
-    "ToDictionary",
-    "Select",
-    "Where",
-    "OrderBy",
-    "ThenBy",
-    "GroupBy",
-    "Aggregate",
-    "First",
-    "FirstOrDefault",
-    "Single",
-    "SingleOrDefault",
-    "Last",
-    "LastOrDefault",
-    "Any",
-    "All",
-    "Contains",
-    "Exists",
-    "Find",
-    "FindAll",
-    "Add",
-    "Remove",
-    "Clear",
-    "Insert",
-    "RemoveAt",
-    "AddRange",
-    "WriteLine",
-    "Write",
-    "ReadLine",
-    "Read",
-    "Flush",
-    "Debug",
-    "Trace",
-    "Log",
-    "Information",
-    "Warning",
-    "Error",
-    "GetService",
-    "GetRequiredService",
-    "AddSingleton",
-    "AddScoped",
-    "AddTransient",
-    "Configure",
-    "Use",
-    "Map",
-    "MapControllers",
-    "MapGet",
-    "MapPost",
-    "BuildServiceProvider",
-    "CreateScope",
-    "Parse",
-    "TryParse",
-    "Format",
-    "Stringify",
-    "Serialize",
-    "Deserialize",
-    "AsSpan",
-    "AsMemory",
-    "ToImmutable",
-    "ToFrozen",
-    "GetValue",
-    "SetValue",
-    "GetProperty",
-    "SetProperty",
-    "Invoke",
-    "BeginInvoke",
-    "EndInvoke",
-];
-
 fn is_cs_std_noise(name: &str) -> bool {
-    CS_SKIP_CALLEES.contains(&name)
-        || (name.starts_with("Get") && name.len() <= 7)
+    matches!(
+        name,
+        "ToString"
+            | "Equals"
+            | "GetHashCode"
+            | "Clone"
+            | "CompareTo"
+            | "GetType"
+            | "GetTypeCode"
+            | "Length"
+            | "Count"
+            | "Capacity"
+            | "ToList"
+            | "ToArray"
+            | "ToDictionary"
+            | "Select"
+            | "Where"
+            | "OrderBy"
+            | "ThenBy"
+            | "GroupBy"
+            | "Aggregate"
+            | "First"
+            | "FirstOrDefault"
+            | "Single"
+            | "SingleOrDefault"
+            | "Last"
+            | "LastOrDefault"
+            | "Any"
+            | "All"
+            | "Contains"
+            | "Exists"
+            | "Find"
+            | "FindAll"
+            | "Add"
+            | "Remove"
+            | "Clear"
+            | "Insert"
+            | "RemoveAt"
+            | "AddRange"
+            | "WriteLine"
+            | "Write"
+            | "ReadLine"
+            | "Read"
+            | "Flush"
+            | "Debug"
+            | "Trace"
+            | "Log"
+            | "Information"
+            | "Warning"
+            | "Error"
+            | "GetService"
+            | "GetRequiredService"
+            | "AddSingleton"
+            | "AddScoped"
+            | "AddTransient"
+            | "Configure"
+            | "Use"
+            | "Map"
+            | "MapControllers"
+            | "MapGet"
+            | "MapPost"
+            | "BuildServiceProvider"
+            | "CreateScope"
+            | "Parse"
+            | "TryParse"
+            | "Format"
+            | "Stringify"
+            | "Serialize"
+            | "Deserialize"
+            | "AsSpan"
+            | "AsMemory"
+            | "ToImmutable"
+            | "ToFrozen"
+            | "GetValue"
+            | "SetValue"
+            | "GetProperty"
+            | "SetProperty"
+            | "Invoke"
+            | "BeginInvoke"
+            | "EndInvoke"
+    ) || (name.starts_with("Get") && name.len() <= 7)
         || (name.starts_with("Set") && name.len() <= 7)
 }
 

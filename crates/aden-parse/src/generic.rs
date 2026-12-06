@@ -10,8 +10,7 @@
 //! call sites.  That is the job of deep language resolvers (Phase 2).
 
 use crate::extractor::{
-    CodeSource, LanguageExtractor, infer_project_name, infer_project_root, make_anchor,
-    project_relative_file,
+    CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Result};
 use std::path::Path;
@@ -111,17 +110,12 @@ impl LanguageExtractor for GenericExtractor {
             }
         };
 
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(format!("tree-sitter: {}", e)))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(format!("tree-sitter: {}", e)))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
-        let crate_name = infer_project_name(path);
+        let (crate_name, project_root) = infer_project_name_and_root(path);
         let file_source = &CodeSource::new(source, path);
-        let project_root = infer_project_root(path);
         let file_name_owned = project_relative_file(path, &project_root);
         let file_name = file_name_owned.as_str();
         let mut docs = Vec::new();

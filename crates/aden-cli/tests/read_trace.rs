@@ -159,9 +159,9 @@ fn warm_graph_reads_report_repeated_fingerprints_and_cache_reuse() {
         assert!(warm["stages"][stage]["elapsed_us"].as_u64().is_some());
     }
     assert_eq!(warm["counters"]["compatibility_store_opens"], 0);
-    assert!(warm["counters"]["fingerprint_scans"].as_u64().unwrap() >= 2);
-    assert!(warm["counters"]["fingerprint_files"].as_u64().unwrap() >= 2);
-    assert!(warm["counters"]["fingerprint_bytes"].as_u64().unwrap() >= 2 * 26);
+    assert_eq!(warm["counters"]["fingerprint_scans"], 1);
+    assert!(warm["counters"]["fingerprint_files"].as_u64().unwrap() >= 1);
+    assert!(warm["counters"]["fingerprint_bytes"].as_u64().unwrap() >= 26);
     assert!(warm["counters"]["index_cache_hits"].as_u64().unwrap() >= 1);
     assert!(
         warm["timing_semantics"]
@@ -169,6 +169,14 @@ fn warm_graph_reads_report_repeated_fingerprints_and_cache_reuse() {
             .unwrap()
             .contains("must not be summed")
     );
+
+    let locate = fixture.run(
+        &["locate", "--symbol", "trace_fixture", ".", "--json"],
+        true,
+        false,
+    );
+    let locate_trace = trace(&locate);
+    assert_eq!(locate_trace["counters"]["fingerprint_scans"], 1);
 }
 
 #[test]

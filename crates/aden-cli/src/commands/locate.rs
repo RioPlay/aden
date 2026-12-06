@@ -180,13 +180,14 @@ fn collect_unique_backlinks(
     graph: &aden_graph::AdenGraph<aden_graph::DocumentNode, aden_graph::AdenEdge>,
     anchor: &str,
 ) -> Vec<serde_json::Value> {
-    let mut out: Vec<serde_json::Value> = Vec::new();
     let Some(idx) = graph.get_index(anchor) else {
-        return out;
+        return Vec::new();
     };
     let mut seen = HashSet::new();
+    let mut rows: Vec<(bool, String, serde_json::Value)> = Vec::new();
     for neighbor in graph.graph.neighbors_directed(idx, Direction::Incoming) {
         if seen.insert(neighbor) {
+            let doc = &graph.graph[neighbor].doc;
             let mut node = node_to_json(&graph.graph[neighbor], 1);
             let mut via: Vec<_> = graph
                 .graph
@@ -196,10 +197,15 @@ fn collect_unique_backlinks(
             via.sort_by_key(|edge| format!("{edge:?}"));
             via.dedup();
             super::query::annotate_edge_provenance(&mut node, &via);
-            out.push(node);
+            let is_test = super::query::is_test_document(doc);
+            if is_test {
+                node["is_test"] = serde_json::json!(true);
+            }
+            rows.push((is_test, doc.anchor.clone(), node));
         }
     }
-    out
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, node)| node).collect()
 }
 
 /// `aden understand <symbol>` — one-shot symbol comprehension.
@@ -501,390 +507,449 @@ pub fn cmd_understand(
         return Err("understand requires a directory path".into());
     }
     let _stale_hint = super::StaleHintGuard::new(path, json);
-    // Decision-grade: short-wait so blast radius is not silently stale.
-    super::ensure_fresh_decision(path);
-    super::generate::require_graph_ready(path)?;
+    let machine_body = super::generate::run_with_optimistic_freshness(
+        path,
+        super::generate::FreshPolicy::Decision,
+        json,
+        || -> Result<_, Box<dyn std::error::Error>> {
+            super::generate::require_graph_ready(path)?;
 
-    // Share one storage observation across resolution, relationships and context.
-    // Exhaustive anchor keys also preserve alternate definitions and recovery
-    // candidates without loading unrelated document bodies.
-    let revision = if aden_graph::snapshot::session_cache_enabled()
-        || std::env::var_os("ADEN_STORE").is_some()
-        || aden_paths::resolve_read_store(path).1
-    {
-        None
-    } else {
-        crate::indexer::fresh::published_revision(path)
-    };
-    let augment = |value| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        let env = super::analysis::augment(path, value);
-        check_publication_revision(
-            revision.as_deref(),
-            env["context_receipt"]["graph_revision"].as_str(),
-        )?;
-        Ok(env)
-    };
-    let check_human_revision = || {
-        if let Some(expected) = revision.as_deref() {
-            check_publication_revision(
-                Some(expected),
-                crate::indexer::fresh::published_revision(path).as_deref(),
-            )?;
-        }
-        Ok::<(), &'static str>(())
-    };
-    let (reader, resolution) = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-        let reader = match revision.as_deref() {
-            Some(expected) => {
-                aden_graph::cache::GraphReadSession::open_for_revision(path, |bytes| {
-                    crate::indexer::fresh::snapshot_matches_revision(bytes, expected)
-                })
-            }
-            None => aden_graph::cache::GraphReadSession::open(path),
-        };
-        let resolution = reader.resolve_anchor_exhaustive(symbol)?;
-        (reader, resolution)
-    };
-    let anchor = match resolution {
-        aden_graph::cache::AnchorResolution::Exact(anchor)
-        | aden_graph::cache::AnchorResolution::Unique { anchor } => anchor,
-        aden_graph::cache::AnchorResolution::NotFound { suggestions } => {
-            drop(reader);
-            let actions = resolution_actions(
-                &aden_graph::cache::AnchorResolution::NotFound {
-                    suggestions: suggestions.clone(),
-                },
-                symbol,
-                path,
-            );
-            let msg = format!(
-                "No symbol found matching '{}'. Try 'aden locate --symbol {} .' for ranked recovery candidates.",
-                symbol, symbol
-            );
-            if json {
-                let env = augment(json!({
-                    "symbol": symbol,
-                    "anchor": null,
-                    "next_actions": actions,
-                    "error": msg,
-                    "resolution": {
-                        "state": "not_indexed",
-                        "complete": false,
-                        "suggestions": suggestions,
-                        "limitations": "nested/local/test symbols, generated code, macros, and dynamic definitions may not have graph anchors",
-                        "recovery": [
-                            format!("run locate(symbol={symbol:?}) to inspect full-text fallback candidates"),
-                            format!("run grep(pattern={symbol:?}) because no graph result does not prove absence"),
-                        ],
-                    },
-                }))?;
-                crate::read_worker::emit_machine_body(serde_json::to_string(&env)?);
+            // Share one storage observation across resolution, relationships and context.
+            // Exhaustive anchor keys also preserve alternate definitions and recovery
+            // candidates without loading unrelated document bodies.
+            let revision = if std::env::var_os("ADEN_STORE").is_some()
+                || aden_paths::resolve_read_store(path).1
+            {
+                None
             } else {
-                check_human_revision()?;
-                println!("{}", msg);
-                super::next_actions::print(&actions);
-            }
-            return Ok(());
-        }
-        aden_graph::cache::AnchorResolution::Ambiguous { candidates } => {
-            drop(reader);
-            let actions = resolution_actions(
-                &aden_graph::cache::AnchorResolution::Ambiguous {
-                    candidates: candidates.clone(),
-                },
-                symbol,
-                path,
-            );
-            let recovery = format!(
-                "Ambiguous symbol '{}'; use an exact anchor or run 'aden locate --symbol {} .' to choose a candidate.",
-                symbol, symbol
-            );
-            if json {
-                let env = augment(json!({
-                    "symbol": symbol,
-                    "anchor": null,
-                    "next_actions": actions,
-                    "resolution": {
-                        "state": "ambiguous",
-                        "complete": false,
-                        "candidates": candidates,
-                        "recovery": recovery,
-                    },
-                }))?;
-                crate::read_worker::emit_machine_body(serde_json::to_string(&env)?);
-            } else {
-                check_human_revision()?;
-                println!("{recovery}");
-                for candidate in candidates {
-                    println!("  - {candidate}");
+                crate::indexer::fresh::published_revision(path)
+            };
+            let augment_observed = |value| -> Result<
+                (serde_json::Value, super::generate::ReadObservation),
+                Box<dyn std::error::Error>,
+            > {
+                let obs = super::generate::observe_read_freshness(path);
+                let env = super::analysis::augment_observed(value, &obs);
+                check_publication_revision(
+                    revision.as_deref(),
+                    env["context_receipt"]["graph_revision"].as_str(),
+                )?;
+                Ok((env, obs))
+            };
+            let check_human_revision = || {
+                if let Some(expected) = revision.as_deref() {
+                    check_publication_revision(
+                        Some(expected),
+                        crate::indexer::fresh::published_revision(path).as_deref(),
+                    )?;
                 }
-                super::next_actions::print(&actions);
-            }
-            return Ok(());
-        }
-    };
+                Ok::<(), &'static str>(())
+            };
+            let (reader, resolution) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                let reader = match revision.as_deref() {
+                    Some(expected) => {
+                        aden_graph::cache::GraphReadSession::open_for_revision_verified(
+                            path,
+                            expected,
+                            |bytes| {
+                                crate::indexer::fresh::snapshot_matches_revision(bytes, expected)
+                            },
+                        )
+                    }
+                    None => aden_graph::cache::GraphReadSession::open(path),
+                };
+                let resolution = reader.resolve_anchor_exhaustive(symbol)?;
+                (reader, resolution)
+            };
+            let anchor = match resolution {
+                aden_graph::cache::AnchorResolution::Exact(anchor)
+                | aden_graph::cache::AnchorResolution::Unique { anchor } => anchor,
+                aden_graph::cache::AnchorResolution::NotFound { suggestions } => {
+                    drop(reader);
+                    let actions = resolution_actions(
+                        &aden_graph::cache::AnchorResolution::NotFound {
+                            suggestions: suggestions.clone(),
+                        },
+                        symbol,
+                        path,
+                    );
+                    let msg = format!(
+                        "No symbol found matching '{}'. Try 'aden locate --symbol {} .' for ranked recovery candidates.",
+                        symbol, symbol
+                    );
+                    if json {
+                        let (env, obs) = augment_observed(json!({
+                            "symbol": symbol,
+                            "anchor": null,
+                            "next_actions": actions,
+                            "error": msg,
+                            "resolution": {
+                                "state": "not_indexed",
+                                "complete": false,
+                                "suggestions": suggestions,
+                                "limitations": "nested/local/test symbols, generated code, macros, and dynamic definitions may not have graph anchors",
+                                "recovery": [
+                                    format!("run locate(symbol={symbol:?}) to inspect full-text fallback candidates"),
+                                    format!("run grep(pattern={symbol:?}) because no graph result does not prove absence"),
+                                ],
+                            },
+                        }))?;
+                        return Ok((Some(serde_json::to_string(&env)?), Some(obs)));
+                    } else {
+                        check_human_revision()?;
+                        println!("{}", msg);
+                        super::next_actions::print(&actions);
+                    }
+                    return Ok((None, None));
+                }
+                aden_graph::cache::AnchorResolution::Ambiguous { candidates } => {
+                    drop(reader);
+                    let actions = resolution_actions(
+                        &aden_graph::cache::AnchorResolution::Ambiguous {
+                            candidates: candidates.clone(),
+                        },
+                        symbol,
+                        path,
+                    );
+                    let recovery = format!(
+                        "Ambiguous symbol '{}'; use an exact anchor or run 'aden locate --symbol {} .' to choose a candidate.",
+                        symbol, symbol
+                    );
+                    if json {
+                        let (env, obs) = augment_observed(json!({
+                            "symbol": symbol,
+                            "anchor": null,
+                            "next_actions": actions,
+                            "resolution": {
+                                "state": "ambiguous",
+                                "complete": false,
+                                "candidates": candidates,
+                                "recovery": recovery,
+                            },
+                        }))?;
+                        return Ok((Some(serde_json::to_string(&env)?), Some(obs)));
+                    } else {
+                        check_human_revision()?;
+                        println!("{recovery}");
+                        for candidate in candidates {
+                            println!("  - {candidate}");
+                        }
+                        super::next_actions::print(&actions);
+                    }
+                    return Ok((None, None));
+                }
+            };
 
-    let (document, alternates, backlink_graph, impact, documentation, neigh) = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
-        let document = reader.document(&anchor)?.ok_or_else(|| {
+            let (document, alternates, backlink_graph, impact, source_files, documentation, neigh) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
+                let document = reader.document(&anchor)?.ok_or_else(|| {
             format!("Anchor '{anchor}' has no stored definition; refresh the index before retrying")
         })?;
-        let anchors = reader.anchors()?;
-        let alternates = alternate_anchors(symbol, &anchor, anchors.iter().map(String::as_str));
-        let backlink_graph =
-            reader.query_neighborhood(&anchor, 1, Direction::Incoming, &[], false, usize::MAX)?;
-        let impact_types = crate::util::impact_edge_types();
-        let impact_graph = reader.query_neighborhood(
-            &anchor,
-            2,
-            Direction::Outgoing,
-            &impact_types,
-            false,
-            usize::MAX,
-        )?;
-        let impact_idx = impact_graph
-            .get_index(&anchor)
-            .ok_or("resolved impact seed is unavailable")?;
-        let reachable = impact_reachable(&impact_graph, impact_idx, &impact_types, 2);
-        let documentation = understand_documentation(
-            path,
-            &document,
-            &backlink_graph,
-            &impact_graph,
-            &reachable,
-            (budget / 8).min(256),
-            |id| reader.resolve_anchor_exhaustive(id).ok(),
-        );
-        let impact: Vec<_> = reachable
-            .into_iter()
-            .map(|(n, d)| node_to_json(&impact_graph.graph[n], d))
-            .collect();
-        let neigh = reader.assembly_neighborhood(&anchor, 2, &[])?;
-        // Storage must close before source reads, assembly and the independent
-        // final freshness observation. Its close cost stays in graph_load.
-        drop(reader);
-        (
-            document,
-            alternates,
-            backlink_graph,
-            impact,
-            documentation,
-            neigh,
-        )
-    };
-
-    // Definition location from the node's attributes.
-    let def = {
-        let attrs = &document.attributes;
-        json!({
-            "anchor": anchor,
-            "node_type": attrs.get("node-type").cloned()
-                .unwrap_or_else(|| format!("{:?}", document.node_type)),
-            "file": attrs.get("source_file").cloned().unwrap_or_default(),
-            "start_line": attrs.get("start_line").cloned().unwrap_or_default(),
-            "end_line": attrs.get("end_line").cloned().unwrap_or_default(),
-        })
-    };
-
-    // Step 2: backlinks — incoming references (mirrors `query --backlinks`).
-    let backlinks = collect_unique_backlinks(&backlink_graph, &anchor);
-
-    // Reserve a bounded share of the content budget for the exact root source.
-    // It is verified against the indexed hash before trusting the line range.
-    let source = understand_source(path, &document, (budget / 2).min(2048));
-    let source_tokens = source["text"]
-        .as_str()
-        .unwrap_or_default()
-        .len()
-        .div_ceil(4);
-    let documentation_tokens = documentation
-        .iter()
-        .map(|item| item.to_string().len() + 1)
-        .sum::<usize>()
-        .div_ceil(4);
-    let context_budget = budget.saturating_sub(source_tokens + documentation_tokens);
-
-    // Step 4: assemble a context block from the anchor within budget, via the
-    // same neighborhood-stream + assemble path `asm` uses.
-    // Depth 2 matches ask's explain default: definition + direct callees,
-    // not a three-hop walk that climbs the crate hub.
-    let edge_types: Vec<aden_core::EdgeType> = Vec::new();
-    let asm_opts = AssemblyOptions {
-        start_anchor: anchor.clone(),
-        max_depth: 2,
-        token_budget: context_budget,
-        edge_types,
-        block_filter: Vec::new(),
-        include_tags: Vec::new(),
-        exclude_tags: Vec::new(),
-        attributes: Vec::new(),
-        llm_mode: true,
-        // Root source is returned separately, with a verifiable range and state.
-        hydrate_root: None,
-        relevance: None,
-        relevance_select: false,
-        relevance_confidence: None,
-    };
-    let context = assemble(&neigh, &asm_opts)?;
-    let actions: Vec<_> = if source["state"] == "clipped" {
-        let name = anchor.split('#').next_back().unwrap_or(symbol);
-        let name = name.rsplit([':', '.']).next().unwrap_or(name);
-        let source_path =
-            crate::util::find_project_root(path).join(def["file"].as_str().unwrap_or(""));
-        super::next_actions::search(
-            name,
-            &source_path,
-            "Search within the source file for a narrower excerpt",
-        )
-        .into_iter()
-        .collect()
-    } else {
-        Vec::new()
-    };
-
-    if json {
-        let mut env = augment(json!({
-            "symbol": symbol,
-            "anchor": anchor,
-            "alternates": alternates,
-            "definition": def,
-            "source": source,
-            "documentation": documentation,
-            "next_actions": actions,
-            "content_budget": { "tokens": budget, "source_tokens": source_tokens, "documentation_tokens": documentation_tokens, "context_tokens_available": context_budget },
-            "backlinks": backlinks,
-            "impact": impact,
-            "relationships": {
-                "backlinks": { "direction": "incoming", "label": "Used by / potentially affected", "max_depth": 1 },
-                "impact": { "direction": "outgoing", "label": "Depends on", "max_depth": 2 },
-            },
-            "context": context,
-            "analysis": super::analysis::scope(Some(&document)),
-        }))?;
-        if compact {
-            compact_understand_json(&mut env);
-        }
-        let body = serde_json::to_string(&env)?;
-        crate::read_worker::emit_machine_body(body);
-        return Ok(());
-    }
-
-    // Human report.
-    check_human_revision()?;
-    println!("{}\n", super::analysis::SUMMARY);
-    println!("# Understanding '{}'", symbol);
-    println!();
-    println!("## Definition");
-    let file = def["file"].as_str().unwrap_or("");
-    let line = def["start_line"].as_str().unwrap_or("");
-    let nt = def["node_type"].as_str().unwrap_or("");
-    if file.is_empty() {
-        println!("  {} [{}]", nt, anchor);
-    } else {
-        println!("  {} {} ({}:{})", anchor, nt, file, line);
-    }
-    println!();
-
-    if !alternates.is_empty() {
-        println!(
-            "## Other definitions ({}) — '{}' is defined in more than one place",
-            alternates.len(),
-            symbol
-        );
-        for a in &alternates {
-            println!("  {}", a);
-        }
-        println!("  (showing the first above; re-run with a fuller anchor to inspect another)");
-        println!();
-    }
-
-    println!(
-        "## Source ({})",
-        source["state"].as_str().unwrap_or("unavailable")
-    );
-    if let Some(text) = source["text"].as_str().filter(|text| !text.is_empty()) {
-        let start = source["start_line"].as_u64().unwrap_or(1);
-        println!(
-            "  {}:{}-{}",
-            source["file"].as_str().unwrap_or(""),
-            start,
-            source["end_line"]
-        );
-        for (offset, line) in text.lines().enumerate() {
-            println!(
-                "{:5}: {}",
-                start + offset as u64,
-                crate::util::sanitize_terminal(line)
-            );
-        }
-        if source["state"] == "clipped" {
-            println!(
-                "  (clipped; indexed span ends at line {})",
-                source["indexed_end_line"]
-            );
-        }
-    } else if source["state"] == "clipped" {
-        println!("  (no source text fits the content budget)");
-    } else {
-        println!(
-            "  {}",
-            source["reason"].as_str().unwrap_or("source unavailable")
-        );
-    }
-    println!();
-
-    println!(
-        "## Used by / potentially affected (incoming; {} reference(s))",
-        backlinks.len()
-    );
-    if backlinks.is_empty() {
-        println!("  (none — unused, an entry point, or invoked via dynamic dispatch)");
-    } else {
-        for b in &backlinks {
-            println!("  {}", b["anchor"].as_str().unwrap_or(""));
-        }
-    }
-    println!();
-
-    println!("## Depends on (outgoing; {} node(s))", impact.len());
-    if impact.is_empty() {
-        println!("  (none)");
-    } else {
-        for i in &impact {
-            println!("  [{}] {}", i["depth"], i["anchor"].as_str().unwrap_or(""));
-        }
-    }
-    println!();
-
-    if !documentation.is_empty() {
-        println!("## Authored documentation");
-        for item in &documentation {
-            let target = crate::util::sanitize_terminal(
-                item["anchor"]
-                    .as_str()
-                    .or_else(|| item["file"].as_str())
-                    .unwrap_or(""),
-            );
-            if item["evidence"].is_object() {
-                let source = crate::util::sanitize_terminal(
-                    item["evidence"]["anchor"].as_str().unwrap_or(""),
+                let anchors = reader.anchors()?;
+                let alternates =
+                    alternate_anchors(symbol, &anchor, anchors.iter().map(String::as_str));
+                let backlink_graph = reader.query_neighborhood(
+                    &anchor,
+                    1,
+                    Direction::Incoming,
+                    &[],
+                    false,
+                    usize::MAX,
+                )?;
+                let impact_types = crate::util::impact_edge_types();
+                let impact_graph = reader.query_neighborhood(
+                    &anchor,
+                    2,
+                    Direction::Outgoing,
+                    &impact_types,
+                    false,
+                    usize::MAX,
+                )?;
+                let impact_idx = impact_graph
+                    .get_index(&anchor)
+                    .ok_or("resolved impact seed is unavailable")?;
+                let reachable = impact_reachable(&impact_graph, impact_idx, &impact_types, 2);
+                let documentation = understand_documentation(
+                    path,
+                    &document,
+                    &backlink_graph,
+                    &impact_graph,
+                    &reachable,
+                    (budget / 8).min(256),
+                    |id| reader.resolve_anchor_exhaustive(id).ok(),
                 );
-                println!("  {target} (lead from source commentary in {source})");
-            } else {
-                println!("  {target} (explicit documentation backlink)");
-            }
-        }
-        println!();
-    }
+                let mut source_files = std::collections::HashMap::new();
+                for n in backlink_graph.graph.node_indices() {
+                    let d = &backlink_graph.graph[n].doc;
+                    if let Some(sf) = d.attributes.get("source_file") {
+                        source_files.insert(d.anchor.clone(), sf.clone());
+                    }
+                }
+                let mut impact_rows: Vec<(usize, bool, String, serde_json::Value)> = reachable
+                    .into_iter()
+                    .map(|(n, d)| {
+                        let doc = &impact_graph.graph[n].doc;
+                        if let Some(sf) = doc.attributes.get("source_file") {
+                            source_files.insert(doc.anchor.clone(), sf.clone());
+                        }
+                        let mut nj = node_to_json(&impact_graph.graph[n], d);
+                        let is_test = super::query::is_test_document(doc);
+                        if is_test {
+                            nj["is_test"] = serde_json::json!(true);
+                        }
+                        (d, is_test, doc.anchor.clone(), nj)
+                    })
+                    .collect();
+                impact_rows.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                let impact: Vec<_> = impact_rows.into_iter().map(|(_, _, _, nj)| nj).collect();
+                let neigh = reader.assembly_neighborhood(&anchor, 2, &[])?;
+                // Storage must close before source reads, assembly and the independent
+                // final freshness observation. Its close cost stays in graph_load.
+                drop(reader);
+                (
+                    document,
+                    alternates,
+                    backlink_graph,
+                    impact,
+                    source_files,
+                    documentation,
+                    neigh,
+                )
+            };
 
-    println!(
-        "## Graph context, including indexed source commentary ({} tokens available)",
-        context_budget
-    );
-    println!();
-    println!("{}", context);
-    super::next_actions::print(&actions);
+            // Definition location from the node's attributes.
+            let def = {
+                let attrs = &document.attributes;
+                json!({
+                    "anchor": anchor,
+                    "node_type": attrs.get("node-type").cloned()
+                        .unwrap_or_else(|| format!("{:?}", document.node_type)),
+                    "file": attrs.get("source_file").cloned().unwrap_or_default(),
+                    "start_line": attrs.get("start_line").cloned().unwrap_or_default(),
+                    "end_line": attrs.get("end_line").cloned().unwrap_or_default(),
+                })
+            };
+
+            // Step 2: backlinks — incoming references (mirrors `query --backlinks`).
+            let backlinks = collect_unique_backlinks(&backlink_graph, &anchor);
+
+            // Reserve a bounded share of the content budget for the exact root source.
+            // It is verified against the indexed hash before trusting the line range.
+            let source = understand_source(path, &document, (budget / 2).min(2048));
+            let source_tokens = source["text"]
+                .as_str()
+                .unwrap_or_default()
+                .len()
+                .div_ceil(4);
+            let documentation_tokens = documentation
+                .iter()
+                .map(|item| item.to_string().len() + 1)
+                .sum::<usize>()
+                .div_ceil(4);
+            let context_budget = budget.saturating_sub(source_tokens + documentation_tokens);
+
+            // Step 4: assemble a context block from the anchor within budget, via the
+            // same neighborhood-stream + assemble path `asm` uses.
+            // Depth 2 matches ask's explain default: definition + direct callees,
+            // not a three-hop walk that climbs the crate hub.
+            let edge_types: Vec<aden_core::EdgeType> = Vec::new();
+            let asm_opts = AssemblyOptions {
+                start_anchor: anchor.clone(),
+                max_depth: 2,
+                token_budget: context_budget,
+                edge_types,
+                block_filter: Vec::new(),
+                include_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                attributes: Vec::new(),
+                llm_mode: true,
+                // Root source is returned separately, with a verifiable range and state.
+                hydrate_root: None,
+                relevance: None,
+                relevance_select: false,
+                relevance_confidence: None,
+            };
+            let context = assemble(&neigh, &asm_opts)?;
+            let actions: Vec<_> = if source["state"] == "clipped" {
+                let name = anchor.split('#').next_back().unwrap_or(symbol);
+                let name = name.rsplit([':', '.']).next().unwrap_or(name);
+                let source_path =
+                    crate::util::find_project_root(path).join(def["file"].as_str().unwrap_or(""));
+                super::next_actions::search(
+                    name,
+                    &source_path,
+                    "Search within the source file for a narrower excerpt",
+                )
+                .into_iter()
+                .collect()
+            } else {
+                Vec::new()
+            };
+
+            if json {
+                let (mut env, obs) = augment_observed(json!({
+                    "symbol": symbol,
+                    "anchor": anchor,
+                    "alternates": alternates,
+                    "definition": def,
+                    "source": source,
+                    "documentation": documentation,
+                    "next_actions": actions,
+                    "content_budget": { "tokens": budget, "source_tokens": source_tokens, "documentation_tokens": documentation_tokens, "context_tokens_available": context_budget },
+                    "backlinks": backlinks,
+                    "impact": impact,
+                    "relationships": {
+                        "backlinks": { "direction": "incoming", "label": "Used by / potentially affected", "max_depth": 1 },
+                        "impact": { "direction": "outgoing", "label": "Depends on", "max_depth": 2 },
+                    },
+                    "context": context,
+                    "analysis": super::analysis::scope(Some(&document)),
+                }))?;
+                if compact {
+                    compact_understand_json_with_files(&mut env, &source_files);
+                }
+                let body = serde_json::to_string(&env)?;
+                return Ok((Some(body), Some(obs)));
+            }
+
+            // Human report.
+            check_human_revision()?;
+            println!("{}\n", super::analysis::SUMMARY);
+            println!("# Understanding '{}'", symbol);
+            println!();
+            println!("## Definition");
+            let file = def["file"].as_str().unwrap_or("");
+            let line = def["start_line"].as_str().unwrap_or("");
+            let nt = def["node_type"].as_str().unwrap_or("");
+            if file.is_empty() {
+                println!("  {} [{}]", nt, anchor);
+            } else {
+                println!("  {} {} ({}:{})", anchor, nt, file, line);
+            }
+            println!();
+
+            if !alternates.is_empty() {
+                println!(
+                    "## Other definitions ({}) — '{}' is defined in more than one place",
+                    alternates.len(),
+                    symbol
+                );
+                for a in &alternates {
+                    println!("  {}", a);
+                }
+                println!(
+                    "  (showing the first above; re-run with a fuller anchor to inspect another)"
+                );
+                println!();
+            }
+
+            println!(
+                "## Source ({})",
+                source["state"].as_str().unwrap_or("unavailable")
+            );
+            if let Some(text) = source["text"].as_str().filter(|text| !text.is_empty()) {
+                let start = source["start_line"].as_u64().unwrap_or(1);
+                println!(
+                    "  {}:{}-{}",
+                    source["file"].as_str().unwrap_or(""),
+                    start,
+                    source["end_line"]
+                );
+                for (offset, line) in text.lines().enumerate() {
+                    println!(
+                        "{:5}: {}",
+                        start + offset as u64,
+                        crate::util::sanitize_terminal(line)
+                    );
+                }
+                if source["state"] == "clipped" {
+                    println!(
+                        "  (clipped; indexed span ends at line {})",
+                        source["indexed_end_line"]
+                    );
+                }
+            } else if source["state"] == "clipped" {
+                println!("  (no source text fits the content budget)");
+            } else {
+                println!(
+                    "  {}",
+                    source["reason"].as_str().unwrap_or("source unavailable")
+                );
+            }
+            println!();
+
+            println!(
+                "## Used by / potentially affected (incoming; {} reference(s))",
+                backlinks.len()
+            );
+            if backlinks.is_empty() {
+                println!("  (none — unused, an entry point, or invoked via dynamic dispatch)");
+            } else {
+                for line in super::query::format_grouped_relations_human_with_files(
+                    &backlinks,
+                    None,
+                    false,
+                    &source_files,
+                ) {
+                    println!("{line}");
+                }
+            }
+            println!();
+
+            println!("## Depends on (outgoing; {} node(s))", impact.len());
+            if impact.is_empty() {
+                println!("  (none)");
+            } else {
+                for line in super::query::format_grouped_relations_human_with_files(
+                    &impact,
+                    None,
+                    true,
+                    &source_files,
+                ) {
+                    println!("{line}");
+                }
+            }
+            println!();
+
+            if !documentation.is_empty() {
+                println!("## Authored documentation");
+                for item in &documentation {
+                    let target = crate::util::sanitize_terminal(
+                        item["anchor"]
+                            .as_str()
+                            .or_else(|| item["file"].as_str())
+                            .unwrap_or(""),
+                    );
+                    if item["evidence"].is_object() {
+                        let source = crate::util::sanitize_terminal(
+                            item["evidence"]["anchor"].as_str().unwrap_or(""),
+                        );
+                        println!("  {target} (lead from source commentary in {source})");
+                    } else {
+                        println!("  {target} (explicit documentation backlink)");
+                    }
+                }
+                println!();
+            }
+
+            println!(
+                "## Graph context, including indexed source commentary ({} tokens available)",
+                context_budget
+            );
+            println!();
+            println!("{}", context);
+            super::next_actions::print(&actions);
+            Ok((None, None))
+        },
+    )?;
+    if let Some(body) = machine_body {
+        crate::read_worker::emit_machine_body(body);
+    }
     Ok(())
 }
 
@@ -892,7 +957,99 @@ pub fn cmd_understand(
 ///
 /// Unresolved, ambiguous, stale, and incomplete results retain full diagnostics.
 /// The compact receipt still proves currentness and identifies the graph revision.
+#[cfg(test)]
+#[allow(dead_code)]
 fn compact_understand_json(value: &mut serde_json::Value) {
+    compact_understand_json_with_files(value, &std::collections::HashMap::new());
+}
+
+fn compact_relation_groups(
+    items: &[serde_json::Value],
+    include_depth: bool,
+    files: &std::collections::HashMap<String, String>,
+) -> (serde_json::Value, Option<serde_json::Value>) {
+    use serde_json::{Map, Value, json};
+    use std::collections::BTreeMap;
+
+    let mut prod: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tests: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut test_total = 0usize;
+
+    for item in items {
+        let Some(anchor) = item.get("anchor").and_then(Value::as_str) else {
+            continue;
+        };
+        let file = item
+            .get("file")
+            .and_then(Value::as_str)
+            .or_else(|| files.get(anchor).map(String::as_str));
+        let is_test = item.get("is_test").and_then(Value::as_bool) == Some(true)
+            || super::query::is_test_node(anchor, file);
+        let fkey = super::query::compact_file_key(anchor, file);
+        let mut sym = super::query::compact_display_symbol(anchor);
+        if include_depth
+            && let Some(d) = item.get("depth").and_then(Value::as_u64)
+            && d > 1
+        {
+            sym.push_str(&format!(" [d{d}]"));
+        } else if let Some(via) = item.get("via_edge_types").and_then(Value::as_array) {
+            let labels: Vec<&str> = via.iter().filter_map(Value::as_str).collect();
+            if !labels.is_empty() && !labels.contains(&"Calls") {
+                sym.push_str(&format!(" ({})", labels.join("+")));
+            }
+        }
+        let bucket = if is_test {
+            test_total += 1;
+            &mut tests
+        } else {
+            &mut prod
+        };
+        let entries = bucket.entry(fkey).or_default();
+        if !entries.contains(&sym) {
+            entries.push(sym);
+        }
+    }
+
+    let prod_obj = Value::Object(
+        prod.into_iter()
+            .map(|(k, v)| (k, Value::Array(v.into_iter().map(Value::String).collect())))
+            .collect(),
+    );
+
+    let test_summary = if test_total > 0 {
+        const CAP: usize = 12;
+        let mut kept = 0usize;
+        let mut by_file = Map::new();
+        for (f, syms) in tests {
+            if kept >= CAP {
+                break;
+            }
+            let take_n = syms.len().min(CAP - kept);
+            kept += take_n;
+            by_file.insert(
+                f,
+                Value::Array(syms.into_iter().take(take_n).map(Value::String).collect()),
+            );
+        }
+        let mut summary = json!({
+            "count": test_total,
+            "by_file": Value::Object(by_file),
+        });
+        if test_total > kept {
+            summary["omitted"] = json!(test_total - kept);
+        }
+        Some(summary)
+    } else {
+        None
+    };
+
+    (prod_obj, test_summary)
+}
+
+fn compact_understand_json_with_files(
+    value: &mut serde_json::Value,
+    files: &std::collections::HashMap<String, String>,
+) {
     use serde_json::{Map, Value, json};
 
     let Some(report) = value.as_object_mut() else {
@@ -936,13 +1093,18 @@ fn compact_understand_json(value: &mut serde_json::Value) {
             source.remove("indexed_end_line");
         }
     }
-    if let Some(backlinks) = report.get_mut("backlinks").and_then(Value::as_array_mut) {
-        for backlink in backlinks {
-            if let Some(node) = backlink.as_object_mut()
-                && node.get("inferred").and_then(Value::as_bool) == Some(false)
-            {
-                node.remove("inferred");
-            }
+    if let Some(backlinks) = report.get("backlinks").and_then(Value::as_array).cloned() {
+        let (prod, tests) = compact_relation_groups(&backlinks, false, files);
+        report.insert("backlinks".into(), prod);
+        if let Some(test_summary) = tests {
+            report.insert("test_backlinks".into(), test_summary);
+        }
+    }
+    if let Some(impact) = report.get("impact").and_then(Value::as_array).cloned() {
+        let (prod, tests) = compact_relation_groups(&impact, true, files);
+        report.insert("impact".into(), prod);
+        if let Some(test_summary) = tests {
+            report.insert("test_impact".into(), test_summary);
         }
     }
 
@@ -1201,273 +1363,314 @@ pub fn cmd_locate(
         .ok_or("locate requires one of --symbol or --caller-of")?;
     let want_json = json || format == "json";
     let _stale_hint = super::StaleHintGuard::new(path, want_json);
-    super::ensure_fresh(path);
-    super::generate::require_graph_ready(path)?;
 
-    // JSON is requested via either the global `-j/--json` flag or `--format json`.
-    // In JSON mode every human header ("Found N match(es)…") is suppressed so the
-    // stream is a single machine-parseable value, never JSON prefixed by prose.
+    let machine_body = super::generate::run_with_optimistic_freshness(
+        path,
+        super::generate::FreshPolicy::Explore,
+        want_json,
+        || -> Result<
+            (Option<String>, Option<super::generate::ReadObservation>),
+            Box<dyn std::error::Error>,
+        > {
+            super::generate::require_graph_ready(path)?;
+            let expected_revision = if std::env::var_os("ADEN_STORE").is_some()
+                || aden_paths::resolve_read_store(path).1
+            {
+                None
+            } else {
+                crate::indexer::fresh::published_revision(path)
+            };
 
-    // If --symbol is given, find the definition.
-    if let Some(sym) = symbol {
-        // Preserve every ranked match and the complete count. Prefer the faster
-        // snapshot path; a store fallback fetches only the requested documents.
-        let (reader, analysis) = {
-            let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-            let reader = aden_graph::cache::GraphReadSession::open_snapshot_first(path);
-            let analysis = reader.analyze_anchor(sym)?;
-            (reader, analysis)
-        };
-        let aden_graph::cache::AnchorResolutionAnalysis {
-            resolution,
-            ranked_matches: matched,
-        } = analysis;
+            // If --symbol is given, find the definition.
+            if let Some(sym) = symbol {
+                // Preserve every ranked match and the complete count. Prefer the faster
+                // snapshot path; a store fallback fetches only the requested documents.
+                let (reader, analysis) = {
+                    let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                    let reader = aden_graph::cache::GraphReadSession::open_selective_or_snapshot(
+                        path,
+                        expected_revision.as_deref(),
+                    );
+                    let analysis = reader.analyze_anchor(sym)?;
+                    (reader, analysis)
+                };
+                let aden_graph::cache::AnchorResolutionAnalysis {
+                    resolution,
+                    ranked_matches: matched,
+                } = analysis;
 
-        let hits = {
-            let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
-            let mut hits = Vec::new();
-            for a in matched.iter().take(limit) {
-                let doc = reader.document(a)?.ok_or_else(|| {
-                    format!("Indexed anchor '{a}' has no stored document; refresh the index before retrying")
-                })?;
-                let attrs = &doc.attributes;
-                hits.push(json!({
-                    "anchor": a,
-                    "node_type": attrs.get("node-type").cloned()
-                        .unwrap_or_else(|| format!("{:?}", doc.node_type)),
-                    "file": attrs.get("source_file").cloned().unwrap_or_default(),
-                    "start_line": attrs.get("start_line").cloned().unwrap_or_default(),
-                    "end_line": attrs.get("end_line").cloned().unwrap_or_default(),
-                }));
-                super::analysis::add_origin(hits.last_mut().unwrap(), &doc);
-            }
-            drop(reader);
-            hits
-        };
+                let hits = {
+                    let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
+                    let mut hits = Vec::new();
+                    for a in matched.iter().take(limit) {
+                        let doc = reader.document(a)?.ok_or_else(|| {
+                            format!("Indexed anchor '{a}' has no stored document; refresh the index before retrying")
+                        })?;
+                        let attrs = &doc.attributes;
+                        hits.push(json!({
+                            "anchor": a,
+                            "node_type": attrs.get("node-type").cloned()
+                                .unwrap_or_else(|| format!("{:?}", doc.node_type)),
+                            "file": attrs.get("source_file").cloned().unwrap_or_default(),
+                            "start_line": attrs.get("start_line").cloned().unwrap_or_default(),
+                            "end_line": attrs.get("end_line").cloned().unwrap_or_default(),
+                        }));
+                        super::analysis::add_origin(hits.last_mut().unwrap(), &doc);
+                    }
+                    drop(reader);
+                    hits
+                };
 
-        if matched.is_empty() {
-            // Fall back to the full-text search index.
-            let index = load_or_build_index(path)?;
-            let search_results = query_index(&index, sym);
-            if want_json {
-                // Machine-readable: emit the (possibly empty) full-text hits as a
-                // JSON array, never the human "Found … / No symbol found" prose.
-                let arr: Vec<serde_json::Value> = search_results
-                    .iter()
-                    .take(limit)
-                    .map(|r| json!({ "anchor": r.anchor, "score": r.score, "snippet": r.snippet }))
-                    .collect();
-                let env = super::analysis::augment(
-                    path,
-                    with_anchor_resolution(
-                        locate_envelope(
-                            "symbol",
-                            "full_text_fallback",
+                if matched.is_empty() {
+                    // Fall back to the full-text search index.
+                    let index = load_or_build_index(path)?;
+                    let search_results = query_index(&index, sym);
+                    if want_json {
+                        // Machine-readable: emit the (possibly empty) full-text hits as a
+                        // JSON array, never the human "Found … / No symbol found" prose.
+                        let arr: Vec<serde_json::Value> = search_results
+                            .iter()
+                            .take(limit)
+                            .map(|r| json!({ "anchor": r.anchor, "score": r.score, "snippet": r.snippet }))
+                            .collect();
+                        let obs = super::generate::observe_read_freshness(path);
+                        let env = super::analysis::augment_observed(
+                            with_anchor_resolution(
+                                locate_envelope(
+                                    "symbol",
+                                    "full_text_fallback",
+                                    search_results.len(),
+                                    arr,
+                                    sym,
+                                    path,
+                                ),
+                                &resolution,
+                                sym,
+                                path,
+                            ),
+                            &obs,
+                        );
+                        return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
+                    }
+                    if !search_results.is_empty() {
+                        println!(
+                            "Found {} match(es) in full-text index for '{}':",
                             search_results.len(),
-                            arr,
+                            sym
+                        );
+                        println!("| Anchor | Score | Snippet |");
+                        println!("|=== |");
+                        for r in search_results.iter().take(limit) {
+                            let snippet = if r.snippet.len() > 60 {
+                                format!("{}...", &r.snippet[..60])
+                            } else {
+                                r.snippet.clone()
+                            };
+                            println!("| {} | {} | {} |", r.anchor, fmt_score(r.score), snippet);
+                        }
+                        super::next_actions::print(&resolution_actions(&resolution, sym, path));
+                        return Ok((None, None));
+                    }
+                    println!("No symbol found matching '{}'", sym);
+                    if let aden_graph::cache::AnchorResolution::NotFound { suggestions } = &resolution
+                        && !suggestions.is_empty()
+                    {
+                        println!("Did you mean one of these canonical anchors?");
+                        for suggestion in suggestions {
+                            println!("  - {suggestion}");
+                        }
+                        println!("Suggestions are recovery hints only and were not selected.");
+                    }
+                    println!(
+                        "Hint: Try 'aden search \"{}\"' to find related anchors",
+                        sym
+                    );
+                    super::next_actions::print(&resolution_actions(&resolution, sym, path));
+                    return Ok((None, None));
+                }
+
+                if want_json {
+                    let match_kind = match &resolution {
+                        aden_graph::cache::AnchorResolution::Ambiguous { .. } => {
+                            "ambiguous_definitions"
+                        }
+                        aden_graph::cache::AnchorResolution::NotFound { .. } => {
+                            "symbol_suggestions"
+                        }
+                        _ => "definition",
+                    };
+                    let obs = super::generate::observe_read_freshness(path);
+                    let env = super::analysis::augment_observed(
+                        with_anchor_resolution(
+                            locate_envelope("symbol", match_kind, matched.len(), hits, sym, path),
+                            &resolution,
                             sym,
                             path,
                         ),
-                        &resolution,
-                        sym,
-                        path,
-                    ),
-                );
-                crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-                return Ok(());
-            }
-            if !search_results.is_empty() {
-                println!(
-                    "Found {} match(es) in full-text index for '{}':",
-                    search_results.len(),
-                    sym
-                );
-                println!("| Anchor | Score | Snippet |");
-                println!("|=== |");
-                for r in search_results.iter().take(limit) {
-                    let snippet = if r.snippet.len() > 60 {
-                        format!("{}...", &r.snippet[..60])
-                    } else {
-                        r.snippet.clone()
-                    };
-                    println!("| {} | {} | {} |", r.anchor, fmt_score(r.score), snippet);
+                        &obs,
+                    );
+                    return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
                 }
+                if matches!(
+                    resolution,
+                    aden_graph::cache::AnchorResolution::NotFound { .. }
+                ) {
+                    println!(
+                        "Found {} suggestion(s) for '{}'; no definitive symbol was selected:",
+                        matched.len(),
+                        sym
+                    );
+                } else {
+                    println!("Found {} match(es) for '{}':", matched.len(), sym);
+                }
+                print_locate_results(&hits, format, context);
                 super::next_actions::print(&resolution_actions(&resolution, sym, path));
-                return Ok(());
+                return Ok((None, None));
             }
-            println!("No symbol found matching '{}'", sym);
-            if let aden_graph::cache::AnchorResolution::NotFound { suggestions } = &resolution
-                && !suggestions.is_empty()
-            {
-                println!("Did you mean one of these canonical anchors?");
-                for suggestion in suggestions {
-                    println!("  - {suggestion}");
-                }
-                println!("Suggestions are recovery hints only and were not selected.");
-            }
-            println!(
-                "Hint: Try 'aden search \"{}\"' to find related anchors",
-                sym
-            );
-            super::next_actions::print(&resolution_actions(&resolution, sym, path));
-            return Ok(());
-        }
 
-        if want_json {
-            let match_kind = match &resolution {
-                aden_graph::cache::AnchorResolution::Ambiguous { .. } => "ambiguous_definitions",
-                aden_graph::cache::AnchorResolution::NotFound { .. } => "symbol_suggestions",
-                _ => "definition",
-            };
-            let env = super::analysis::augment(
-                path,
-                with_anchor_resolution(
-                    locate_envelope("symbol", match_kind, matched.len(), hits, sym, path),
-                    &resolution,
-                    sym,
+            // Caller mode follows incoming Calls edges and includes each caller's
+            // stored source location, as in query --backlinks.
+            let (reader, target_anchors) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                let reader = aden_graph::cache::GraphReadSession::open_selective_or_snapshot(
                     path,
-                ),
-            );
-            crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-            return Ok(());
-        }
-        if matches!(
-            resolution,
-            aden_graph::cache::AnchorResolution::NotFound { .. }
-        ) {
-            println!(
-                "Found {} suggestion(s) for '{}'; no definitive symbol was selected:",
-                matched.len(),
-                sym
-            );
-        } else {
-            println!("Found {} match(es) for '{}':", matched.len(), sym);
-        }
-        print_locate_results(&hits, format, context);
-        super::next_actions::print(&resolution_actions(&resolution, sym, path));
-    } else {
-        // Caller mode follows incoming Calls edges and includes each caller's
-        // stored source location, as in query --backlinks.
-        // A bare symbol may have the same exact natural name in several modules;
-        // union those definitions, but never include substring supersets such as
-        // `reparse` for `parse`.
-        let (reader, target_anchors) = {
-            let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-            let reader = aden_graph::cache::GraphReadSession::open(path);
-            let targets = match reader.analyze_anchor(target)?.resolution {
-                aden_graph::cache::AnchorResolution::Exact(anchor)
-                | aden_graph::cache::AnchorResolution::Unique { anchor } => vec![anchor],
-                aden_graph::cache::AnchorResolution::Ambiguous { candidates } => candidates,
-                aden_graph::cache::AnchorResolution::NotFound { .. } => Vec::new(),
-            };
-            (reader, targets.into_iter().collect::<HashSet<_>>())
-        };
-
-        if target_anchors.is_empty() {
-            drop(reader);
-            if want_json {
-                let env = super::analysis::augment(
-                    path,
-                    locate_envelope("callers", "target_not_found", 0, Vec::new(), target, path),
+                    expected_revision.as_deref(),
                 );
-                crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-                return Ok(());
-            }
-            println!("No symbol found matching '{}'", target);
-            println!(
-                "Hint: Try 'aden locate . --symbol {}' to confirm it is indexed.",
-                target
-            );
-            super::next_actions::print(
-                &super::next_actions::search(target, path, "Search source text for this target")
+                let targets = match reader.analyze_anchor(target)?.resolution {
+                    aden_graph::cache::AnchorResolution::Exact(anchor)
+                    | aden_graph::cache::AnchorResolution::Unique { anchor } => vec![anchor],
+                    aden_graph::cache::AnchorResolution::Ambiguous { candidates } => candidates,
+                    aden_graph::cache::AnchorResolution::NotFound { .. } => Vec::new(),
+                };
+                (reader, targets.into_iter().collect::<HashSet<_>>())
+            };
+
+            if target_anchors.is_empty() {
+                drop(reader);
+                if want_json {
+                    let obs = super::generate::observe_read_freshness(path);
+                    let env = super::analysis::augment_observed(
+                        locate_envelope("callers", "target_not_found", 0, Vec::new(), target, path),
+                        &obs,
+                    );
+                    return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
+                }
+                println!("No symbol found matching '{}'", target);
+                println!(
+                    "Hint: Try 'aden locate . --symbol {}' to confirm it is indexed.",
+                    target
+                );
+                super::next_actions::print(
+                    &super::next_actions::search(
+                        target,
+                        path,
+                        "Search source text for this target",
+                    )
                     .into_iter()
                     .collect::<Vec<_>>(),
-            );
-            return Ok(());
-        }
-
-        // The matched definitions themselves are never their own callers.
-        // Exclude them when duplicate exact definitions call one another.
-
-        // Read each target's keyed incoming edges. Checking each typed edge
-        // preserves a caller when Calls coexists with a non-call relationship.
-        let (callers, hits) = {
-            let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
-            let known_anchors: HashSet<_> = reader.anchors()?.iter().map(String::as_str).collect();
-            let mut callers = std::collections::BTreeSet::new();
-            for target_anchor in &target_anchors {
-                for (anchor, edge_type) in reader.incoming_edges(target_anchor)? {
-                    if edge_type != aden_core::EdgeType::Calls
-                        || target_anchors.contains(&anchor)
-                        || !known_anchors.contains(anchor.as_str())
-                    {
-                        continue;
-                    }
-                    callers.insert(anchor);
-                }
-            }
-            let mut hits = Vec::new();
-            for anchor in callers.iter().take(limit) {
-                let doc = reader.document(anchor)?.ok_or_else(|| {
-                    format!("Indexed caller '{anchor}' has no stored document; refresh the index before retrying")
-                })?;
-                hits.push(json!({
-                    "anchor": anchor,
-                    "file": doc.attributes.get("source_file").cloned().unwrap_or_default(),
-                    "start_line": doc.attributes.get("start_line").cloned().unwrap_or_default(),
-                }));
-            }
-            drop(known_anchors);
-            drop(reader);
-            (callers, hits)
-        };
-
-        if callers.is_empty() {
-            if want_json {
-                let env = super::analysis::augment(
-                    path,
-                    locate_envelope("callers", "call_edges", 0, Vec::new(), target, path),
                 );
-                crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-                return Ok(());
+                return Ok((None, None));
             }
-            println!(
-                "No callers found for '{}' (unused, an entry point, or invoked via dynamic dispatch).",
-                target
-            );
-            super::next_actions::print(
-                &super::next_actions::search(
-                    target,
-                    path,
-                    "Search source text for references outside the graph",
-                )
-                .into_iter()
-                .collect::<Vec<_>>(),
-            );
-            return Ok(());
-        }
 
-        if want_json {
-            let env = super::analysis::augment(
-                path,
-                locate_envelope("callers", "call_edges", callers.len(), hits, target, path),
-            );
-            crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-            return Ok(());
-        }
-        println!("Found {} caller(s) of '{}':", callers.len(), target);
-        for h in &hits {
-            let file = h["file"].as_str().unwrap_or("");
-            let line = h["start_line"].as_str().unwrap_or("");
-            let loc = if file.is_empty() {
-                String::new()
-            } else {
-                format!("  ({}:{})", file, line)
+            // Read each target's keyed incoming edges. Sort production callers ahead
+            // of test callers before applying `limit`.
+            let (callers, hits) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
+                let known_anchors: HashSet<_> =
+                    reader.anchors()?.iter().map(String::as_str).collect();
+                let mut callers = std::collections::BTreeSet::new();
+                for target_anchor in &target_anchors {
+                    for (anchor, edge_type) in reader.incoming_edges(target_anchor)? {
+                        if edge_type != aden_core::EdgeType::Calls
+                            || target_anchors.contains(&anchor)
+                            || !known_anchors.contains(anchor.as_str())
+                        {
+                            continue;
+                        }
+                        callers.insert(anchor);
+                    }
+                }
+                let mut ordered_callers: Vec<String> = callers.iter().cloned().collect();
+                ordered_callers.sort_by(|a, b| {
+                    super::query::is_test_anchor(a)
+                        .cmp(&super::query::is_test_anchor(b))
+                        .then_with(|| a.cmp(b))
+                });
+                let mut rows: Vec<(bool, String, serde_json::Value)> = Vec::new();
+                for anchor in ordered_callers.iter().take(limit) {
+                    let doc = reader.document(anchor)?.ok_or_else(|| {
+                        format!("Indexed caller '{anchor}' has no stored document; refresh the index before retrying")
+                    })?;
+                    let file = doc.attributes.get("source_file").map(String::as_str);
+                    let is_test = super::query::is_test_node(anchor, file);
+                    let mut entry = json!({
+                        "anchor": anchor,
+                        "file": file.unwrap_or_default(),
+                        "start_line": doc.attributes.get("start_line").cloned().unwrap_or_default(),
+                    });
+                    if is_test {
+                        entry["is_test"] = json!(true);
+                    }
+                    rows.push((is_test, anchor.clone(), entry));
+                }
+                rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let hits: Vec<_> = rows.into_iter().map(|(_, _, entry)| entry).collect();
+                drop(known_anchors);
+                drop(reader);
+                (callers, hits)
             };
-            println!("  {}{}", h["anchor"].as_str().unwrap_or(""), loc);
-        }
-        let env = locate_envelope("callers", "call_edges", callers.len(), hits, target, path);
-        super::next_actions::print(env["next_actions"].as_array().unwrap());
+
+            if callers.is_empty() {
+                if want_json {
+                    let obs = super::generate::observe_read_freshness(path);
+                    let env = super::analysis::augment_observed(
+                        locate_envelope("callers", "call_edges", 0, Vec::new(), target, path),
+                        &obs,
+                    );
+                    return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
+                }
+                println!(
+                    "No callers found for '{}' (unused, an entry point, or invoked via dynamic dispatch).",
+                    target
+                );
+                super::next_actions::print(
+                    &super::next_actions::search(
+                        target,
+                        path,
+                        "Search source text for references outside the graph",
+                    )
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                );
+                return Ok((None, None));
+            }
+
+            if want_json {
+                let obs = super::generate::observe_read_freshness(path);
+                let env = super::analysis::augment_observed(
+                    locate_envelope("callers", "call_edges", callers.len(), hits, target, path),
+                    &obs,
+                );
+                return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
+            }
+            println!("Found {} caller(s) of '{}':", callers.len(), target);
+            for h in &hits {
+                let file = h["file"].as_str().unwrap_or("");
+                let line = h["start_line"].as_str().unwrap_or("");
+                let loc = if file.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({}:{})", file, line)
+                };
+                println!("  {}{}", h["anchor"].as_str().unwrap_or(""), loc);
+            }
+            let env = locate_envelope("callers", "call_edges", callers.len(), hits, target, path);
+            super::next_actions::print(env["next_actions"].as_array().unwrap());
+            Ok((None, None))
+        },
+    )?;
+    if let Some(body) = machine_body {
+        crate::read_worker::emit_machine_body(body);
     }
     Ok(())
 }

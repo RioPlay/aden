@@ -10,8 +10,7 @@
 //!   • Intra-file call-graph edges via `edge::calls[]` macros
 
 use crate::extractor::{
-    CodeSource, LanguageExtractor, infer_project_name, infer_project_root, make_anchor,
-    project_relative_file,
+    CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Result};
 use std::collections::{HashMap, HashSet};
@@ -44,17 +43,12 @@ impl LanguageExtractor for CResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("c")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         let file_source = &CodeSource::new(source, path);
-        let module_name = infer_project_name(path);
-        let project_root = infer_project_root(path);
+        let (module_name, project_root) = infer_project_name_and_root(path);
         let file_name_owned = project_relative_file(path, &project_root);
         let file_name = file_name_owned.as_str();
 
@@ -683,15 +677,62 @@ fn resolve_c_callee(node: tree_sitter::Node, source: &str, all_symbols: &[CSymbo
 }
 
 fn is_c_std_noise(name: &str) -> bool {
-    const SKIP: &[&str] = &[
-        "printf", "fprintf", "sprintf", "snprintf", "malloc", "calloc", "realloc", "free",
-        "memcpy", "memmove", "memset", "memcmp", "strcpy", "strncpy", "strcat", "strncat",
-        "strcmp", "strncmp", "strlen", "strchr", "fopen", "fclose", "fread", "fwrite", "scanf",
-        "sscanf", "fscanf", "getchar", "putchar", "puts", "gets", "assert", "exit", "abort",
-        "qsort", "abs", "labs", "rand", "srand", "time", "sin", "cos", "tan", "sqrt", "pow", "log",
-        "exp", "ceil", "floor", "round", "fabs", "sizeof", "offsetof",
-    ];
-    SKIP.contains(&name)
+    matches!(
+        name,
+        "printf"
+            | "fprintf"
+            | "sprintf"
+            | "snprintf"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memcmp"
+            | "strcpy"
+            | "strncpy"
+            | "strcat"
+            | "strncat"
+            | "strcmp"
+            | "strncmp"
+            | "strlen"
+            | "strchr"
+            | "fopen"
+            | "fclose"
+            | "fread"
+            | "fwrite"
+            | "scanf"
+            | "sscanf"
+            | "fscanf"
+            | "getchar"
+            | "putchar"
+            | "puts"
+            | "gets"
+            | "assert"
+            | "exit"
+            | "abort"
+            | "qsort"
+            | "abs"
+            | "labs"
+            | "rand"
+            | "srand"
+            | "time"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "sqrt"
+            | "pow"
+            | "log"
+            | "exp"
+            | "ceil"
+            | "floor"
+            | "round"
+            | "fabs"
+            | "sizeof"
+            | "offsetof"
+    )
 }
 
 fn node_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> &'a str {

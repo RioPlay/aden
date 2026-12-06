@@ -1,7 +1,8 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use aden_core::NodeType;
+use aden_core::{EdgeType, NodeType};
+use aden_graph::EdgeRef;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -94,9 +95,49 @@ fn is_dead_code(sym: &SymbolInfo, include_public: bool) -> bool {
     true
 }
 
+fn count_dead_code_refs<'a>(edges: impl Iterator<Item = (&'a str, EdgeType)>) -> usize {
+    edges
+        .filter(|(source_anchor, edge_type)| {
+            !source_anchor.starts_with("mod-")
+                && matches!(
+                    edge_type,
+                    EdgeType::Calls
+                        | EdgeType::Uses
+                        | EdgeType::Implements
+                        | EdgeType::Tests
+                        | EdgeType::Documents
+                )
+        })
+        .count()
+}
+
+fn is_test_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let file_name = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    normalized == "tests"
+        || normalized.starts_with("tests/")
+        || normalized.contains("/tests/")
+        || normalized.contains("/__tests__/")
+        || normalized == "spec"
+        || normalized.starts_with("spec/")
+        || normalized.contains("/spec/")
+        || file_name == "tests.rs"
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+        || file_name.ends_with("_spec.rs")
+        || file_name.ends_with("_spec.rb")
+        || file_name.ends_with("_spec.ts")
+        || file_name.starts_with("test_") && file_name.ends_with(".py")
+        || file_name.contains(".spec.")
+        || file_name.contains(".test.")
+}
+
 /// Build dead-code lint findings from the project's knowledge graph: any code
-/// symbol with zero incoming edges (use Direction::Incoming, like the
-/// `query --backlinks` traversal) is potentially unreferenced.
+/// symbol with zero static reference edges (`Calls`, `Uses`, `Implements`,
+/// `Tests`, `Documents` from non-`mod-` sources) is potentially unreferenced.
 fn lint_dead_code(
     path: &Path,
     include_public: bool,
@@ -105,10 +146,15 @@ fn lint_dead_code(
     let mut results = Vec::new();
     for node_idx in graph.graph.node_indices() {
         let node = &graph.graph[node_idx];
-        let incoming = graph
-            .graph
-            .neighbors_directed(node_idx, aden_graph::Direction::Incoming)
-            .count();
+        let incoming = count_dead_code_refs(
+            graph
+                .graph
+                .edges_directed(node_idx, aden_graph::Direction::Incoming)
+                .map(|edge| {
+                    let source = &graph.graph[edge.source()].doc.anchor;
+                    (source.as_str(), edge.weight().edge_type)
+                }),
+        );
         let sym = SymbolInfo {
             anchor: node.doc.anchor.clone(),
             node_type: node.doc.node_type.clone(),
@@ -128,7 +174,7 @@ fn lint_dead_code(
             severity: LintSeverity::Suggest,
             rule: "dead-code".to_string(),
             message: format!(
-                "symbol '{}' has no incoming references (potentially dead code)",
+                "symbol '{}' has no static callers or references (potentially dead code)",
                 sym.anchor
             ),
         });
@@ -516,7 +562,11 @@ fn apply_lint_rules(
         line_results.extend(lint_secure_coding_line(line, line_num, ext));
     }
 
+    let test_file = is_test_path(path);
     for mut r in line_results {
+        if r.rule == "todo_in_code" && test_file {
+            continue;
+        }
         r.file = path.to_string_lossy().to_string();
         results.push(r);
     }
@@ -1817,5 +1867,39 @@ mod tests {
         assert!(!is_dead_code(&sym("plan-x", NodeType::Function, 0), false));
         // Override with --include-public.
         assert!(is_dead_code(&sym("adr-001", NodeType::Function, 0), true));
+    }
+
+    #[test]
+    fn dead_code_ignores_module_contains_edges() {
+        assert_eq!(
+            count_dead_code_refs(
+                [
+                    ("mod-aden-heal", EdgeType::Contains),
+                    ("aden://module/aden-heal/src#other", EdgeType::RelatesTo),
+                ]
+                .into_iter()
+            ),
+            0
+        );
+        assert_eq!(
+            count_dead_code_refs(
+                [
+                    ("mod-aden-heal", EdgeType::Contains),
+                    ("aden://module/aden-heal/src#caller", EdgeType::Calls),
+                ]
+                .into_iter()
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn todo_in_code_skipped_for_test_paths() {
+        assert!(is_test_path(Path::new("crates/foo/src/tests.rs")));
+        assert!(is_test_path(Path::new("crates/foo/tests/bar.rs")));
+        assert!(is_test_path(Path::new("tests/e2e/test_runner.py")));
+        assert!(is_test_path(Path::new("spec/parser_spec.rb")));
+        assert!(is_test_path(Path::new("packages/web/src/__tests__/app.js")));
+        assert!(!is_test_path(Path::new("crates/foo/src/lib.rs")));
     }
 }

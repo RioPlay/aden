@@ -1,7 +1,7 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use aden_graph::Direction;
@@ -1521,6 +1521,156 @@ pub(crate) fn is_test_source_path(rel_path: &str) -> bool {
     !rel_path.is_empty() && is_test_anchor(&format!("/{rel_path}"))
 }
 
+/// True when either the anchor or its indexed `source_file` matches test/spec markers.
+pub(crate) fn is_test_node(anchor: &str, file: Option<&str>) -> bool {
+    is_test_anchor(anchor) || file.is_some_and(is_test_source_path)
+}
+
+/// True when a `Document` belongs to a test or spec symbol/file.
+pub(crate) fn is_test_document(doc: &aden_core::Document) -> bool {
+    is_test_node(
+        &doc.anchor,
+        doc.attributes.get("source_file").map(String::as_str),
+    )
+}
+
+/// Strip balanced `<...>` generic lists when attached to a type or path token,
+/// preserving `->` arrows in closure/trait return types.
+pub(crate) fn strip_generic_angle_noise(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut depth = 0usize;
+    let mut prev = 0u8;
+    for (i, ch) in input.char_indices() {
+        if depth > 0 {
+            match ch {
+                '<' => depth += 1,
+                '>' if prev != b'-' => depth -= 1,
+                _ => {}
+            }
+        } else if ch == '<'
+            && i > 0
+            && (prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b':' | b'>'))
+        {
+            depth = 1;
+        } else {
+            out.push(ch);
+        }
+        prev = bytes[i];
+    }
+    out
+}
+
+/// Compact symbol display name with generic parameter noise removed.
+pub(crate) fn compact_display_symbol(anchor: &str) -> String {
+    let raw = anchor
+        .rsplit('#')
+        .next()
+        .and_then(|frag| (!frag.is_empty()).then_some(frag))
+        .unwrap_or_else(|| anchor.rsplit('/').next().unwrap_or(anchor));
+    let cleaned = strip_generic_angle_noise(raw);
+    if cleaned.is_empty() {
+        raw.to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Compact normalized project file key for grouping relationships in CLI/MCP views.
+pub(crate) fn compact_file_key(anchor: &str, file: Option<&str>) -> String {
+    if let Some(f) = file.filter(|f| !f.trim().is_empty()) {
+        return f.replace('\\', "/");
+    }
+    if anchor.starts_with("mod-") {
+        return "modules".to_string();
+    }
+    if anchor.starts_with("aden://term/") {
+        return "terms".to_string();
+    }
+    let stripped = anchor
+        .strip_prefix("aden://module/")
+        .or_else(|| anchor.strip_prefix("aden://doc/"))
+        .or_else(|| anchor.strip_prefix("aden://"))
+        .unwrap_or(anchor);
+    stripped
+        .split('#')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("other")
+        .to_string()
+}
+
+/// Render relationship items grouped by file with production items first and a
+/// separate, bounded `Tests (N):` section underneath.
+pub(crate) fn format_grouped_relations_human_with_files(
+    items: &[serde_json::Value],
+    skip_anchor: Option<&str>,
+    show_depth: bool,
+    files: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut prod_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut test_by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut test_count = 0usize;
+
+    for item in items {
+        let Some(anchor) = item.get("anchor").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if skip_anchor == Some(anchor) {
+            continue;
+        }
+        let file = item
+            .get("file")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| files.get(anchor).map(String::as_str));
+        let is_test = item
+            .get("is_test")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(|| is_test_node(anchor, file));
+        let fkey = compact_file_key(anchor, file);
+        let mut sym = compact_display_symbol(anchor);
+        if show_depth
+            && let Some(d) = item.get("depth").and_then(serde_json::Value::as_u64)
+            && d > 1
+        {
+            sym.push_str(&format!(" [d{d}]"));
+        }
+        let target = if is_test {
+            test_count += 1;
+            &mut test_by_file
+        } else {
+            &mut prod_by_file
+        };
+        let list = target.entry(fkey).or_default();
+        if !list.contains(&sym) {
+            list.push(sym);
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (file, syms) in prod_by_file {
+        lines.push(format!("  {file}: {}", syms.join(", ")));
+    }
+    if test_count > 0 {
+        lines.push(format!("  Tests ({test_count}):"));
+        const MAX_HUMAN_TESTS: usize = 12;
+        let mut shown = 0usize;
+        for (file, syms) in test_by_file {
+            if shown >= MAX_HUMAN_TESTS {
+                break;
+            }
+            let remaining = MAX_HUMAN_TESTS - shown;
+            let take_n = syms.len().min(remaining);
+            lines.push(format!("    {file}: {}", syms[..take_n].join(", ")));
+            shown += take_n;
+        }
+        if test_count > shown {
+            lines.push(format!("    ... +{} more tests", test_count - shown));
+        }
+    }
+    lines
+}
+
 /// True if a search result points at a test/spec file, checking BOTH the anchor
 /// AND its real `source_path`. The module-form anchor flattens the directory
 /// (`aden://module/flask/typing_route.py#…` for a file that actually lives at
@@ -2338,14 +2488,11 @@ fn check_publication_revision(
 }
 
 fn open_verified_read_session(path: &Path) -> (Option<String>, GraphReadSession<'_>) {
-    if aden_graph::snapshot::session_cache_enabled()
-        || std::env::var_os("ADEN_STORE").is_some()
-        || aden_paths::resolve_read_store(path).1
-    {
+    if std::env::var_os("ADEN_STORE").is_some() || aden_paths::resolve_read_store(path).1 {
         return (None, GraphReadSession::open(path));
     }
     if let Some(expected) = crate::indexer::fresh::published_revision(path) {
-        let reader = GraphReadSession::open_for_revision(path, |bytes| {
+        let reader = GraphReadSession::open_for_revision_verified(path, &expected, |bytes| {
             crate::indexer::fresh::snapshot_matches_revision(bytes, &expected)
         });
         (Some(expected), reader)
@@ -2360,6 +2507,19 @@ fn verify_read_publication(path: &Path, expected: Option<&str>) -> Result<(), &'
         check_publication_revision(expected, observed.as_deref())?;
     }
     Ok(())
+}
+
+fn augment_verified_read_json_observed(
+    value: serde_json::Value,
+    expected: Option<&str>,
+    obs: &super::generate::ReadObservation,
+) -> Result<serde_json::Value, &'static str> {
+    let value = super::analysis::augment_observed(value, obs);
+    check_publication_revision(
+        expected,
+        value["context_receipt"]["graph_revision"].as_str(),
+    )?;
+    Ok(value)
 }
 
 fn augment_verified_read_json(
@@ -2521,185 +2681,205 @@ pub fn cmd_asm(opts: AsmOptions) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--strict cannot be combined with --out: strict mode bounds the serialized stdout response; omit --out and capture stdout instead".into());
     }
     validate_strict_budget(opts.strict, opts.budget)?;
-    super::ensure_fresh(&opts.path);
-    super::generate::require_graph_ready(&opts.path)?;
     let machine_format = !opts.inspect && matches!(opts.format.as_str(), "adg" | "json");
     let _stale_hint = super::StaleHintGuard::new(&opts.path, opts.strict || machine_format);
+    let use_optimistic = opts.format == "json" && !opts.inspect;
 
-    let auto_index = (opts.auto && !opts.strict)
-        .then(|| load_or_build_index(&opts.path))
-        .transpose()?;
-    let (expected_revision, reader, initial_resolution) = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-        let (expected_revision, reader) = open_verified_read_session(&opts.path);
-        let resolution = reader.resolve_anchor(&opts.from);
-        (expected_revision, reader, resolution)
-    };
-    let (from_anchor, effective_budget) = if let Some(index) = auto_index {
-        let results = query_index(&index, &opts.from);
-        // Exact anchors and unique natural names both take precedence over
-        // fuzzy routing. The lexical results still feed the budget boost.
-        use aden_graph::cache::AnchorResolution;
-        let resolved = if matches!(
-            initial_resolution,
-            AnchorResolution::Exact(_) | AnchorResolution::Unique { .. }
-        ) {
-            opts.from.clone()
-        } else {
-            resolve_anchor_fuzzy(&opts.from, &results, |a| index.doc_token_count(a))
-        };
-        if resolved != opts.from {
-            eprintln!("INFO: Resolved '{}' → '{}'", opts.from, resolved);
-        }
-        let budget = if results.is_empty() {
-            opts.budget
-        } else {
-            let avg_score: f64 =
-                results.iter().map(|r| r.score).sum::<f64>() / results.len() as f64;
-            // Smooth (un-truncated) boost: intermediate relevance scales
-            // continuously instead of snapping to integer buckets. The ×4
-            // high-relevance ceiling is preserved via AUTO_BOOST_MAX.
-            auto_boosted_budget(opts.budget, avg_score)
-        };
-        (resolved, budget)
-    } else {
-        (opts.from.clone(), opts.budget)
-    };
+    let outcome = super::generate::run_with_optimistic_freshness(
+        &opts.path,
+        super::generate::FreshPolicy::Explore,
+        use_optimistic,
+        || -> Result<_, Box<dyn std::error::Error>> {
+            super::generate::require_graph_ready(&opts.path)?;
 
-    // Resolve the anchor against the store (cheap — no full-graph load). A bare
-    // symbol/module name resolves to a single full anchor by `#suffix` match;
-    // unknown/ambiguous is a hard error. We never silently substitute a fuzzy
-    // match — emitting an unrelated node is the worst failure mode for an LLM.
-    let resolution = if from_anchor == opts.from {
-        initial_resolution
-    } else {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-        reader.resolve_anchor(&from_anchor)
-    };
-    let resolved_anchor = required_anchor_result(&opts.path, &from_anchor, resolution)?;
+            let auto_index = (opts.auto && !opts.strict)
+                .then(|| load_or_build_index(&opts.path))
+                .transpose()?;
+            let (expected_revision, reader, initial_resolution) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                let (expected_revision, reader) = open_verified_read_session(&opts.path);
+                let resolution = reader.resolve_anchor(&opts.from);
+                (expected_revision, reader, resolution)
+            };
+            let (from_anchor, effective_budget, info_msg) = if let Some(index) = auto_index {
+                let results = query_index(&index, &opts.from);
+                // Exact anchors and unique natural names both take precedence over
+                // fuzzy routing. The lexical results still feed the budget boost.
+                use aden_graph::cache::AnchorResolution;
+                let resolved = if matches!(
+                    initial_resolution,
+                    AnchorResolution::Exact(_) | AnchorResolution::Unique { .. }
+                ) {
+                    opts.from.clone()
+                } else {
+                    resolve_anchor_fuzzy(&opts.from, &results, |a| index.doc_token_count(a))
+                };
+                let info_msg = (resolved != opts.from)
+                    .then(|| format!("INFO: Resolved '{}' → '{}'", opts.from, resolved));
+                let budget = if results.is_empty() {
+                    opts.budget
+                } else {
+                    let avg_score: f64 =
+                        results.iter().map(|r| r.score).sum::<f64>() / results.len() as f64;
+                    // Smooth (un-truncated) boost: intermediate relevance scales
+                    // continuously instead of snapping to integer buckets. The ×4
+                    // high-relevance ceiling is preserved via AUTO_BOOST_MAX.
+                    auto_boosted_budget(opts.budget, avg_score)
+                };
+                (resolved, budget, info_msg)
+            } else {
+                (opts.from.clone(), opts.budget, None)
+            };
 
-    // Stream the read path: load only the neighborhood reachable from the start
-    // within depth, not the entire graph. At kernel scale a full load OOMs / takes
-    // tens of seconds; this fetches just the documents it actually traverses.
-    let graph = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
-        reader.assembly_neighborhood(&resolved_anchor, opts.depth, &opts.edge_types)?
-    };
-    drop(reader);
+            // Resolve the anchor against the store (cheap — no full-graph load). A bare
+            // symbol/module name resolves to a single full anchor by `#suffix` match;
+            // unknown/ambiguous is a hard error. We never silently substitute a fuzzy
+            // match — emitting an unrelated node is the worst failure mode for an LLM.
+            let resolution = if from_anchor == opts.from {
+                initial_resolution
+            } else {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                reader.resolve_anchor(&from_anchor)
+            };
+            let resolved_anchor = required_anchor_result(&opts.path, &from_anchor, resolution)?;
 
-    if opts.inspect {
-        verify_read_publication(&opts.path, expected_revision.as_deref())?;
-        println!("=== Context Assembly Inspection ===");
-        println!("Start: {}", resolved_anchor.clone());
-        println!("Depth: {}", opts.depth);
-        println!(
-            "Budget: {} tokens (auto={}, strict={})",
-            effective_budget, opts.auto, opts.strict
-        );
-        println!("\n=== Nodes to be included ===");
+            // Stream the read path: load only the neighborhood reachable from the start
+            // within depth, not the entire graph. At kernel scale a full load OOMs / takes
+            // tens of seconds; this fetches just the documents it actually traverses.
+            let graph = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
+                reader.assembly_neighborhood(&resolved_anchor, opts.depth, &opts.edge_types)?
+            };
+            drop(reader);
 
-        let mut visited = std::collections::HashSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        if let Some(start_idx) = graph.get_index(&resolved_anchor) {
-            queue.push_back((start_idx, 0usize));
-            while let Some((node, d)) = queue.pop_front() {
-                if visited.contains(&node) || d > opts.depth {
-                    continue;
-                }
-                visited.insert(node);
-                println!("  [{}] {}", d, graph.graph[node].doc.anchor);
-                for neighbor in graph.graph.neighbors_directed(node, Direction::Outgoing) {
-                    if !visited.contains(&neighbor) {
-                        queue.push_back((neighbor, d + 1));
+            if opts.inspect {
+                verify_read_publication(&opts.path, expected_revision.as_deref())?;
+                println!("=== Context Assembly Inspection ===");
+                println!("Start: {}", resolved_anchor.clone());
+                println!("Depth: {}", opts.depth);
+                println!(
+                    "Budget: {} tokens (auto={}, strict={})",
+                    effective_budget, opts.auto, opts.strict
+                );
+                println!("\n=== Nodes to be included ===");
+
+                let mut visited = std::collections::HashSet::new();
+                let mut queue = std::collections::VecDeque::new();
+                if let Some(start_idx) = graph.get_index(&resolved_anchor) {
+                    queue.push_back((start_idx, 0usize));
+                    while let Some((node, d)) = queue.pop_front() {
+                        if visited.contains(&node) || d > opts.depth {
+                            continue;
+                        }
+                        visited.insert(node);
+                        println!("  [{}] {}", d, graph.graph[node].doc.anchor);
+                        for neighbor in graph.graph.neighbors_directed(node, Direction::Outgoing) {
+                            if !visited.contains(&neighbor) {
+                                queue.push_back((neighbor, d + 1));
+                            }
+                        }
                     }
                 }
+                if let Some(msg) = info_msg {
+                    eprintln!("{msg}");
+                }
+                return Ok((None, None));
             }
-        }
-        return Ok(());
-    }
 
-    // llm_mode=true is the default. Only raw AsciiDoc (--format aden) disables it.
-    let llm_mode = opts.format != "aden";
+            // llm_mode=true is the default. Only raw AsciiDoc (--format aden) disables it.
+            let llm_mode = opts.format != "aden";
 
-    // Opt-in query-aware selection (`--select`): gather the neighborhood, then
-    // select to budget by relevance to `--from` rather than walking by structural
-    // priority. Benched (assembly_ab harness) to pull query-relevant deep nodes
-    // into tight budgets that the structural walk never reaches (Go: 0/3 -> 3/3),
-    // signal-agnostic so the cheap BM25 score is enough. Default OFF: the off-topic
-    // safety gate is the open rank-calibration problem, so this stays explicit.
-    // Compute the relevance map AND its cross-query calibrated confidence together
-    // (one index load, one query). The confidence is the off-topic safety gate: when
-    // the query has no good match (low best-cosine), gather-then-select defers to the
-    // structural walk instead of churning the bundle on noise. `None` (BM25-only / no
-    // model) leaves the gate at full strength, the prior behavior.
-    let (relevance, relevance_confidence) = if opts.select {
-        let index = load_or_build_index(&opts.path)?;
-        let map: std::collections::HashMap<String, f32> = query_index(&index, &opts.from)
-            .into_iter()
-            .map(|r| (r.anchor, r.score as f32))
-            .collect();
-        let conf = query_relevance_confidence(&index, &opts.from);
-        ((!map.is_empty()).then_some(map), conf)
-    } else {
-        (None, None)
-    };
-    let relevance_select = relevance.is_some();
+            // Opt-in query-aware selection (`--select`): gather the neighborhood, then
+            // select to budget by relevance to `--from` rather than walking by structural
+            // priority. Benched (assembly_ab harness) to pull query-relevant deep nodes
+            // into tight budgets that the structural walk never reaches (Go: 0/3 -> 3/3),
+            // signal-agnostic so the cheap BM25 score is enough. Default OFF: the off-topic
+            // safety gate is the open rank-calibration problem, so this stays explicit.
+            // Compute the relevance map AND its cross-query calibrated confidence together
+            // (one index load, one query). The confidence is the off-topic safety gate: when
+            // the query has no good match (low best-cosine), gather-then-select defers to the
+            // structural walk instead of churning the bundle on noise. `None` (BM25-only / no
+            // model) leaves the gate at full strength, the prior behavior.
+            let (relevance, relevance_confidence) = if opts.select {
+                let index = load_or_build_index(&opts.path)?;
+                let map: std::collections::HashMap<String, f32> = query_index(&index, &opts.from)
+                    .into_iter()
+                    .map(|r| (r.anchor, r.score as f32))
+                    .collect();
+                let conf = query_relevance_confidence(&index, &opts.from);
+                ((!map.is_empty()).then_some(map), conf)
+            } else {
+                (None, None)
+            };
+            let relevance_select = relevance.is_some();
 
-    let assembly_budget = if opts.strict && opts.format == "json" {
-        // Leave room for the versioned freshness receipt and JSON envelope.
-        // The final serializer still enforces the exact caller budget; this
-        // reserve prevents a normal full assembly from collapsing to the tiny
-        // incomplete receipt merely because trustworthy metadata was added.
-        effective_budget.saturating_sub(128)
-    } else {
-        effective_budget
-    };
-    let asm_opts = AssemblyOptions {
-        start_anchor: resolved_anchor,
-        max_depth: opts.depth,
-        token_budget: assembly_budget,
-        edge_types: opts.edge_types.clone(),
-        block_filter: Vec::new(),
-        include_tags: opts.include_tags.clone(),
-        exclude_tags: opts.exclude_tags.clone(),
-        attributes: opts.attributes.clone(),
-        llm_mode,
-        hydrate_root: Some(find_project_root(&opts.path)),
-        relevance,
-        relevance_select,
-        // Off-topic safety gate, validated on the assembly_ab harness (two languages,
-        // recall-neutral) before wiring here. `--select` stays opt-in until a broader
-        // multi-language eval justifies flipping the default.
-        relevance_confidence,
-    };
+            let assembly_budget = if opts.strict && opts.format == "json" {
+                // Leave room for the versioned freshness receipt and JSON envelope.
+                // The final serializer still enforces the exact caller budget; this
+                // reserve prevents a normal full assembly from collapsing to the tiny
+                // incomplete receipt merely because trustworthy metadata was added.
+                effective_budget.saturating_sub(128)
+            } else {
+                effective_budget
+            };
+            let asm_opts = AssemblyOptions {
+                start_anchor: resolved_anchor,
+                max_depth: opts.depth,
+                token_budget: assembly_budget,
+                edge_types: opts.edge_types.clone(),
+                block_filter: Vec::new(),
+                include_tags: opts.include_tags.clone(),
+                exclude_tags: opts.exclude_tags.clone(),
+                attributes: opts.attributes.clone(),
+                llm_mode,
+                hydrate_root: Some(find_project_root(&opts.path)),
+                relevance,
+                relevance_select,
+                // Off-topic safety gate, validated on the assembly_ab harness (two languages,
+                // recall-neutral) before wiring here. `--select` stays opt-in until a broader
+                // multi-language eval justifies flipping the default.
+                relevance_confidence,
+            };
 
-    let output = match opts.format.as_str() {
-        "adg" => assemble_adg(&graph, &asm_opts)?,
-        "json" => {
-            let documents: serde_json::Value =
-                serde_json::from_str(&assemble_adg(&graph, &asm_opts)?)?;
-            let payload = serde_json::json!({
-                "schema_version": 1,
-                "documents": documents,
-            });
-            serde_json::to_string(&augment_verified_read_json(
-                &opts.path,
-                payload,
-                expected_revision.as_deref(),
-            )?)?
-        }
-        "aden" | "llm" => assemble(&graph, &asm_opts)?,
-        _ => {
-            return Err(format!(
+            let (output, obs) = match opts.format.as_str() {
+                "adg" => (assemble_adg(&graph, &asm_opts)?, None),
+                "json" => {
+                    let documents: serde_json::Value =
+                        serde_json::from_str(&assemble_adg(&graph, &asm_opts)?)?;
+                    let payload = serde_json::json!({
+                        "schema_version": 1,
+                        "documents": documents,
+                    });
+                    let obs = super::generate::observe_read_freshness(&opts.path);
+                    let env = augment_verified_read_json_observed(
+                        payload,
+                        expected_revision.as_deref(),
+                        &obs,
+                    )?;
+                    (serde_json::to_string(&env)?, Some(obs))
+                }
+                "aden" | "llm" => (assemble(&graph, &asm_opts)?, None),
+                _ => {
+                    return Err(format!(
                 "Unknown format: '{}'. Use 'json' (default), 'llm', 'adg', or 'aden' (raw AsciiDoc).",
                 opts.format
             )
             .into());
-        }
-    };
+                }
+            };
 
-    if opts.format != "json" {
-        verify_read_publication(&opts.path, expected_revision.as_deref())?;
+            if opts.format != "json" {
+                verify_read_publication(&opts.path, expected_revision.as_deref())?;
+            }
+            Ok((Some((output, effective_budget, info_msg)), obs))
+        },
+    )?;
+
+    let Some((output, effective_budget, info_msg)) = outcome else {
+        return Ok(());
+    };
+    if let Some(msg) = info_msg {
+        eprintln!("{msg}");
     }
     if let Some(out_path) = &opts.out {
         std::fs::write(out_path, &output)?;
@@ -2761,6 +2941,7 @@ pub struct QueryOptions<'a> {
     pub impact: Option<&'a str>,
     pub format: &'a str,
     pub max_results: Option<usize>,
+    pub exclude_tests: bool,
 }
 
 pub fn cmd_query(opts: QueryOptions) -> Result<(), Box<dyn std::error::Error>> {
@@ -2773,273 +2954,337 @@ pub fn cmd_query(opts: QueryOptions) -> Result<(), Box<dyn std::error::Error>> {
         impact,
         format,
         max_results,
+        exclude_tests,
     } = opts;
     if !path.is_dir() {
         return Err("query requires a directory path".into());
     }
     let _stale_hint = super::StaleHintGuard::new(path, format == "json");
-    super::ensure_fresh(path);
-    super::generate::require_graph_ready(path)?;
 
     let mode_count = from.is_some() as u8 + backlinks.is_some() as u8 + impact.is_some() as u8;
     if mode_count != 1 {
         return Err("exactly one of --from, --backlinks, or --impact must be specified".into());
     }
 
-    // Resolve exact anchors and unique natural symbol names before loading a
-    // graph. Ambiguity is a hard error with deterministic recovery candidates.
-    let (expected_revision, reader, from, backlinks, impact) = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
-        let (expected_revision, reader) = open_verified_read_session(path);
-        let resolve = |input| required_anchor_result(path, input, reader.resolve_anchor(input));
-        let from = from.map(resolve).transpose()?;
-        let backlinks = backlinks.map(resolve).transpose()?;
-        let impact = impact.map(resolve).transpose()?;
-        (expected_revision, reader, from, backlinks, impact)
-    };
+    let machine_body = super::generate::run_with_optimistic_freshness(
+        path,
+        super::generate::FreshPolicy::Explore,
+        format == "json",
+        || -> Result<_, Box<dyn std::error::Error>> {
+            super::generate::require_graph_ready(path)?;
 
-    let mut results = Vec::new();
-    let result_limit = max_results.unwrap_or(usize::MAX);
-    let mut truncated = false;
+            // Resolve exact anchors and unique natural symbol names before loading a
+            // graph. Ambiguity is a hard error with deterministic recovery candidates.
+            let (expected_revision, reader, from, backlinks, impact) = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::AnchorResolve);
+                let (expected_revision, reader) = open_verified_read_session(path);
+                let resolve =
+                    |input| required_anchor_result(path, input, reader.resolve_anchor(input));
+                let from = from.map(resolve).transpose()?;
+                let backlinks = backlinks.map(resolve).transpose()?;
+                let impact = impact.map(resolve).transpose()?;
+                (expected_revision, reader, from, backlinks, impact)
+            };
 
-    // Parse the --edge-type filter once up front so every mode (--from,
-    // --backlinks, --impact) can honor it.
-    let filter_type = if let Some(et) = edge_type {
-        let valid = valid_edge_types().join(", ");
-        Some(
-            parse_single_edge_type(et)
-                .ok_or_else(|| format!("invalid edge type: '{}'. Valid: {}", et, valid))?,
-        )
-    } else {
-        None
-    };
+            let mut results = Vec::new();
+            let result_limit = max_results.unwrap_or(usize::MAX);
+            let mut truncated = false;
 
-    // Resolution and traversal share one request-scoped store handle. Reverse
-    // and impact queries use keyed adjacency reads too; loading a whole graph
-    // merely to answer a bounded neighborhood scales with unrelated code.
-    let graph = {
-        let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
-        let impact_types = crate::util::impact_edge_types();
-        let edge_types: Vec<_> = match (&impact, filter_type) {
-            (_, Some(edge_type)) => vec![edge_type],
-            (Some(_), None) => impact_types.to_vec(),
-            (None, None) => Vec::new(),
-        };
-        let traversal_depth = if impact.is_some()
-            && filter_type.is_some_and(|edge_type| !impact_types.contains(&edge_type))
-        {
-            0
-        } else {
-            depth
-        };
-        reader.into_query_neighborhood(
-            from.as_deref()
-                .or(backlinks.as_deref())
-                .or(impact.as_deref())
-                .unwrap(),
-            traversal_depth,
-            if backlinks.is_some() {
-                Direction::Incoming
+            // Parse the --edge-type filter once up front so every mode (--from,
+            // --backlinks, --impact) can honor it.
+            let filter_type = if let Some(et) = edge_type {
+                let valid = valid_edge_types().join(", ");
+                Some(
+                    parse_single_edge_type(et)
+                        .ok_or_else(|| format!("invalid edge type: '{}'. Valid: {}", et, valid))?,
+                )
             } else {
-                Direction::Outgoing
-            },
-            &edge_types,
-            backlinks.is_some() && filter_type.is_none(),
-            result_limit,
-        )?
-    };
+                None
+            };
 
-    // Collect the edge types of ALL parallel edges from `a` to `b`. petgraph is a
-    // multigraph, so a single (a -> b) pair may carry several edges of different
-    // types; `find_edge` would return an arbitrary one. Callers test whether ANY
-    // edge matches the desired type/filter (mirrors `traverse::ordered_neighbors`).
-    let edges_between = |a, b| -> Vec<aden_core::EdgeType> {
-        graph
-            .graph
-            .edges_connecting(a, b)
-            .map(|e| e.weight().edge_type)
-            .collect()
-    };
-
-    if let Some(anchor) = &from {
-        let start_idx = graph.get_index(anchor).ok_or_else(|| {
-            format!(
-                "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
-                anchor
-            )
-        })?;
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(start_idx);
-        queue.push_back((start_idx, 0usize));
-        if result_limit == 0 {
-            truncated = true;
-        } else {
-            results.push(node_to_json(&graph.graph[start_idx], 0));
-        }
-
-        'from_traversal: while let Some((node, d)) = queue.pop_front() {
-            // Do not discover a node beyond the requested hop limit. Checking
-            // `d > depth` here was one hop too late: a depth-N node still
-            // enqueued and emitted all of its depth-(N+1) neighbors.
-            if d >= depth {
-                continue;
-            }
-            for neighbor in graph.graph.neighbors_directed(node, Direction::Outgoing) {
-                // A (node -> neighbor) pair may carry several parallel edges of
-                // different types (e.g. Calls AND Documents). `find_edge` returns
-                // an arbitrary one, so a node could be wrongly skipped. Check ALL
-                // edges between the pair and keep the neighbor if ANY edge matches
-                // the filter (mirrors `traverse::ordered_neighbors`).
-                let via = edges_between(node, neighbor);
-                let passes = match filter_type {
-                    Some(ft) => via.contains(&ft),
-                    None => true,
+            // Resolution and traversal share one request-scoped store handle. Reverse
+            // and impact queries use keyed adjacency reads too; loading a whole graph
+            // merely to answer a bounded neighborhood scales with unrelated code.
+            let graph = {
+                let _trace = crate::read_trace::span(crate::read_trace::Stage::GraphLoad);
+                let impact_types = crate::util::impact_edge_types();
+                let edge_types: Vec<_> = match (&impact, filter_type) {
+                    (_, Some(edge_type)) => vec![edge_type],
+                    (Some(_), None) => impact_types.to_vec(),
+                    (None, None) => Vec::new(),
                 };
-                if !passes {
-                    continue;
-                }
-                if visited.insert(neighbor) {
-                    if results.len() >= result_limit {
-                        truncated = true;
-                        break 'from_traversal;
-                    }
-                    let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
-                    annotate_edge_provenance(&mut nj, &via);
-                    results.push(nj);
-                    queue.push_back((neighbor, d + 1));
-                }
-            }
-        }
-    } else if let Some(anchor) = &backlinks {
-        let target_idx = graph.get_index(anchor).ok_or_else(|| {
-            format!(
-                "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
-                anchor
-            )
-        })?;
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(target_idx);
-        queue.push_back((target_idx, 0usize));
-        if result_limit == 0 {
-            truncated = true;
-        } else {
-            results.push(node_to_json(&graph.graph[target_idx], 0));
-        }
-
-        // `--backlinks` is the reverse-direction counterpart to `--from`.
-        // Honor the same depth contract instead of silently returning exactly
-        // one hop regardless of the caller's requested limit.
-        'backlinks_traversal: while let Some((node, d)) = queue.pop_front() {
-            if d >= depth {
-                continue;
-            }
-            for neighbor in graph.graph.neighbors_directed(node, Direction::Incoming) {
-                // Honor --edge-type: keep an incoming neighbor only if at least one
-                // edge from it to the target matches the requested type. Check ALL
-                // parallel edges (a source may link via several edge types).
-                let via = edges_between(neighbor, node);
-                if let Some(ft) = filter_type
-                    && !via.contains(&ft)
+                let traversal_depth = if impact.is_some()
+                    && filter_type.is_some_and(|edge_type| !impact_types.contains(&edge_type))
                 {
-                    continue;
-                }
-                // Default backlinks answer "what references this?", not "what
-                // container owns this?" Following containment from a symbol to
-                // its module and project makes depth-3 MCP calls fan out across
-                // nearly the entire repository. Keep structural membership
-                // available when the caller explicitly requests that edge type.
-                if filter_type.is_none()
-                    && !via.is_empty()
-                    && via.iter().all(|edge| {
-                        matches!(
-                            edge,
-                            aden_core::EdgeType::Contains | aden_core::EdgeType::PartOf
-                        )
-                    })
-                {
-                    continue;
-                }
-                if visited.insert(neighbor) {
-                    if results.len() >= result_limit {
-                        truncated = true;
-                        break 'backlinks_traversal;
-                    }
-                    let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
-                    annotate_edge_provenance(&mut nj, &via);
-                    results.push(nj);
-                    queue.push_back((neighbor, d + 1));
-                }
-            }
-        }
-    } else if let Some(anchor) = &impact {
-        let start_idx = graph.get_index(anchor).ok_or_else(|| {
-            format!(
-                "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
-                anchor
-            )
-        })?;
-        // The one shared impact SET (util.rs) — local copies of this list have
-        // drifted twice (viz, understand); never inline it again.
-        let impact_types = crate::util::impact_edge_types();
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(start_idx);
-        queue.push_back((start_idx, 0usize));
-        if result_limit == 0 {
-            truncated = true;
-        } else {
-            results.push(node_to_json(&graph.graph[start_idx], 0));
-        }
-
-        'impact_traversal: while let Some((node, d)) = queue.pop_front() {
-            // Keep impact reach bounded too. Previously this branch did not
-            // inspect `depth` at all, so a depth-1 MCP request could traverse
-            // the entire downstream graph.
-            if d >= depth {
-                continue;
-            }
-            for neighbor in graph.graph.neighbors_directed(node, Direction::Outgoing) {
-                // Parallel edges: keep the neighbor if ANY edge between the pair
-                // is an impact edge, instead of testing only `find_edge`'s
-                // arbitrary pick.
-                let via = edges_between(node, neighbor);
-                // An explicit filter narrows impact dependencies; it must not
-                // be ignored or expand this mode to non-impact edge types.
-                let passes = match filter_type {
-                    Some(ft) => impact_types.contains(&ft) && via.contains(&ft),
-                    None => via.iter().any(|et| impact_types.contains(et)),
+                    0
+                } else {
+                    depth
                 };
-                if !passes {
-                    continue;
+                reader.into_query_neighborhood(
+                    from.as_deref()
+                        .or(backlinks.as_deref())
+                        .or(impact.as_deref())
+                        .unwrap(),
+                    traversal_depth,
+                    if backlinks.is_some() {
+                        Direction::Incoming
+                    } else {
+                        Direction::Outgoing
+                    },
+                    &edge_types,
+                    backlinks.is_some() && filter_type.is_none(),
+                    result_limit,
+                )?
+            };
+
+            // Collect the edge types of ALL parallel edges from `a` to `b`. petgraph is a
+            // multigraph, so a single (a -> b) pair may carry several edges of different
+            // types; `find_edge` would return an arbitrary one. Callers test whether ANY
+            // edge matches the desired type/filter (mirrors `traverse::ordered_neighbors`).
+            let edges_between = |a, b| -> Vec<aden_core::EdgeType> {
+                graph
+                    .graph
+                    .edges_connecting(a, b)
+                    .map(|e| e.weight().edge_type)
+                    .collect()
+            };
+
+            if let Some(anchor) = &from {
+                let start_idx = graph.get_index(anchor).ok_or_else(|| {
+                    format!(
+                        "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
+                        anchor
+                    )
+                })?;
+
+                let mut visited = HashSet::new();
+                let mut queue = VecDeque::new();
+                visited.insert(start_idx);
+                queue.push_back((start_idx, 0usize));
+                if result_limit == 0 {
+                    truncated = true;
+                } else {
+                    results.push(node_to_json(&graph.graph[start_idx], 0));
                 }
-                if visited.insert(neighbor) {
-                    if results.len() >= result_limit {
-                        truncated = true;
-                        break 'impact_traversal;
+
+                'from_traversal: while let Some((node, d)) = queue.pop_front() {
+                    // Do not discover a node beyond the requested hop limit. Checking
+                    // `d > depth` here was one hop too late: a depth-N node still
+                    // enqueued and emitted all of its depth-(N+1) neighbors.
+                    if d >= depth {
+                        continue;
                     }
-                    let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
-                    annotate_edge_provenance(&mut nj, &via);
-                    results.push(nj);
-                    queue.push_back((neighbor, d + 1));
+                    let mut neighbors: Vec<_> = graph
+                        .graph
+                        .neighbors_directed(node, Direction::Outgoing)
+                        .collect();
+                    neighbors.sort_by(|&a, &b| {
+                        is_test_document(&graph.graph[a].doc)
+                            .cmp(&is_test_document(&graph.graph[b].doc))
+                            .then_with(|| graph.graph[a].doc.anchor.cmp(&graph.graph[b].doc.anchor))
+                    });
+                    for neighbor in neighbors {
+                        let is_test = is_test_document(&graph.graph[neighbor].doc);
+                        if exclude_tests && is_test {
+                            continue;
+                        }
+                        // A (node -> neighbor) pair may carry several parallel edges of
+                        // different types (e.g. Calls AND Documents). `find_edge` returns
+                        // an arbitrary one, so a node could be wrongly skipped. Check ALL
+                        // edges between the pair and keep the neighbor if ANY edge matches
+                        // the filter (mirrors `traverse::ordered_neighbors`).
+                        let via = edges_between(node, neighbor);
+                        let passes = match filter_type {
+                            Some(ft) => via.contains(&ft),
+                            None => true,
+                        };
+                        if !passes {
+                            continue;
+                        }
+                        if visited.insert(neighbor) {
+                            if results.len() >= result_limit {
+                                truncated = true;
+                                break 'from_traversal;
+                            }
+                            let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
+                            if is_test {
+                                nj["is_test"] = serde_json::json!(true);
+                            }
+                            annotate_edge_provenance(&mut nj, &via);
+                            results.push(nj);
+                            queue.push_back((neighbor, d + 1));
+                        }
+                    }
+                }
+            } else if let Some(anchor) = &backlinks {
+                let target_idx = graph.get_index(anchor).ok_or_else(|| {
+                    format!(
+                        "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
+                        anchor
+                    )
+                })?;
+                let mut visited = HashSet::new();
+                let mut queue = VecDeque::new();
+                visited.insert(target_idx);
+                queue.push_back((target_idx, 0usize));
+                if result_limit == 0 {
+                    truncated = true;
+                } else {
+                    results.push(node_to_json(&graph.graph[target_idx], 0));
+                }
+
+                // `--backlinks` is the reverse-direction counterpart to `--from`.
+                // Honor the same depth contract instead of silently returning exactly
+                // one hop regardless of the caller's requested limit.
+                'backlinks_traversal: while let Some((node, d)) = queue.pop_front() {
+                    if d >= depth {
+                        continue;
+                    }
+                    let mut neighbors: Vec<_> = graph
+                        .graph
+                        .neighbors_directed(node, Direction::Incoming)
+                        .collect();
+                    neighbors.sort_by(|&a, &b| {
+                        is_test_document(&graph.graph[a].doc)
+                            .cmp(&is_test_document(&graph.graph[b].doc))
+                            .then_with(|| graph.graph[a].doc.anchor.cmp(&graph.graph[b].doc.anchor))
+                    });
+                    for neighbor in neighbors {
+                        let is_test = is_test_document(&graph.graph[neighbor].doc);
+                        if exclude_tests && is_test {
+                            continue;
+                        }
+                        // Honor --edge-type: keep an incoming neighbor only if at least one
+                        // edge from it to the target matches the requested type. Check ALL
+                        // parallel edges (a source may link via several edge types).
+                        let via = edges_between(neighbor, node);
+                        if let Some(ft) = filter_type
+                            && !via.contains(&ft)
+                        {
+                            continue;
+                        }
+                        // Default backlinks answer "what references this?", not "what
+                        // container owns this?" Following containment from a symbol to
+                        // its module and project makes depth-3 MCP calls fan out across
+                        // nearly the entire repository. Keep structural membership
+                        // available when the caller explicitly requests that edge type.
+                        if filter_type.is_none()
+                            && !via.is_empty()
+                            && via.iter().all(|edge| {
+                                matches!(
+                                    edge,
+                                    aden_core::EdgeType::Contains | aden_core::EdgeType::PartOf
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        if visited.insert(neighbor) {
+                            if results.len() >= result_limit {
+                                truncated = true;
+                                break 'backlinks_traversal;
+                            }
+                            let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
+                            if is_test {
+                                nj["is_test"] = serde_json::json!(true);
+                            }
+                            annotate_edge_provenance(&mut nj, &via);
+                            results.push(nj);
+                            queue.push_back((neighbor, d + 1));
+                        }
+                    }
+                }
+            } else if let Some(anchor) = &impact {
+                let start_idx = graph.get_index(anchor).ok_or_else(|| {
+                    format!(
+                        "Anchor '{}' not found. Run 'aden list .' to see available anchors.",
+                        anchor
+                    )
+                })?;
+                // The one shared impact SET (util.rs) — local copies of this list have
+                // drifted twice (viz, understand); never inline it again.
+                let impact_types = crate::util::impact_edge_types();
+
+                let mut visited = HashSet::new();
+                let mut queue = VecDeque::new();
+                visited.insert(start_idx);
+                queue.push_back((start_idx, 0usize));
+                if result_limit == 0 {
+                    truncated = true;
+                } else {
+                    results.push(node_to_json(&graph.graph[start_idx], 0));
+                }
+
+                'impact_traversal: while let Some((node, d)) = queue.pop_front() {
+                    // Keep impact reach bounded too. Previously this branch did not
+                    // inspect `depth` at all, so a depth-1 MCP request could traverse
+                    // the entire downstream graph.
+                    if d >= depth {
+                        continue;
+                    }
+                    let mut neighbors: Vec<_> = graph
+                        .graph
+                        .neighbors_directed(node, Direction::Outgoing)
+                        .collect();
+                    neighbors.sort_by(|&a, &b| {
+                        is_test_document(&graph.graph[a].doc)
+                            .cmp(&is_test_document(&graph.graph[b].doc))
+                            .then_with(|| graph.graph[a].doc.anchor.cmp(&graph.graph[b].doc.anchor))
+                    });
+                    for neighbor in neighbors {
+                        let is_test = is_test_document(&graph.graph[neighbor].doc);
+                        if exclude_tests && is_test {
+                            continue;
+                        }
+                        // Parallel edges: keep the neighbor if ANY edge between the pair
+                        // is an impact edge, instead of testing only `find_edge`'s
+                        // arbitrary pick.
+                        let via = edges_between(node, neighbor);
+                        // An explicit filter narrows impact dependencies; it must not
+                        // be ignored or expand this mode to non-impact edge types.
+                        let passes = match filter_type {
+                            Some(ft) => impact_types.contains(&ft) && via.contains(&ft),
+                            None => via.iter().any(|et| impact_types.contains(et)),
+                        };
+                        if !passes {
+                            continue;
+                        }
+                        if visited.insert(neighbor) {
+                            if results.len() >= result_limit {
+                                truncated = true;
+                                break 'impact_traversal;
+                            }
+                            let mut nj = node_to_json(&graph.graph[neighbor], d + 1);
+                            if is_test {
+                                nj["is_test"] = serde_json::json!(true);
+                            }
+                            annotate_edge_provenance(&mut nj, &via);
+                            results.push(nj);
+                            queue.push_back((neighbor, d + 1));
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    drop(graph);
-    let relationship = if backlinks.is_some() {
-        serde_json::json!({"direction": "incoming", "label": "Used by / potentially affected"})
-    } else if from.is_some() {
-        serde_json::json!({"direction": "outgoing", "label": "Outgoing relationships"})
-    } else {
-        serde_json::json!({"direction": "outgoing", "label": "Depends on"})
-    };
-    let mut next_actions: Vec<_> = if truncated {
-        results
+            let mut source_files = std::collections::HashMap::new();
+            for item in &results {
+                if let Some(a) = item["anchor"].as_str()
+                    && let Some(idx) = graph.get_index(a)
+                    && let Some(sf) = graph.graph[idx].doc.attributes.get("source_file")
+                {
+                    source_files.insert(a.to_string(), sf.clone());
+                }
+            }
+            drop(graph);
+            let relationship = if backlinks.is_some() {
+                serde_json::json!({"direction": "incoming", "label": "Used by / potentially affected"})
+            } else if from.is_some() {
+                serde_json::json!({"direction": "outgoing", "label": "Outgoing relationships"})
+            } else {
+                serde_json::json!({"direction": "outgoing", "label": "Depends on"})
+            };
+            let mut next_actions: Vec<_> = if truncated {
+                results
             .iter()
             .filter_map(|item| item["anchor"].as_str())
             .filter(|anchor| {
@@ -3058,61 +3303,103 @@ pub fn cmd_query(opts: QueryOptions) -> Result<(), Box<dyn std::error::Error>> {
                 )
             })
             .collect()
-    } else if results.is_empty() {
-        from.as_deref().or(backlinks.as_deref()).or(impact.as_deref())
+            } else if results.is_empty() {
+                from.as_deref().or(backlinks.as_deref()).or(impact.as_deref())
             .and_then(|anchor| super::next_actions::inspect(anchor, path, "Inspect the target and its source; an empty graph result does not prove absence"))
             .into_iter().collect()
-    } else {
-        Vec::new()
-    };
-    if truncated && next_actions.is_empty() {
-        next_actions.extend(
-            from.as_deref()
-                .or(backlinks.as_deref())
-                .or(impact.as_deref())
-                .and_then(|anchor| {
-                    super::next_actions::inspect(
-                        anchor,
-                        path,
-                        "Inspect the target; the query result limit omitted relationships",
-                    )
-                }),
-        );
-    }
-    match format {
-        "table" => {
-            verify_read_publication(path, expected_revision.as_deref())?;
-            println!("{}", super::analysis::SUMMARY);
-            println!(
-                "{} ({})",
-                relationship["label"].as_str().unwrap_or_default(),
-                relationship["direction"].as_str().unwrap_or_default()
-            );
-            println!("| Anchor | Depth | Node Type |\n|=== |");
-            for r in results {
-                println!("| {} | {} | {} |", r["anchor"], r["depth"], r["node_type"]);
+            } else {
+                Vec::new()
+            };
+            if truncated && next_actions.is_empty() {
+                next_actions.extend(
+                    from.as_deref()
+                        .or(backlinks.as_deref())
+                        .or(impact.as_deref())
+                        .and_then(|anchor| {
+                            super::next_actions::inspect(
+                                anchor,
+                                path,
+                                "Inspect the target; the query result limit omitted relationships",
+                            )
+                        }),
+                );
             }
-            super::next_actions::print(&next_actions);
-        }
-        "json" => {
-            let returned = results.len();
-            let payload = serde_json::json!({
-                "schema_version": 1,
-                "items": results,
-                "returned": returned,
-                "limit": max_results,
-                "truncated": truncated,
-                "result_state": if truncated { "truncated" } else { "complete" },
-                "relationship": relationship,
-                "next_actions": next_actions,
-            });
-            let env = augment_verified_read_json(path, payload, expected_revision.as_deref())?;
-            crate::read_worker::emit_machine_body(serde_json::to_string_pretty(&env)?);
-        }
-        _ => {
-            verify_read_publication(path, expected_revision.as_deref())?;
-            println!("{}", serde_json::to_string_pretty(&results)?);
-        }
+            let seed_anchor = from
+                .as_deref()
+                .or(backlinks.as_deref())
+                .or(impact.as_deref());
+            match format {
+                "table" => {
+                    verify_read_publication(path, expected_revision.as_deref())?;
+                    println!("{}", super::analysis::SUMMARY);
+                    println!(
+                        "{} ({})",
+                        relationship["label"].as_str().unwrap_or_default(),
+                        relationship["direction"].as_str().unwrap_or_default()
+                    );
+                    let lines = format_grouped_relations_human_with_files(
+                        &results,
+                        seed_anchor,
+                        true,
+                        &source_files,
+                    );
+                    if lines.is_empty() {
+                        println!("  (none)");
+                    } else {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    super::next_actions::print(&next_actions);
+                }
+                "json" => {
+                    let returned = results.len();
+                    let mut prod_count = 0usize;
+                    let mut test_count = 0usize;
+                    for item in &results {
+                        if item.get("depth").and_then(serde_json::Value::as_u64) == Some(0) {
+                            continue;
+                        }
+                        if item.get("is_test").and_then(serde_json::Value::as_bool) == Some(true) {
+                            test_count += 1;
+                        } else {
+                            prod_count += 1;
+                        }
+                    }
+                    let mut payload = serde_json::json!({
+                        "schema_version": 1,
+                        "items": results,
+                        "returned": returned,
+                        "limit": max_results,
+                        "truncated": truncated,
+                        "result_state": if truncated { "truncated" } else { "complete" },
+                        "relationship": relationship,
+                        "next_actions": next_actions,
+                    });
+                    if test_count > 0 {
+                        payload["counts"] = serde_json::json!({
+                            "prod": prod_count,
+                            "test": test_count,
+                        });
+                    }
+                    let obs = super::generate::observe_read_freshness(path);
+                    let env = augment_verified_read_json_observed(
+                        payload,
+                        expected_revision.as_deref(),
+                        &obs,
+                    )?;
+                    return Ok((Some(serde_json::to_string_pretty(&env)?), Some(obs)));
+                }
+                _ => {
+                    verify_read_publication(path, expected_revision.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                }
+            }
+            Ok((None, None))
+        },
+    )?;
+    if let Some(body) = machine_body {
+        crate::read_worker::emit_machine_body(body);
     }
     Ok(())
 }

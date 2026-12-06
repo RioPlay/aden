@@ -30,7 +30,7 @@ pub mod rust;
 pub mod tree_sitter_common;
 pub mod typescript_resolver;
 
-pub use extractor::LanguageExtractor;
+pub use extractor::{LanguageExtractor, ParseCacheGuard, enter_parse_cache};
 pub use router::{LanguageRouter, supported_extensions};
 
 /// Resolve a tree-sitter language by name through the pack's own registry.

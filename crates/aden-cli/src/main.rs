@@ -388,6 +388,8 @@ enum Commands {
             help = "Output format: json, table"
         )]
         format: String,
+        #[arg(long, help = "Exclude test/spec nodes from traversal results")]
+        exclude_tests: bool,
     },
     /// Execute an Aden Query (.adq) script
     #[command(hide = true)]
@@ -1655,7 +1657,11 @@ fn uses_read_root_scope(command: &Commands) -> bool {
         | Commands::Viz { .. }
         | Commands::Lint { .. }
         | Commands::Audit { .. }
-        | Commands::Ready { .. } => true,
+        | Commands::Ready { .. }
+        | Commands::Gen { .. }
+        | Commands::Regen { .. }
+        | Commands::GenerationWorker { .. }
+        | Commands::Heal { .. } => true,
         #[cfg(feature = "view")]
         Commands::Timeline { .. } => true,
         _ => false,
@@ -1909,6 +1915,7 @@ fn execute_cli(
             impact,
             max_results,
             format,
+            exclude_tests,
             path,
         } => commands::cmd_query(commands::QueryOptions {
             path: &path,
@@ -1923,6 +1930,7 @@ fn execute_cli(
                 &format
             },
             max_results: Some(max_results),
+            exclude_tests,
         }),
         Commands::QueryAdq { script, path } => commands::cmd_query_adq(&path, &script),
         Commands::Ask {

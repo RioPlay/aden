@@ -8,21 +8,24 @@
 //! concurrent CLI/MCP readers never suffer exclusive-lock contention while
 //! `gen` writes in single atomic transactions.
 
-use crate::{
-    FileRecord, GraphStorage, StoreError, SymbolCandidateLookup, deserialize_document,
-    serialize_document,
-};
+use crate::{FileRecord, GraphStorage, StoreError, SymbolCandidateLookup, deserialize_document};
 use aden_core::symbol::SymbolSuggestions;
-use aden_core::{Document, EdgeType, NodeType, SourceSpan};
+use aden_core::{Block, Document, DocumentMetadata, EdgeType, NodeType, SourceSpan};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Read;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod performance_tests;
 
 /// Magic header for the `<store>/version` file (`ADNS` + format version byte).
 const STORE_FORMAT_MAGIC: &[u8; 4] = b"ADNS";
@@ -41,6 +44,8 @@ pub const SQLITE_OPEN_RETRY_TIMEOUT: Duration = Duration::from_secs(600);
 // v2 indexes language-native backslash-qualified symbols (notably PHP).
 pub const SYMBOL_LEXICON_VERSION: &str = "2";
 const SYMBOL_LEXICON_META_KEY: &str = "symbol_lexicon_version";
+const DOC_BLOB_CANONICAL_META_KEY: &str = "doc_blob_canonical_v1";
+const DOC_BLOB_CANONICAL_VALUE: &str = "1";
 
 #[cfg(test)]
 thread_local! {
@@ -48,8 +53,151 @@ thread_local! {
     static FAIL_BULK_BEFORE_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn row_blob<'a>(row: &'a rusqlite::Row<'a>, idx: usize) -> Result<&'a [u8], StoreError> {
+    row.get_ref(idx)
+        .map_err(map_sqlite_err)?
+        .as_blob()
+        .map_err(|e| StoreError::Serialization(format!("expected blob column {idx}: {e}")))
+}
+
 fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     StoreError::Io(err.to_string())
+}
+
+// UNION deduplicates a vertex within each level of the recursive walk. Beyond
+// this depth, keep a visited set across levels to bound work on cyclic graphs.
+const RECURSIVE_WALK_DEPTH: usize = 32;
+
+const DIRECT_WALK_SQL: &str = "SELECT src.anchor, dst.anchor, e.edge_type
+FROM nodes src JOIN edges e ON e.src_id = src.id
+JOIN nodes dst ON dst.id = e.dst_id
+WHERE src.anchor = ?1 AND (?2 IS NULL OR e.edge_type = ?2)
+ORDER BY e.dst_id, e.edge_type";
+
+const RECURSIVE_WALK_SQL: &str = "WITH RECURSIVE walk(id, level) AS (
+    SELECT id, 0 FROM nodes WHERE anchor = ?1
+    UNION
+    SELECT e.dst_id, w.level + 1 FROM walk w JOIN edges e ON e.src_id = w.id
+    WHERE w.level < ?2 AND (?3 IS NULL OR e.edge_type = ?3)
+    UNION
+    SELECT e.src_id, w.level + 1 FROM walk w JOIN edges e ON e.dst_id = w.id
+    WHERE ?4 AND w.level < ?2
+), reached AS (
+    SELECT id, MIN(level) AS level FROM walk GROUP BY id
+)
+SELECT src.anchor, dst.anchor, e.edge_type FROM reached r
+JOIN edges e ON e.src_id = r.id
+JOIN nodes src ON src.id = e.src_id
+JOIN nodes dst ON dst.id = e.dst_id
+WHERE ?3 IS NULL OR e.edge_type = ?3
+ORDER BY r.level, e.src_id, e.dst_id, e.edge_type";
+
+const NEXT_WALK_LEVEL_SQL: &str = "SELECT e.dst_id FROM json_each(?1) f
+    CROSS JOIN edges e ON e.src_id = f.value
+    WHERE ?2 IS NULL OR e.edge_type = ?2
+    UNION
+    SELECT e.src_id FROM json_each(?1) f
+    CROSS JOIN edges e ON e.dst_id = f.value
+    WHERE ?3";
+
+const REACHED_WALK_EDGES_SQL: &str = "SELECT src.anchor, dst.anchor, e.edge_type
+FROM json_each(?1) r
+CROSS JOIN edges e ON e.src_id = r.value
+JOIN nodes src ON src.id = e.src_id
+JOIN nodes dst ON dst.id = e.dst_id
+WHERE ?2 IS NULL OR e.edge_type = ?2
+ORDER BY r.key, e.dst_id, e.edge_type";
+
+type WalkEdge = (String, String, EdgeType);
+
+fn read_edge_rows(
+    conn: &Connection,
+    sql: &str,
+    bindings: impl rusqlite::Params,
+) -> Result<Vec<WalkEdge>, StoreError> {
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sqlite_err)?;
+    let mut rows = stmt.query(bindings).map_err(map_sqlite_err)?;
+    let mut edges = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+        edges.push((
+            row.get(0).map_err(map_sqlite_err)?,
+            row.get(1).map_err(map_sqlite_err)?,
+            u8_to_edge(row.get(2).map_err(map_sqlite_err)?)?,
+        ));
+    }
+    Ok(edges)
+}
+
+fn walk_ids_json(ids: &[i64]) -> String {
+    let mut json = String::from("[");
+    for (index, id) in ids.iter().enumerate() {
+        if index != 0 {
+            json.push(',');
+        }
+        write!(json, "{id}").expect("writing to a String is infallible");
+    }
+    json.push(']');
+    json
+}
+
+fn walk_outgoing_edges(
+    conn: &Connection,
+    anchor: &str,
+    depth: usize,
+    edge_type: Option<&EdgeType>,
+    include_incoming: bool,
+) -> Result<Vec<WalkEdge>, StoreError> {
+    let code = edge_type.map(|edge_type| edge_to_u8(*edge_type));
+    if depth == 0 {
+        return read_edge_rows(conn, DIRECT_WALK_SQL, params![anchor, code]);
+    }
+    if depth <= RECURSIVE_WALK_DEPTH {
+        return read_edge_rows(
+            conn,
+            RECURSIVE_WALK_SQL,
+            params![anchor, depth as i64, code, include_incoming],
+        );
+    }
+
+    // Hold a single read snapshot while expanding one integer frontier per
+    // statement. Anchor strings are fetched only for the returned edges.
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    let Some(start) = lookup_node_id(&tx, anchor)? else {
+        return Ok(Vec::new());
+    };
+    let mut reached = vec![start];
+    let mut visited = HashSet::from([start]);
+    let mut frontier = 0..1;
+    {
+        let mut stmt = tx
+            .prepare_cached(NEXT_WALK_LEVEL_SQL)
+            .map_err(map_sqlite_err)?;
+        for _ in 0..depth {
+            let ids = walk_ids_json(&reached[frontier]);
+            let mut rows = stmt
+                .query(params![ids, code, include_incoming])
+                .map_err(map_sqlite_err)?;
+            let begin = reached.len();
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                let id = row.get(0).map_err(map_sqlite_err)?;
+                if visited.insert(id) {
+                    reached.push(id);
+                }
+            }
+            if begin == reached.len() {
+                break;
+            }
+            reached[begin..].sort_unstable();
+            frontier = begin..reached.len();
+        }
+    }
+    let edges = read_edge_rows(
+        &tx,
+        REACHED_WALK_EDGES_SQL,
+        params![walk_ids_json(&reached), code],
+    )?;
+    tx.commit().map_err(map_sqlite_err)?;
+    Ok(edges)
 }
 
 fn sqlite_error_is_locked(err: &rusqlite::Error) -> bool {
@@ -191,29 +339,108 @@ fn emit_canonical_base(doc: &Document) -> String {
     aden_emit::emit_contract_document(&aden_core::contract::ContractDocument::from_document(doc))
 }
 
-fn compress_blob(raw: &[u8]) -> Vec<u8> {
-    if raw.len() >= BLOB_COMPRESS_THRESHOLD && raw.len() <= BLOB_MAX_UNCOMPRESSED_BYTES {
-        let compressed = lz4_flex::block::compress(raw);
-        if 1 + 4 + compressed.len() < raw.len() {
-            let mut out = Vec::with_capacity(5 + compressed.len());
-            out.push(BLOB_LZ4_TAG);
-            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            out.extend_from_slice(&compressed);
-            return out;
+#[derive(Default)]
+struct BlobScratch {
+    raw: Vec<u8>,
+    compressed: Vec<u8>,
+    pending_symbol_keys: Option<Vec<(String, i64)>>,
+}
+
+fn write_symbol_keys(
+    stmt: &mut rusqlite::Statement<'_>,
+    pending: &mut Option<Vec<(String, i64)>>,
+    keys: Vec<String>,
+    node_id: i64,
+) -> Result<(), StoreError> {
+    if let Some(pending) = pending {
+        pending.extend(keys.into_iter().map(|key| (key, node_id)));
+    } else {
+        for key in keys {
+            stmt.execute(params![key, node_id])
+                .map_err(map_sqlite_err)?;
         }
     }
-    let mut out = Vec::with_capacity(1 + raw.len());
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct CanonicalDocumentRef<'a> {
+    anchor: &'a str,
+    node_type: &'a NodeType,
+    attributes: &'a HashMap<String, String>,
+    blocks: &'a [Block],
+    source_span: &'a Option<SourceSpan>,
+    metadata: &'a Option<DocumentMetadata>,
+    confidence: f64,
+}
+
+fn serialize_canonical_document_into(
+    doc: &Document,
+    effective_span: Option<&SourceSpan>,
+    out: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+    let mut buf = std::mem::take(out);
+    buf.clear();
+    let res = if doc.source_span.is_none() && effective_span.is_some() {
+        let rehydrated = effective_span.cloned();
+        let wrapper = CanonicalDocumentRef {
+            anchor: &doc.anchor,
+            node_type: &doc.node_type,
+            attributes: &doc.attributes,
+            blocks: &doc.blocks,
+            source_span: &rehydrated,
+            metadata: &doc.metadata,
+            confidence: doc.confidence,
+        };
+        postcard::to_extend(&wrapper, buf)
+    } else {
+        postcard::to_extend(doc, buf)
+    };
+    match res {
+        Ok(filled) => {
+            *out = filled;
+            Ok(())
+        }
+        Err(e) => Err(StoreError::Serialization(e.to_string())),
+    }
+}
+
+fn compress_blob_into(raw: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    if raw.len() >= BLOB_COMPRESS_THRESHOLD && raw.len() <= BLOB_MAX_UNCOMPRESSED_BYTES {
+        let max_lz4 = lz4_flex::block::get_maximum_output_size(raw.len());
+        out.resize(5 + max_lz4, 0);
+        if let Ok(written) = lz4_flex::block::compress_into(raw, &mut out[5..])
+            && 1 + 4 + written < raw.len()
+        {
+            out[0] = BLOB_LZ4_TAG;
+            out[1..5].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.truncate(5 + written);
+            return;
+        }
+    }
+    out.clear();
+    out.reserve(1 + raw.len());
     out.push(BLOB_RAW_TAG);
     out.extend_from_slice(raw);
+}
+
+fn compress_blob(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    compress_blob_into(raw, &mut out);
     out
 }
 
-fn decompress_blob(blob: &[u8]) -> Result<Vec<u8>, StoreError> {
+fn decompress_blob_into(blob: &[u8], out: &mut Vec<u8>) -> Result<(), StoreError> {
     let Some((&tag, rest)) = blob.split_first() else {
         return Err(StoreError::Serialization("empty compressed blob".into()));
     };
     match tag {
-        BLOB_RAW_TAG => Ok(rest.to_vec()),
+        BLOB_RAW_TAG => {
+            out.clear();
+            out.extend_from_slice(rest);
+            Ok(())
+        }
         BLOB_LZ4_TAG => {
             if rest.len() < 4 {
                 return Err(StoreError::Serialization(
@@ -227,13 +454,26 @@ fn decompress_blob(blob: &[u8]) -> Result<Vec<u8>, StoreError> {
                     "compressed blob exceeds {BLOB_MAX_UNCOMPRESSED_BYTES} byte limit ({orig_len})"
                 )));
             }
-            lz4_flex::block::decompress(payload, orig_len)
-                .map_err(|e| StoreError::Serialization(format!("lz4 decompress: {e}")))
+            if orig_len == 0 {
+                out.clear();
+                return Ok(());
+            }
+            out.resize(orig_len, 0);
+            let written = lz4_flex::block::decompress_into(payload, out)
+                .map_err(|e| StoreError::Serialization(format!("lz4 decompress: {e}")))?;
+            out.truncate(written);
+            Ok(())
         }
         _ => Err(StoreError::Serialization(format!(
             "unknown blob encoding tag {tag}"
         ))),
     }
+}
+
+fn decompress_blob(blob: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    decompress_blob_into(blob, &mut out)?;
+    Ok(out)
 }
 
 /// Symbols historically persisted spans in attributes and rehydrated the
@@ -337,6 +577,21 @@ fn configure_connection(conn: &Connection, fresh_db: bool) -> Result<(), StoreEr
     Ok(())
 }
 
+fn configure_read_only_connection(conn: &Connection) -> Result<(), StoreError> {
+    conn.busy_timeout(Duration::from_millis(5000))
+        .map_err(map_sqlite_err)?;
+    conn.set_prepared_statement_cache_capacity(32);
+    // Skip write-side WAL/DDL pragmas; keep mmap disabled for Windows file-handle safety.
+    conn.execute_batch(
+        "PRAGMA query_only = ON;\n\
+         PRAGMA temp_store = MEMORY;\n\
+         PRAGMA cache_size = -8192;\n\
+         PRAGMA mmap_size = 0;",
+    )
+    .map_err(map_sqlite_err)?;
+    Ok(())
+}
+
 fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -366,7 +621,6 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
             leaf_len INTEGER\n\
          );\n\
          CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes (file_id) WHERE file_id IS NOT NULL;\n\
-         CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes (node_type) WHERE has_doc = 1;\n\
          CREATE TABLE IF NOT EXISTS node_bodies (\n\
             node_id INTEGER PRIMARY KEY,\n\
             doc_blob BLOB NOT NULL\n\
@@ -382,17 +636,16 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
             call_line INTEGER,\n\
             PRIMARY KEY (src_id, dst_id, edge_type)\n\
          ) WITHOUT ROWID;\n\
-         CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges (dst_id, edge_type, src_id);\n\
          CREATE TABLE IF NOT EXISTS symbol_exact (\n\
             form TEXT NOT NULL,\n\
             node_id INTEGER NOT NULL,\n\
             PRIMARY KEY (form, node_id)\n\
          ) WITHOUT ROWID;\n\
-         CREATE INDEX IF NOT EXISTS idx_symbol_exact_node ON symbol_exact (node_id);\n\
          CREATE TABLE IF NOT EXISTS meta (\n\
             key TEXT PRIMARY KEY,\n\
             value TEXT NOT NULL\n\
          ) WITHOUT ROWID;\n\
+         INSERT OR IGNORE INTO meta (key, value) VALUES ('doc_blob_canonical_v1', '1');\n\
          PRAGMA user_version = 1;",
     )
     .map_err(map_sqlite_err)?;
@@ -401,20 +654,30 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 fn ensure_schema_indexes(conn: &Connection) -> Result<(), StoreError> {
-    let has_idx: bool = conn
+    let ready: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_symbol_exact_node')",
+            "SELECT COUNT(*) = 5 FROM sqlite_schema WHERE type = 'index' AND name IN \
+             ('idx_nodes_file_cover', 'idx_nodes_type', 'idx_edges_type', 'idx_edges_dst', 'idx_symbol_exact_node')",
             [],
             |r| r.get(0),
         )
         .map_err(map_sqlite_err)?;
-    if !has_idx {
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_symbol_exact_node ON symbol_exact (node_id);",
-        )
-        .map_err(map_sqlite_err)?;
+    if ready {
+        return Ok(());
     }
-    Ok(())
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_nodes_file_cover ON nodes \
+            (file_id, has_doc, COALESCE(start_line, 0), anchor, start_line, end_line, start_byte, end_byte) \
+            WHERE file_id IS NOT NULL;\n\
+         DROP INDEX IF EXISTS idx_nodes_file;\n\
+         CREATE INDEX IF NOT EXISTS idx_nodes_type ON nodes (node_type) WHERE has_doc = 1;\n\
+         CREATE INDEX IF NOT EXISTS idx_edges_type ON edges (edge_type, src_id, dst_id);\n\
+         CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges (dst_id, edge_type, src_id);\n\
+         CREATE INDEX IF NOT EXISTS idx_symbol_exact_node ON symbol_exact (node_id);",
+    )
+    .map_err(map_sqlite_err)?;
+    tx.commit().map_err(map_sqlite_err)
 }
 
 fn validate_existing_schema(conn: &Connection) -> Result<(), StoreError> {
@@ -461,35 +724,6 @@ fn intern_node(tx: &Transaction<'_>, anchor: &str) -> Result<i64, StoreError> {
     Ok(tx.last_insert_rowid())
 }
 
-fn intern_file_cached(
-    tx: &Transaction<'_>,
-    rel_path: &str,
-    cache: &mut HashMap<String, i64>,
-) -> Result<i64, StoreError> {
-    if let Some(&id) = cache.get(rel_path) {
-        return Ok(id);
-    }
-    let existing = {
-        let mut stmt = tx
-            .prepare_cached("SELECT id FROM files WHERE rel_path = ?1")
-            .map_err(map_sqlite_err)?;
-        stmt.query_row([rel_path], |row| row.get::<_, i64>(0))
-            .optional()
-            .map_err(map_sqlite_err)?
-    };
-    let id = if let Some(id) = existing {
-        id
-    } else {
-        let mut insert = tx
-            .prepare_cached("INSERT INTO files (rel_path) VALUES (?1)")
-            .map_err(map_sqlite_err)?;
-        insert.execute([rel_path]).map_err(map_sqlite_err)?;
-        tx.last_insert_rowid()
-    };
-    cache.insert(rel_path.to_string(), id);
-    Ok(id)
-}
-
 fn lookup_node_id(tx: &Transaction<'_>, anchor: &str) -> Result<Option<i64>, StoreError> {
     let mut stmt = tx
         .prepare_cached("SELECT id FROM nodes WHERE anchor = ?1")
@@ -517,7 +751,7 @@ fn prune_orphan_file_if_untracked(tx: &Transaction<'_>, file_id: i64) -> Result<
         .prepare_cached(
             "DELETE FROM files WHERE id = ?1 \
              AND mtime IS NULL AND digest IS NULL AND disposition IS NULL \
-             AND NOT EXISTS (SELECT 1 FROM nodes WHERE file_id = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM nodes WHERE file_id = ?1 AND file_id IS NOT NULL)",
         )
         .map_err(map_sqlite_err)?;
     stmt.execute([file_id]).map_err(map_sqlite_err)?;
@@ -537,21 +771,130 @@ enum BaseUpdateMode<'a> {
     ExplicitOverride(&'a str),
 }
 
+struct DocUpsertStmts<'tx> {
+    state: rusqlite::Statement<'tx>,
+    ins_node: rusqlite::Statement<'tx>,
+    ins_body: rusqlite::Statement<'tx>,
+    upsert_body: rusqlite::Statement<'tx>,
+    update_node: rusqlite::Statement<'tx>,
+    del_exact: rusqlite::Statement<'tx>,
+    ins_exact: rusqlite::Statement<'tx>,
+    ins_exact_ignore: rusqlite::Statement<'tx>,
+    sel_file: rusqlite::Statement<'tx>,
+    ins_file: rusqlite::Statement<'tx>,
+}
+
+impl<'tx> DocUpsertStmts<'tx> {
+    fn prepare(tx: &'tx Transaction<'_>) -> Result<Self, StoreError> {
+        Ok(Self {
+            state: tx
+                .prepare(
+                    "SELECT id, has_doc, has_canonical_base, file_id FROM nodes WHERE anchor = ?1",
+                )
+                .map_err(map_sqlite_err)?,
+            ins_node: tx
+                .prepare(
+                    "INSERT INTO nodes (\
+                        anchor, has_doc, has_canonical_base, node_type, file_id, \
+                        start_line, end_line, start_byte, end_byte, \
+                        segment_lower, leaf_lower, segment_len, leaf_len\
+                     ) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )
+                .map_err(map_sqlite_err)?,
+            ins_body: tx
+                .prepare("INSERT INTO node_bodies (node_id, doc_blob) VALUES (?1, ?2)")
+                .map_err(map_sqlite_err)?,
+            upsert_body: tx
+                .prepare(
+                    "INSERT INTO node_bodies (node_id, doc_blob) VALUES (?1, ?2) \
+                     ON CONFLICT(node_id) DO UPDATE SET doc_blob = excluded.doc_blob",
+                )
+                .map_err(map_sqlite_err)?,
+            update_node: tx
+                .prepare(
+                    "UPDATE nodes SET \
+                        has_doc = 1, \
+                        has_canonical_base = ?2, \
+                        node_type = ?3, \
+                        file_id = ?4, \
+                        start_line = ?5, \
+                        end_line = ?6, \
+                        start_byte = ?7, \
+                        end_byte = ?8, \
+                        segment_lower = ?9, \
+                        leaf_lower = ?10, \
+                        segment_len = ?11, \
+                        leaf_len = ?12 \
+                     WHERE id = ?1",
+                )
+                .map_err(map_sqlite_err)?,
+            del_exact: tx
+                .prepare("DELETE FROM symbol_exact WHERE node_id = ?1")
+                .map_err(map_sqlite_err)?,
+            ins_exact: tx
+                .prepare("INSERT INTO symbol_exact (form, node_id) VALUES (?1, ?2)")
+                .map_err(map_sqlite_err)?,
+            ins_exact_ignore: tx
+                .prepare("INSERT OR IGNORE INTO symbol_exact (form, node_id) VALUES (?1, ?2)")
+                .map_err(map_sqlite_err)?,
+            sel_file: tx
+                .prepare("SELECT id FROM files WHERE rel_path = ?1")
+                .map_err(map_sqlite_err)?,
+            ins_file: tx
+                .prepare("INSERT INTO files (rel_path) VALUES (?1)")
+                .map_err(map_sqlite_err)?,
+        })
+    }
+}
+
+fn intern_file_cached_with_stmts(
+    sel_file: &mut rusqlite::Statement<'_>,
+    ins_file: &mut rusqlite::Statement<'_>,
+    tx: &Transaction<'_>,
+    rel_path: &str,
+    cache: &mut HashMap<String, i64>,
+) -> Result<i64, StoreError> {
+    if let Some(&id) = cache.get(rel_path) {
+        return Ok(id);
+    }
+    let existing = sel_file
+        .query_row([rel_path], |row| row.get::<_, i64>(0))
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let id = if let Some(id) = existing {
+        id
+    } else {
+        ins_file.execute([rel_path]).map_err(map_sqlite_err)?;
+        tx.last_insert_rowid()
+    };
+    cache.insert(rel_path.to_string(), id);
+    Ok(id)
+}
+
 fn upsert_document_by_anchor_in_tx(
     tx: &Transaction<'_>,
+    stmts: &mut DocUpsertStmts<'_>,
     doc: &Document,
     file_cache: &mut HashMap<String, i64>,
+    scratch: &mut BlobScratch,
     base_mode: BaseUpdateMode<'_>,
 ) -> Result<(), StoreError> {
-    let raw = serialize_document(doc)?;
-    let doc_blob = compress_blob(&raw);
     let span = effective_source_span(doc);
+    serialize_canonical_document_into(doc, span.as_ref(), &mut scratch.raw)?;
+    compress_blob_into(&scratch.raw, &mut scratch.compressed);
+    let doc_blob: &[u8] = &scratch.compressed;
     let file_path = span
         .as_ref()
         .map(|s| s.file.as_str())
         .or_else(|| doc.attributes.get("source_file").map(String::as_str));
     let new_file_id = match file_path {
-        Some(path) if !path.is_empty() => Some(intern_file_cached(tx, path, file_cache)?),
+        Some(path) if !path.is_empty() => Some(intern_file_cached_with_stmts(
+            &mut stmts.sel_file,
+            &mut stmts.ins_file,
+            tx,
+            path,
+            file_cache,
+        )?),
         _ => None,
     };
     let (start_line, end_line, start_byte, end_byte) = match &span {
@@ -566,65 +909,45 @@ fn upsert_document_by_anchor_in_tx(
     let sym = build_symbol_index_data(&doc.anchor);
     let node_type_code = i64::from(node_type_to_u8(&doc.node_type));
 
-    let existing: Option<(i64, bool, bool, Option<i64>)> = {
-        let mut state_stmt = tx
-            .prepare_cached(
-                "SELECT id, has_doc, has_canonical_base, file_id FROM nodes WHERE anchor = ?1",
-            )
-            .map_err(map_sqlite_err)?;
-        state_stmt
-            .query_row([&doc.anchor], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get::<_, i64>(1)? != 0,
-                    r.get::<_, i64>(2)? != 0,
-                    r.get(3)?,
-                ))
-            })
-            .optional()
-            .map_err(map_sqlite_err)?
-    };
+    let existing: Option<(i64, bool, bool, Option<i64>)> = stmts
+        .state
+        .query_row([&doc.anchor], |r| {
+            Ok((
+                r.get(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, i64>(2)? != 0,
+                r.get(3)?,
+            ))
+        })
+        .optional()
+        .map_err(map_sqlite_err)?;
 
     let Some((node_id, prev_has_doc, prev_has_canonical_base, old_file_id)) = existing else {
         // Fast path for brand-new nodes: single INSERT into nodes and zero stale cleanup.
         let new_has_canonical_base: i64 =
             i64::from(matches!(base_mode, BaseUpdateMode::CanonicalLazy));
-        {
-            let mut ins_node = tx
-                .prepare_cached(
-                    "INSERT INTO nodes (\
-                        anchor, has_doc, has_canonical_base, node_type, file_id, \
-                        start_line, end_line, start_byte, end_byte, \
-                        segment_lower, leaf_lower, segment_len, leaf_len\
-                     ) VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                )
-                .map_err(map_sqlite_err)?;
-            ins_node
-                .execute(params![
-                    &doc.anchor,
-                    new_has_canonical_base,
-                    node_type_code,
-                    new_file_id,
-                    start_line,
-                    end_line,
-                    start_byte,
-                    end_byte,
-                    sym.segment_lower,
-                    sym.leaf_lower,
-                    sym.segment_len as i64,
-                    sym.leaf_len as i64,
-                ])
-                .map_err(map_sqlite_err)?;
-        }
+        stmts
+            .ins_node
+            .execute(params![
+                &doc.anchor,
+                new_has_canonical_base,
+                node_type_code,
+                new_file_id,
+                start_line,
+                end_line,
+                start_byte,
+                end_byte,
+                sym.segment_lower,
+                sym.leaf_lower,
+                sym.segment_len as i64,
+                sym.leaf_len as i64,
+            ])
+            .map_err(map_sqlite_err)?;
         let node_id = tx.last_insert_rowid();
-        {
-            let mut ins_body = tx
-                .prepare_cached("INSERT INTO node_bodies (node_id, doc_blob) VALUES (?1, ?2)")
-                .map_err(map_sqlite_err)?;
-            ins_body
-                .execute(params![node_id, doc_blob])
-                .map_err(map_sqlite_err)?;
-        }
+        stmts
+            .ins_body
+            .execute(params![node_id, doc_blob])
+            .map_err(map_sqlite_err)?;
         if let BaseUpdateMode::ExplicitOverride(snapshot) = base_mode {
             let base_blob = compress_blob(snapshot.as_bytes());
             let mut ins_base = tx
@@ -634,17 +957,12 @@ fn upsert_document_by_anchor_in_tx(
                 .execute(params![node_id, base_blob])
                 .map_err(map_sqlite_err)?;
         }
-        {
-            let mut ins_exact = tx
-                .prepare_cached("INSERT INTO symbol_exact (form, node_id) VALUES (?1, ?2)")
-                .map_err(map_sqlite_err)?;
-            for key in &sym.keys {
-                ins_exact
-                    .execute(params![key, node_id])
-                    .map_err(map_sqlite_err)?;
-            }
-        }
-        return Ok(());
+        return write_symbol_keys(
+            &mut stmts.ins_exact,
+            &mut scratch.pending_symbol_keys,
+            sym.keys,
+            node_id,
+        );
     };
 
     let new_has_canonical_base: i64 = match base_mode {
@@ -663,13 +981,16 @@ fn upsert_document_by_anchor_in_tx(
                         let mut body_stmt = tx
                             .prepare_cached("SELECT doc_blob FROM node_bodies WHERE node_id = ?1")
                             .map_err(map_sqlite_err)?;
-                        body_stmt
-                            .query_row([node_id], |r| r.get(0))
-                            .optional()
-                            .map_err(map_sqlite_err)?
+                        let mut rows = body_stmt.query([node_id]).map_err(map_sqlite_err)?;
+                        if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                            let mut raw = Vec::new();
+                            decompress_blob_into(row_blob(row, 0)?, &mut raw)?;
+                            Some(raw)
+                        } else {
+                            None
+                        }
                     };
-                    if let Some(blob) = old_blob {
-                        let raw = decompress_blob(&blob)?;
+                    if let Some(raw) = old_blob {
                         let old_doc = deserialize_document(&raw)?;
                         let canonical_text = emit_canonical_base(&old_doc);
                         let base_blob = compress_blob(canonical_text.as_bytes());
@@ -711,54 +1032,28 @@ fn upsert_document_by_anchor_in_tx(
         }
     };
 
-    {
-        let mut upsert_body = tx
-            .prepare_cached(
-                "INSERT INTO node_bodies (node_id, doc_blob) VALUES (?1, ?2) \
-                 ON CONFLICT(node_id) DO UPDATE SET doc_blob = excluded.doc_blob",
-            )
-            .map_err(map_sqlite_err)?;
-        upsert_body
-            .execute(params![node_id, doc_blob])
-            .map_err(map_sqlite_err)?;
-    }
+    stmts
+        .upsert_body
+        .execute(params![node_id, doc_blob])
+        .map_err(map_sqlite_err)?;
 
-    {
-        let mut update_node = tx
-            .prepare_cached(
-                "UPDATE nodes SET \
-                    has_doc = 1, \
-                    has_canonical_base = ?2, \
-                    node_type = ?3, \
-                    file_id = ?4, \
-                    start_line = ?5, \
-                    end_line = ?6, \
-                    start_byte = ?7, \
-                    end_byte = ?8, \
-                    segment_lower = ?9, \
-                    leaf_lower = ?10, \
-                    segment_len = ?11, \
-                    leaf_len = ?12 \
-                 WHERE id = ?1",
-            )
-            .map_err(map_sqlite_err)?;
-        update_node
-            .execute(params![
-                node_id,
-                new_has_canonical_base,
-                node_type_code,
-                new_file_id,
-                start_line,
-                end_line,
-                start_byte,
-                end_byte,
-                sym.segment_lower,
-                sym.leaf_lower,
-                sym.segment_len as i64,
-                sym.leaf_len as i64,
-            ])
-            .map_err(map_sqlite_err)?;
-    }
+    stmts
+        .update_node
+        .execute(params![
+            node_id,
+            new_has_canonical_base,
+            node_type_code,
+            new_file_id,
+            start_line,
+            end_line,
+            start_byte,
+            end_byte,
+            sym.segment_lower,
+            sym.leaf_lower,
+            sym.segment_len as i64,
+            sym.leaf_len as i64,
+        ])
+        .map_err(map_sqlite_err)?;
 
     if let Some(prev_fid) = old_file_id
         && Some(prev_fid) != new_file_id
@@ -766,37 +1061,15 @@ fn upsert_document_by_anchor_in_tx(
         prune_orphan_file_if_untracked(tx, prev_fid)?;
     }
 
-    if prev_has_doc {
-        let mut del_exact = tx
-            .prepare_cached("DELETE FROM symbol_exact WHERE node_id = ?1")
-            .map_err(map_sqlite_err)?;
-        del_exact.execute([node_id]).map_err(map_sqlite_err)?;
+    if prev_has_doc && scratch.pending_symbol_keys.is_none() {
+        stmts.del_exact.execute([node_id]).map_err(map_sqlite_err)?;
     }
-    {
-        let mut ins_exact = tx
-            .prepare_cached("INSERT OR IGNORE INTO symbol_exact (form, node_id) VALUES (?1, ?2)")
-            .map_err(map_sqlite_err)?;
-        for key in &sym.keys {
-            ins_exact
-                .execute(params![key, node_id])
-                .map_err(map_sqlite_err)?;
-        }
-    }
-    Ok(())
-}
-
-fn load_node_table(conn: &Connection) -> Result<HashMap<i64, String>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached("SELECT id, anchor FROM nodes")
-        .map_err(map_sqlite_err)?;
-    let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-    let mut map = HashMap::new();
-    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-        let id: i64 = row.get(0).map_err(map_sqlite_err)?;
-        let anchor: String = row.get(1).map_err(map_sqlite_err)?;
-        map.insert(id, anchor);
-    }
-    Ok(map)
+    write_symbol_keys(
+        &mut stmts.ins_exact_ignore,
+        &mut scratch.pending_symbol_keys,
+        sym.keys,
+        node_id,
+    )
 }
 
 fn row_to_span(
@@ -818,11 +1091,96 @@ fn row_to_span(
 /// A SQLite WAL-backed implementation of [`GraphStorage`].
 pub struct SqliteStorage {
     conn: Mutex<Connection>,
+    db_path: PathBuf,
+    #[cfg(unix)]
+    db_identity: Option<(u64, u64)>,
+    reader: OnceLock<Mutex<Connection>>,
+    bulk_load: AtomicBool,
+    pinned_read_tx: bool,
+}
+
+impl Drop for SqliteStorage {
+    fn drop(&mut self) {
+        if self.pinned_read_tx
+            && let Ok(conn) = self.conn.get_mut()
+            && !conn.is_autocommit()
+        {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+/// Run a multi-statement read query inside a consistent SQLite snapshot.
+/// When the connection already holds a pinned read transaction
+/// (`!conn.is_autocommit()`), reuse that snapshot directly instead of
+/// starting a nested transaction.
+fn with_read_tx<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+    f(&tx)
+}
+
+#[cfg(unix)]
+fn db_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| (meta.dev(), meta.ino()))
 }
 
 impl SqliteStorage {
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn open_auxiliary_reader(&self) -> Result<Mutex<Connection>, StoreError> {
+        #[cfg(unix)]
+        if self.db_identity.is_none() || db_identity(&self.db_path) != self.db_identity {
+            return Err(StoreError::Io(
+                "database replaced while opening a reader".into(),
+            ));
+        }
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sqlite_err)?;
+        configure_read_only_connection(&conn)?;
+        validate_existing_schema(&conn)?;
+        // A rebuild may have replaced the database while the first handle
+        // stayed open. Never mix connections to different stores.
+        #[cfg(unix)]
+        if self.db_identity.is_none() || db_identity(&self.db_path) != self.db_identity {
+            return Err(StoreError::Io(
+                "database replaced while opening a reader".into(),
+            ));
+        }
+        Ok(Mutex::new(conn))
+    }
+
+    fn lock_read_conn(&self) -> MutexGuard<'_, Connection> {
+        if self.pinned_read_tx {
+            return self.lock_conn();
+        }
+        if let Ok(conn) = self.conn.try_lock() {
+            return conn;
+        }
+        if let Some(reader) = self.reader.get() {
+            return reader.lock().unwrap_or_else(|e| e.into_inner());
+        }
+        if let Ok(reader) = self.open_auxiliary_reader() {
+            let _ = self.reader.set(reader);
+            if let Some(reader) = self.reader.get() {
+                return reader.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        self.lock_conn()
     }
 
     /// Remove generated call and test edges for the supplied callers atomically.
@@ -873,12 +1231,21 @@ impl SqliteStorage {
 
     /// Open or create a SQLite graph store at the given directory path.
     pub fn new(path: &str) -> Result<Self, StoreError> {
-        Self::open_once(path, true)
+        Self::open_once(path, true, false, false)
     }
 
     /// Open with retry when SQLite reports Busy/Locked. Waits up to `timeout`,
     /// emitting a `NOTE:` every 5s.
     pub fn new_with_retry(path: &str, timeout: Duration) -> Result<Self, StoreError> {
+        Self::open_with_retry(path, timeout, false)
+    }
+
+    /// Open a generation writer. Only a newly created database defers indexes.
+    pub fn new_bulk_with_retry(path: &str, timeout: Duration) -> Result<Self, StoreError> {
+        Self::open_with_retry(path, timeout, true)
+    }
+
+    fn open_with_retry(path: &str, timeout: Duration, bulk: bool) -> Result<Self, StoreError> {
         let deadline = Instant::now() + timeout;
         let started = Instant::now();
         let mut last_note = started;
@@ -886,7 +1253,7 @@ impl SqliteStorage {
         const POLL: Duration = Duration::from_millis(100);
 
         loop {
-            match Self::open_once(path, true) {
+            match Self::open_once(path, true, false, bulk) {
                 Ok(storage) => return Ok(storage),
                 Err(e) if store_error_is_locked(&e) => {
                     let now = Instant::now();
@@ -912,64 +1279,99 @@ impl SqliteStorage {
 
     /// Open an existing SQLite store without creating directories or files.
     pub fn open_existing(path: &str) -> Result<Self, StoreError> {
-        Self::open_once(path, false)
+        Self::open_once(path, false, false, false)
     }
 
-    fn open_once(path: &str, create: bool) -> Result<Self, StoreError> {
+    /// Open an existing SQLite store in strict read-only mode (skips DDL and
+    /// write-side PRAGMAs for minimal CLI cold-open latency).
+    pub fn open_read_only(path: &str) -> Result<Self, StoreError> {
+        Self::open_once(path, false, true, false)
+    }
+
+    /// Open an existing SQLite store in strict read-only mode and pin a
+    /// consistent WAL read snapshot after verifying `meta.graph_revision`
+    /// inside that same transaction. Rejects missing or mismatched revisions.
+    pub fn open_read_only_pinned_revision(
+        path: &str,
+        expected_revision: &str,
+    ) -> Result<Self, StoreError> {
+        let mut storage = Self::open_once(path, false, true, false)?;
+        {
+            let conn = storage.lock_conn();
+            conn.execute_batch("BEGIN DEFERRED")
+                .map_err(map_sqlite_err)?;
+            let store_rev: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    ["graph_revision"],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if store_rev.as_deref() != Some(expected_revision) {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(StoreError::Io(
+                    "store graph_revision does not match expected revision".into(),
+                ));
+            }
+        }
+        storage.pinned_read_tx = true;
+        Ok(storage)
+    }
+
+    fn open_once(
+        path: &str,
+        create: bool,
+        read_only: bool,
+        bulk: bool,
+    ) -> Result<Self, StoreError> {
         let dir = Path::new(path);
         let version_path = dir.join("version");
         let db_path = dir.join(STORE_DB_FILENAME);
+        let db_path = if db_path.is_absolute() {
+            db_path
+        } else {
+            std::path::absolute(db_path).map_err(|e| StoreError::Io(e.to_string()))?
+        };
 
-        if !dir.exists() {
+        // An existing marker proves the directory is populated. Only an
+        // unmarked path needs enumeration to distinguish empty from legacy.
+        let marker_valid = check_version_marker_bytes(&version_path)?;
+        let fresh_db = if marker_valid {
+            if !db_path.is_file() {
+                return Err(StoreError::IncompatibleVersion(format!(
+                    "store missing {STORE_DB_FILENAME} in {path}"
+                )));
+            }
+            false
+        } else {
+            if dir.exists() && !dir_is_empty(dir)? {
+                return Err(StoreError::IncompatibleVersion(format!(
+                    "missing or legacy store format marker in {path}"
+                )));
+            }
             if !create {
                 return Err(StoreError::NotFound(format!(
                     "no store at {path}; run 'aden gen' at the project root first"
                 )));
             }
             std::fs::create_dir_all(dir).map_err(|e| StoreError::Io(e.to_string()))?;
-        } else if !dir.is_dir() {
-            return Err(StoreError::Io(format!(
-                "store path is not a directory: {path}"
-            )));
-        }
+            !db_path.is_file()
+        };
+        let bulk_load = fresh_db && bulk;
 
-        let empty = dir_is_empty(dir)?;
-        if empty && !create {
-            return Err(StoreError::NotFound(format!(
-                "no store at {path}; run 'aden gen' at the project root first"
-            )));
-        }
-
-        let marker_valid = check_version_marker_bytes(&version_path)?;
-        if !empty {
-            if !marker_valid {
-                return Err(StoreError::IncompatibleVersion(format!(
-                    "missing or legacy store format marker in {path}"
-                )));
-            }
-            if !db_path.is_file() {
-                return Err(StoreError::IncompatibleVersion(format!(
-                    "store missing {STORE_DB_FILENAME} in {path}"
-                )));
-            }
-        }
-
-        let fresh_db = !db_path.is_file();
-        if !create && fresh_db {
-            return Err(StoreError::NotFound(format!(
-                "no store database at {}; run 'aden gen' first",
-                db_path.display()
-            )));
-        }
-
-        let flags = if create {
+        let flags = if fresh_db {
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        } else if read_only {
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
 
+        #[cfg(unix)]
+        let identity_before_open = db_identity(&db_path);
         let mut conn = Connection::open_with_flags(&db_path, flags).map_err(|e| {
             if sqlite_error_is_locked(&e) {
                 StoreError::Io(format!("DatabaseLocked: {e}"))
@@ -977,16 +1379,29 @@ impl SqliteStorage {
                 StoreError::Io(e.to_string())
             }
         })?;
-        configure_connection(&conn, fresh_db)?;
+        // The generation lease protects creation of a fresh database. For an
+        // existing database, an intervening rebuild can replace the path while
+        // this connection still holds the original inode.
+        #[cfg(unix)]
+        let identity_at_open = if fresh_db {
+            db_identity(&db_path)
+        } else {
+            identity_before_open
+        };
+        if read_only {
+            configure_read_only_connection(&conn)?;
+        } else {
+            configure_connection(&conn, fresh_db)?;
+        }
         if fresh_db {
             init_schema(&mut conn)?;
-            if !marker_valid {
-                let mut marker = Vec::with_capacity(5);
-                marker.extend_from_slice(STORE_FORMAT_MAGIC);
-                marker.push(STORE_FORMAT_VERSION);
-                std::fs::write(&version_path, &marker)
-                    .map_err(|e| StoreError::Io(e.to_string()))?;
+            if !bulk_load {
+                ensure_schema_indexes(&conn)?;
             }
+            let mut marker = Vec::with_capacity(5);
+            marker.extend_from_slice(STORE_FORMAT_MAGIC);
+            marker.push(STORE_FORMAT_VERSION);
+            std::fs::write(&version_path, &marker).map_err(|e| StoreError::Io(e.to_string()))?;
         } else {
             validate_existing_schema(&conn)?;
             if create {
@@ -996,86 +1411,249 @@ impl SqliteStorage {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(unix)]
+            db_identity: identity_at_open
+                .filter(|identity| Some(*identity) == db_identity(&db_path)),
+            db_path,
+            reader: OnceLock::new(),
+            bulk_load: AtomicBool::new(bulk_load),
+            pinned_read_tx: false,
         })
+    }
+
+    /// Prepare deferred indexes before publishing a newly generated graph.
+    pub fn finish_bulk_load(&self) -> Result<(), StoreError> {
+        if !self.bulk_load.load(AtomicOrdering::Relaxed) {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        ensure_schema_indexes(&conn)?;
+        conn.execute_batch("PRAGMA optimize;")
+            .map_err(map_sqlite_err)?;
+        self.bulk_load.store(false, AtomicOrdering::Relaxed);
+        Ok(())
     }
 
     /// Read source spans for selected anchors while preserving projection precedence:
     /// a non-empty projected `nodes` span set is authoritative even when partial;
     /// document blob fallback runs only when no node carries a projected span.
+    fn has_populated_span_projection(conn: &Connection) -> Result<bool, StoreError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes \
+             WHERE has_doc = 1 AND file_id IS NOT NULL AND start_line IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_sqlite_err)
+    }
+
+    fn collect_matching_files<F>(
+        conn: &Connection,
+        matches_file: &F,
+        matched_files: &mut Vec<(i64, String)>,
+    ) -> Result<(), StoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut fstmt = conn
+            .prepare_cached("SELECT id, rel_path FROM files")
+            .map_err(map_sqlite_err)?;
+        let mut frows = fstmt.query([]).map_err(map_sqlite_err)?;
+        while let Some(row) = frows.next().map_err(map_sqlite_err)? {
+            let rel_path: String = row.get(1).map_err(map_sqlite_err)?;
+            if matches_file(&rel_path) {
+                let file_id: i64 = row.get(0).map_err(map_sqlite_err)?;
+                matched_files.push((file_id, rel_path));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_source_spans_for_matched_files(
+        conn: &Connection,
+        matched_files: Vec<(i64, String)>,
+    ) -> Result<Vec<(String, SourceSpan)>, StoreError> {
+        if matched_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut spans = Vec::new();
+        let mut nstmt = conn
+            .prepare_cached(
+                "SELECT anchor, start_line, end_line, start_byte, end_byte \
+                 FROM nodes \
+                 WHERE file_id = ?1 \
+                   AND file_id IS NOT NULL \
+                   AND has_doc = 1 \
+                   AND start_line IS NOT NULL \
+                   AND end_line IS NOT NULL \
+                   AND start_byte IS NOT NULL \
+                   AND end_byte IS NOT NULL",
+            )
+            .map_err(map_sqlite_err)?;
+        for (file_id, rel_path) in matched_files {
+            let mut rows = nstmt.query([file_id]).map_err(map_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                let anchor: String = row.get(0).map_err(map_sqlite_err)?;
+                spans.push((
+                    anchor,
+                    row_to_span(
+                        rel_path.clone(),
+                        row.get(1).map_err(map_sqlite_err)?,
+                        row.get(2).map_err(map_sqlite_err)?,
+                        row.get(3).map_err(map_sqlite_err)?,
+                        row.get(4).map_err(map_sqlite_err)?,
+                    ),
+                ));
+            }
+        }
+        spans.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Ok(spans)
+    }
+
     pub fn get_source_spans_for<'a>(
         &self,
         anchors: impl IntoIterator<Item = &'a str>,
     ) -> Result<Vec<(String, SourceSpan)>, StoreError> {
-        let conn = self.lock_conn();
-        let projection_populated: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM nodes \
-                 WHERE has_doc = 1 AND file_id IS NOT NULL AND start_line IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(map_sqlite_err)?;
-        let mut spans = Vec::new();
-        if projection_populated {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT f.rel_path, n.start_line, n.end_line, n.start_byte, n.end_byte \
-                     FROM nodes n \
-                     JOIN files f ON f.id = n.file_id \
-                     WHERE n.anchor = ?1 \
-                       AND n.has_doc = 1 \
-                       AND n.file_id IS NOT NULL \
-                       AND n.start_line IS NOT NULL \
-                       AND n.end_line IS NOT NULL \
-                       AND n.start_byte IS NOT NULL \
-                       AND n.end_byte IS NOT NULL",
-                )
-                .map_err(map_sqlite_err)?;
-            for anchor in anchors {
-                if let Some(span) = stmt
-                    .query_row([anchor], |row| {
-                        Ok(row_to_span(
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ))
-                    })
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                {
-                    spans.push((anchor.to_string(), span));
-                }
-            }
-        } else {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT nb.doc_blob FROM node_bodies nb \
-                     JOIN nodes n ON n.id = nb.node_id \
-                     WHERE n.anchor = ?1",
-                )
-                .map_err(map_sqlite_err)?;
-            for anchor in anchors {
-                if let Some(blob) = stmt
-                    .query_row([anchor], |row| row.get::<_, Vec<u8>>(0))
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                {
-                    let raw = decompress_blob(&blob)?;
-                    if let Some(span) = deserialize_document(&raw)?.source_span {
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |conn| {
+            let projection_populated = Self::has_populated_span_projection(conn)?;
+            let mut spans = Vec::new();
+            if projection_populated {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT f.rel_path, n.start_line, n.end_line, n.start_byte, n.end_byte \
+                         FROM nodes n \
+                         JOIN files f ON f.id = n.file_id \
+                         WHERE n.anchor = ?1 \
+                           AND n.has_doc = 1 \
+                           AND n.file_id IS NOT NULL \
+                           AND n.start_line IS NOT NULL \
+                           AND n.end_line IS NOT NULL \
+                           AND n.start_byte IS NOT NULL \
+                           AND n.end_byte IS NOT NULL",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for anchor in anchors {
+                    if let Some(span) = stmt
+                        .query_row([anchor], |row| {
+                            Ok(row_to_span(
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        })
+                        .optional()
+                        .map_err(map_sqlite_err)?
+                    {
                         spans.push((anchor.to_string(), span));
                     }
                 }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT nb.doc_blob FROM node_bodies nb \
+                         JOIN nodes n ON n.id = nb.node_id \
+                         WHERE n.anchor = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut raw = Vec::new();
+                for anchor in anchors {
+                    let mut rows = stmt.query([anchor]).map_err(map_sqlite_err)?;
+                    if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                        let blob = row_blob(row, 0)?;
+                        decompress_blob_into(blob, &mut raw)?;
+                        if let Some(span) = deserialize_document(&raw)?.source_span {
+                            spans.push((anchor.to_string(), span));
+                        }
+                    }
+                }
             }
+            Ok(spans)
+        })
+    }
+
+    /// Read projected source spans only for files matching `matches_file`,
+    /// touching only `files` and indexed `nodes(file_id)` rows.
+    pub fn get_source_spans_for_file_predicate<F>(
+        &self,
+        matches_file: F,
+    ) -> Result<Vec<(String, SourceSpan)>, StoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let read_conn = self.lock_read_conn();
+        let projected = with_read_tx(&read_conn, |conn| {
+            if !Self::has_populated_span_projection(conn)? {
+                return Ok(None);
+            }
+            let mut matched_files: Vec<(i64, String)> = Vec::new();
+            Self::collect_matching_files(conn, &matches_file, &mut matched_files)?;
+            Self::collect_source_spans_for_matched_files(conn, matched_files).map(Some)
+        })?;
+        drop(read_conn);
+        if let Some(spans) = projected {
+            return Ok(spans);
         }
+        let mut spans = self.get_source_spans()?;
+        spans.retain(|(_, span)| matches_file(&span.file));
+        Ok(spans)
+    }
+
+    /// Read projected source spans for exact normalized relative paths first
+    /// (via indexed `files.rel_path` lookup), falling back to `matches_file`
+    /// over `files` only if some keys did not exact-match.
+    pub fn get_source_spans_for_files<F>(
+        &self,
+        exact_files: &std::collections::BTreeSet<String>,
+        matches_file: F,
+    ) -> Result<Vec<(String, SourceSpan)>, StoreError>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if exact_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_conn = self.lock_read_conn();
+        let projected = with_read_tx(&read_conn, |conn| {
+            if !Self::has_populated_span_projection(conn)? {
+                return Ok(None);
+            }
+            let mut matched_files: Vec<(i64, String)> = Vec::with_capacity(exact_files.len());
+            {
+                let mut fstmt = conn
+                    .prepare_cached("SELECT id FROM files WHERE rel_path = ?1")
+                    .map_err(map_sqlite_err)?;
+                for rel_path in exact_files {
+                    if let Some(file_id) = fstmt
+                        .query_row([rel_path.as_str()], |row| row.get::<_, i64>(0))
+                        .optional()
+                        .map_err(map_sqlite_err)?
+                    {
+                        matched_files.push((file_id, rel_path.clone()));
+                    }
+                }
+            }
+            if matched_files.len() < exact_files.len() {
+                matched_files.clear();
+                Self::collect_matching_files(conn, &matches_file, &mut matched_files)?;
+            }
+            Self::collect_source_spans_for_matched_files(conn, matched_files).map(Some)
+        })?;
+        drop(read_conn);
+        if let Some(spans) = projected {
+            return Ok(spans);
+        }
+        let mut spans = self.get_source_spans()?;
+        spans.retain(|(_, span)| matches_file(&span.file));
         Ok(spans)
     }
 }
 
 impl GraphStorage for SqliteStorage {
     fn get_document(&self, anchor: &str) -> Result<Option<Document>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT nb.doc_blob FROM node_bodies nb \
@@ -1083,19 +1661,17 @@ impl GraphStorage for SqliteStorage {
                  WHERE n.anchor = ?1 AND n.has_doc = 1",
             )
             .map_err(map_sqlite_err)?;
-        let Some(blob) = stmt
-            .query_row([anchor], |row| row.get::<_, Vec<u8>>(0))
-            .optional()
-            .map_err(map_sqlite_err)?
-        else {
+        let mut rows = stmt.query([anchor]).map_err(map_sqlite_err)?;
+        let Some(row) = rows.next().map_err(map_sqlite_err)? else {
             return Ok(None);
         };
-        let raw = decompress_blob(&blob)?;
+        let blob = row_blob(row, 0)?;
+        let raw = decompress_blob(blob)?;
         Ok(Some(deserialize_document(&raw)?))
     }
 
     fn get_all_documents(&self) -> Result<HashMap<String, Document>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT n.anchor, nb.doc_blob FROM node_bodies nb \
@@ -1105,10 +1681,11 @@ impl GraphStorage for SqliteStorage {
             .map_err(map_sqlite_err)?;
         let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
         let mut docs = HashMap::new();
+        let mut raw = Vec::new();
         while let Some(row) = rows.next().map_err(map_sqlite_err)? {
             let anchor: String = row.get(0).map_err(map_sqlite_err)?;
-            let blob: Vec<u8> = row.get(1).map_err(map_sqlite_err)?;
-            let raw = decompress_blob(&blob)?;
+            let blob = row_blob(row, 1)?;
+            decompress_blob_into(blob, &mut raw)?;
             docs.insert(anchor, deserialize_document(&raw)?);
         }
         Ok(docs)
@@ -1119,106 +1696,162 @@ impl GraphStorage for SqliteStorage {
         on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
         on_doc: &mut dyn FnMut(String, Document) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut conn = self.lock_conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(map_sqlite_err)?;
-        let count: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM nodes n \
-                 JOIN node_bodies nb ON nb.node_id = n.id \
-                 WHERE n.has_doc = 1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_err)?;
-        on_count(count.max(0) as usize)?;
-        {
-            let mut stmt = tx
-                .prepare_cached(
-                    "SELECT n.anchor, nb.doc_blob FROM nodes n \
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |tx| {
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM nodes n \
                      JOIN node_bodies nb ON nb.node_id = n.id \
-                     WHERE n.has_doc = 1 \
-                     ORDER BY n.anchor ASC",
+                     WHERE n.has_doc = 1",
+                    [],
+                    |row| row.get(0),
                 )
                 .map_err(map_sqlite_err)?;
-            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                let anchor: String = row.get(0).map_err(map_sqlite_err)?;
-                let blob: Vec<u8> = row.get(1).map_err(map_sqlite_err)?;
-                let raw = decompress_blob(&blob)?;
-                on_doc(anchor, deserialize_document(&raw)?)?;
+            on_count(count.max(0) as usize)?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT n.anchor, nb.doc_blob FROM nodes n \
+                         JOIN node_bodies nb ON nb.node_id = n.id \
+                         WHERE n.has_doc = 1 \
+                         ORDER BY n.anchor ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+                let mut raw = Vec::new();
+                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    let anchor: String = row.get(0).map_err(map_sqlite_err)?;
+                    let blob = row_blob(row, 1)?;
+                    decompress_blob_into(blob, &mut raw)?;
+                    on_doc(anchor, deserialize_document(&raw)?)?;
+                }
             }
-        }
-        tx.commit().map_err(map_sqlite_err)?;
-        Ok(())
+            Ok(())
+        })
+    }
+
+    fn visit_raw_documents_ordered(
+        &self,
+        on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        on_raw_doc: &mut crate::RawDocVisitor<'_>,
+    ) -> Result<bool, StoreError> {
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |tx| {
+            let canonical: Option<String> = tx
+                .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+                .map_err(map_sqlite_err)?
+                .query_row([DOC_BLOB_CANONICAL_META_KEY], |r| r.get(0))
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if canonical.as_deref() != Some(DOC_BLOB_CANONICAL_VALUE) {
+                return Ok(false);
+            }
+            let count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM nodes n \
+                     JOIN node_bodies nb ON nb.node_id = n.id \
+                     WHERE n.has_doc = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            on_count(count.max(0) as usize)?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT n.anchor, nb.doc_blob FROM nodes n \
+                         JOIN node_bodies nb ON nb.node_id = n.id \
+                         WHERE n.has_doc = 1 \
+                         ORDER BY n.anchor ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+                let mut raw = Vec::new();
+                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    let anchor = row
+                        .get_ref(0)
+                        .map_err(map_sqlite_err)?
+                        .as_str()
+                        .map_err(|e| {
+                            StoreError::Serialization(format!("expected anchor str: {e}"))
+                        })?;
+                    let blob = row_blob(row, 1)?;
+                    decompress_blob_into(blob, &mut raw)?;
+                    on_raw_doc(anchor, &raw)?;
+                }
+            }
+            Ok(true)
+        })
     }
 
     fn get_source_spans(&self) -> Result<Vec<(String, SourceSpan)>, StoreError> {
-        let conn = self.lock_conn();
-        let projection_populated: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM nodes \
-                 WHERE has_doc = 1 AND file_id IS NOT NULL AND start_line IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(map_sqlite_err)?;
-        let mut spans = Vec::new();
-        if projection_populated {
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |conn| {
+            let projection_populated: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nodes \
+                     WHERE has_doc = 1 AND file_id IS NOT NULL AND start_line IS NOT NULL)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_sqlite_err)?;
+            let mut spans = Vec::new();
+            if projection_populated {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT n.anchor, f.rel_path, n.start_line, n.end_line, n.start_byte, n.end_byte \
+                         FROM nodes n \
+                         JOIN files f ON f.id = n.file_id \
+                         WHERE n.has_doc = 1 \
+                           AND n.file_id IS NOT NULL \
+                           AND n.start_line IS NOT NULL \
+                           AND n.end_line IS NOT NULL \
+                           AND n.start_byte IS NOT NULL \
+                           AND n.end_byte IS NOT NULL \
+                         ORDER BY n.anchor ASC",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    let anchor: String = row.get(0).map_err(map_sqlite_err)?;
+                    spans.push((
+                        anchor,
+                        row_to_span(
+                            row.get(1).map_err(map_sqlite_err)?,
+                            row.get(2).map_err(map_sqlite_err)?,
+                            row.get(3).map_err(map_sqlite_err)?,
+                            row.get(4).map_err(map_sqlite_err)?,
+                            row.get(5).map_err(map_sqlite_err)?,
+                        ),
+                    ));
+                }
+                return Ok(spans);
+            }
+
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT n.anchor, f.rel_path, n.start_line, n.end_line, n.start_byte, n.end_byte \
-                     FROM nodes n \
-                     JOIN files f ON f.id = n.file_id \
+                    "SELECT n.anchor, nb.doc_blob FROM node_bodies nb \
+                     JOIN nodes n ON n.id = nb.node_id \
                      WHERE n.has_doc = 1 \
-                       AND n.file_id IS NOT NULL \
-                       AND n.start_line IS NOT NULL \
-                       AND n.end_line IS NOT NULL \
-                       AND n.start_byte IS NOT NULL \
-                       AND n.end_byte IS NOT NULL \
                      ORDER BY n.anchor ASC",
                 )
                 .map_err(map_sqlite_err)?;
             let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+            let mut raw = Vec::new();
             while let Some(row) = rows.next().map_err(map_sqlite_err)? {
                 let anchor: String = row.get(0).map_err(map_sqlite_err)?;
-                spans.push((
-                    anchor,
-                    row_to_span(
-                        row.get(1).map_err(map_sqlite_err)?,
-                        row.get(2).map_err(map_sqlite_err)?,
-                        row.get(3).map_err(map_sqlite_err)?,
-                        row.get(4).map_err(map_sqlite_err)?,
-                        row.get(5).map_err(map_sqlite_err)?,
-                    ),
-                ));
+                let blob = row_blob(row, 1)?;
+                decompress_blob_into(blob, &mut raw)?;
+                if let Some(span) = deserialize_document(&raw)?.source_span {
+                    spans.push((anchor, span));
+                }
             }
-            return Ok(spans);
-        }
-
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT n.anchor, nb.doc_blob FROM node_bodies nb \
-                 JOIN nodes n ON n.id = nb.node_id \
-                 WHERE n.has_doc = 1 \
-                 ORDER BY n.anchor ASC",
-            )
-            .map_err(map_sqlite_err)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-            let anchor: String = row.get(0).map_err(map_sqlite_err)?;
-            let blob: Vec<u8> = row.get(1).map_err(map_sqlite_err)?;
-            let raw = decompress_blob(&blob)?;
-            if let Some(span) = deserialize_document(&raw)?.source_span {
-                spans.push((anchor, span));
-            }
-        }
-        Ok(spans)
+            Ok(spans)
+        })
     }
 
     fn get_source_file(&self, anchor: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT f.rel_path FROM nodes n \
@@ -1274,7 +1907,10 @@ impl GraphStorage for SqliteStorage {
                      ON CONFLICT(rel_path) DO UPDATE SET \
                         mtime = excluded.mtime, \
                         digest = excluded.digest, \
-                        disposition = excluded.disposition",
+                        disposition = excluded.disposition \
+                     WHERE files.mtime IS NOT excluded.mtime \
+                        OR files.digest IS NOT excluded.digest \
+                        OR files.disposition IS NOT excluded.disposition",
                 )
                 .map_err(map_sqlite_err)?;
             for rec in records {
@@ -1295,12 +1931,12 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_nodes_in_file(&self, rel_path: &str) -> Result<Vec<String>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT n.anchor FROM nodes n \
                  JOIN files f ON f.id = n.file_id \
-                 WHERE f.rel_path = ?1 AND n.has_doc = 1 \
+                 WHERE f.rel_path = ?1 AND n.file_id IS NOT NULL AND n.has_doc = 1 \
                  ORDER BY COALESCE(n.start_line, 0) ASC, n.anchor ASC",
             )
             .map_err(map_sqlite_err)?;
@@ -1318,12 +1954,18 @@ impl GraphStorage for SqliteStorage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
         let mut file_cache = HashMap::new();
-        upsert_document_by_anchor_in_tx(
-            &tx,
-            doc,
-            &mut file_cache,
-            BaseUpdateMode::PreserveExistingCoW,
-        )?;
+        let mut scratch = BlobScratch::default();
+        {
+            let mut stmts = DocUpsertStmts::prepare(&tx)?;
+            upsert_document_by_anchor_in_tx(
+                &tx,
+                &mut stmts,
+                doc,
+                &mut file_cache,
+                &mut scratch,
+                BaseUpdateMode::PreserveExistingCoW,
+            )?;
+        }
         tx.commit().map_err(map_sqlite_err)?;
         Ok(())
     }
@@ -1398,53 +2040,66 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_base_snapshot(&self, anchor: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.lock_conn();
-        let row: Option<(i64, bool, bool, Option<Vec<u8>>)> = {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT n.id, n.has_doc, n.has_canonical_base, b.base_blob \
-                     FROM nodes n \
-                     LEFT JOIN bases b ON b.node_id = n.id \
-                     WHERE n.anchor = ?1",
-                )
-                .map_err(map_sqlite_err)?;
-            stmt.query_row([anchor], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, i64>(2)? != 0,
-                    row.get(3)?,
-                ))
-            })
-            .optional()
-            .map_err(map_sqlite_err)?
-        };
-        let Some((node_id, has_doc, has_canonical_base, explicit_blob)) = row else {
-            return Ok(None);
-        };
-        if let Some(blob) = explicit_blob {
-            let raw = decompress_blob(&blob)?;
-            let text = String::from_utf8(raw).map_err(|e| {
-                StoreError::Serialization(format!("base snapshot for '{anchor}' not UTF-8: {e}"))
-            })?;
-            return Ok(Some(text));
-        }
-        if has_doc && has_canonical_base {
-            let mut stmt = conn
-                .prepare_cached("SELECT doc_blob FROM node_bodies WHERE node_id = ?1")
-                .map_err(map_sqlite_err)?;
-            let Some(doc_blob) = stmt
-                .query_row([node_id], |row| row.get::<_, Vec<u8>>(0))
-                .optional()
-                .map_err(map_sqlite_err)?
-            else {
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |conn| {
+            let row: Option<(i64, bool, bool, Option<Vec<u8>>)> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT n.id, n.has_doc, n.has_canonical_base, b.base_blob \
+                         FROM nodes n \
+                         LEFT JOIN bases b ON b.node_id = n.id \
+                         WHERE n.anchor = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([anchor]).map_err(map_sqlite_err)?;
+                if let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    let id: i64 = row.get(0).map_err(map_sqlite_err)?;
+                    let has_doc = row.get::<_, i64>(1).map_err(map_sqlite_err)? != 0;
+                    let has_canonical_base = row.get::<_, i64>(2).map_err(map_sqlite_err)? != 0;
+                    let base_raw = match row.get_ref(3).map_err(map_sqlite_err)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Blob(blob) => {
+                            let mut raw = Vec::new();
+                            decompress_blob_into(blob, &mut raw)?;
+                            Some(raw)
+                        }
+                        _ => {
+                            return Err(StoreError::Serialization(
+                                "expected blob in bases.base_blob".into(),
+                            ));
+                        }
+                    };
+                    Some((id, has_doc, has_canonical_base, base_raw))
+                } else {
+                    None
+                }
+            };
+            let Some((node_id, has_doc, has_canonical_base, explicit_raw)) = row else {
                 return Ok(None);
             };
-            let raw = decompress_blob(&doc_blob)?;
-            let doc = deserialize_document(&raw)?;
-            return Ok(Some(emit_canonical_base(&doc)));
-        }
-        Ok(None)
+            if let Some(raw) = explicit_raw {
+                let text = String::from_utf8(raw).map_err(|e| {
+                    StoreError::Serialization(format!(
+                        "base snapshot for '{anchor}' not UTF-8: {e}"
+                    ))
+                })?;
+                return Ok(Some(text));
+            }
+            if has_doc && has_canonical_base {
+                let mut stmt = conn
+                    .prepare_cached("SELECT doc_blob FROM node_bodies WHERE node_id = ?1")
+                    .map_err(map_sqlite_err)?;
+                let mut rows = stmt.query([node_id]).map_err(map_sqlite_err)?;
+                let Some(row) = rows.next().map_err(map_sqlite_err)? else {
+                    return Ok(None);
+                };
+                let mut raw = Vec::new();
+                decompress_blob_into(row_blob(row, 0)?, &mut raw)?;
+                let doc = deserialize_document(&raw)?;
+                return Ok(Some(emit_canonical_base(&doc)));
+            }
+            Ok(None)
+        })
     }
 
     fn delete_base_snapshot(&self, anchor: &str) -> Result<(), StoreError> {
@@ -1480,13 +2135,19 @@ impl GraphStorage for SqliteStorage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
         let mut file_cache = HashMap::new();
-        for (doc, snapshot) in docs {
-            upsert_document_by_anchor_in_tx(
-                &tx,
-                doc,
-                &mut file_cache,
-                BaseUpdateMode::ExplicitOverride(snapshot),
-            )?;
+        let mut scratch = BlobScratch::default();
+        {
+            let mut stmts = DocUpsertStmts::prepare(&tx)?;
+            for (doc, snapshot) in docs {
+                upsert_document_by_anchor_in_tx(
+                    &tx,
+                    &mut stmts,
+                    doc,
+                    &mut file_cache,
+                    &mut scratch,
+                    BaseUpdateMode::ExplicitOverride(snapshot),
+                )?;
+            }
         }
         #[cfg(test)]
         if FAIL_BULK_BEFORE_COMMIT.with(|fail| fail.replace(false)) {
@@ -1505,13 +2166,34 @@ impl GraphStorage for SqliteStorage {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
         let mut file_cache = HashMap::new();
-        for doc in docs {
-            upsert_document_by_anchor_in_tx(
-                &tx,
-                doc,
-                &mut file_cache,
-                BaseUpdateMode::CanonicalLazy,
-            )?;
+        let mut scratch = BlobScratch {
+            pending_symbol_keys: self.bulk_load.load(AtomicOrdering::Relaxed).then(Vec::new),
+            ..BlobScratch::default()
+        };
+        {
+            let mut stmts = DocUpsertStmts::prepare(&tx)?;
+            for doc in docs {
+                upsert_document_by_anchor_in_tx(
+                    &tx,
+                    &mut stmts,
+                    doc,
+                    &mut file_cache,
+                    &mut scratch,
+                    BaseUpdateMode::CanonicalLazy,
+                )?;
+            }
+            if let Some(mut keys) = scratch.pending_symbol_keys.take() {
+                // Exact forms are a function of the anchor. Repeated anchors
+                // in a batch produce identical keys even if their bodies differ.
+                keys.sort_unstable();
+                keys.dedup();
+                for (key, node_id) in keys {
+                    stmts
+                        .ins_exact_ignore
+                        .execute(params![key, node_id])
+                        .map_err(map_sqlite_err)?;
+                }
+            }
         }
         #[cfg(test)]
         if FAIL_BULK_BEFORE_COMMIT.with(|fail| fail.replace(false)) {
@@ -1522,7 +2204,7 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_outgoing_edges(&self, anchor: &str) -> Result<Vec<(String, EdgeType)>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT dst.anchor, e.edge_type \
@@ -1543,7 +2225,7 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_incoming_edges(&self, anchor: &str) -> Result<Vec<(String, EdgeType)>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached(
                 "SELECT src.anchor, e.edge_type \
@@ -1589,10 +2271,11 @@ impl GraphStorage for SqliteStorage {
             return Ok(());
         }
         let mut conn = self.lock_conn();
+        let cold = self.bulk_load.load(AtomicOrdering::Relaxed);
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let mut id_cache = if edges.len() >= 1024 {
+        let mut id_cache = if cold && edges.len() >= 1024 {
             let mut map = HashMap::new();
             {
                 let mut load_stmt = tx
@@ -1615,10 +2298,21 @@ impl GraphStorage for SqliteStorage {
                     "INSERT OR IGNORE INTO edges (src_id, dst_id, edge_type) VALUES (?1, ?2, ?3)",
                 )
                 .map_err(map_sqlite_err)?;
+            let mut sorted = Vec::new();
             for (src, dst, edge_type) in edges {
                 let src_id = intern_node_cached(&tx, src, &mut id_cache)?;
                 let dst_id = intern_node_cached(&tx, dst, &mut id_cache)?;
                 let code = i64::from(edge_to_u8(*edge_type));
+                if cold {
+                    sorted.push((src_id, dst_id, code));
+                } else {
+                    insert_edge
+                        .execute(params![src_id, dst_id, code])
+                        .map_err(map_sqlite_err)?;
+                }
+            }
+            sorted.sort_unstable();
+            for (src_id, dst_id, code) in sorted {
                 insert_edge
                     .execute(params![src_id, dst_id, code])
                     .map_err(map_sqlite_err)?;
@@ -1706,89 +2400,73 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_edges_by_type(&self, edge_type: &EdgeType) -> Result<Vec<(String, String)>, StoreError> {
-        let conn = self.lock_conn();
-        let nodes = load_node_table(&conn)?;
+        let conn = self.lock_read_conn();
         let code = i64::from(edge_to_u8(*edge_type));
         let mut stmt = conn
-            .prepare_cached("SELECT src_id, dst_id FROM edges WHERE edge_type = ?1")
+            .prepare_cached(
+                "SELECT src.anchor, dst.anchor FROM edges e \
+                 JOIN nodes src ON src.id = e.src_id \
+                 JOIN nodes dst ON dst.id = e.dst_id \
+                 WHERE e.edge_type = ?1 \
+                 ORDER BY e.src_id, e.dst_id",
+            )
             .map_err(map_sqlite_err)?;
         let mut rows = stmt.query([code]).map_err(map_sqlite_err)?;
         let mut edges = Vec::new();
         while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-            let src_id: i64 = row.get(0).map_err(map_sqlite_err)?;
-            let dst_id: i64 = row.get(1).map_err(map_sqlite_err)?;
-            if let (Some(src), Some(dst)) = (nodes.get(&src_id), nodes.get(&dst_id)) {
-                edges.push((src.clone(), dst.clone()));
-            }
+            edges.push((
+                row.get(0).map_err(map_sqlite_err)?,
+                row.get(1).map_err(map_sqlite_err)?,
+            ));
         }
         Ok(edges)
     }
 
     fn get_all_edges(&self) -> Result<Vec<(String, String, EdgeType)>, StoreError> {
-        let conn = self.lock_conn();
-        let nodes = load_node_table(&conn)?;
-        let mut stmt = conn
-            .prepare_cached("SELECT src_id, dst_id, edge_type FROM edges")
-            .map_err(map_sqlite_err)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-        let mut edges = Vec::new();
-        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-            let src_id: i64 = row.get(0).map_err(map_sqlite_err)?;
-            let dst_id: i64 = row.get(1).map_err(map_sqlite_err)?;
-            let code: u8 = row.get(2).map_err(map_sqlite_err)?;
-            if let (Some(src), Some(dst)) = (nodes.get(&src_id), nodes.get(&dst_id)) {
-                edges.push((src.clone(), dst.clone(), u8_to_edge(code)?));
-            }
-        }
-        Ok(edges)
+        let conn = self.lock_read_conn();
+        read_edge_rows(
+            &conn,
+            "SELECT src.anchor, dst.anchor, e.edge_type FROM edges e \
+             CROSS JOIN nodes src ON src.id = e.src_id \
+             CROSS JOIN nodes dst ON dst.id = e.dst_id \
+             ORDER BY e.src_id, e.dst_id, e.edge_type",
+            [],
+        )
     }
 
     fn incoming_counts_by_target(
         &self,
         edge_types: &[EdgeType],
     ) -> Result<HashMap<String, usize>, StoreError> {
-        let conn = self.lock_conn();
-        let nodes = load_node_table(&conn)?;
-        let mut counts = HashMap::new();
-        if edge_types.is_empty() {
-            let mut stmt = conn
-                .prepare_cached("SELECT dst_id, COUNT(*) FROM edges GROUP BY dst_id")
-                .map_err(map_sqlite_err)?;
-            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                let dst_id: i64 = row.get(0).map_err(map_sqlite_err)?;
-                let count: i64 = row.get(1).map_err(map_sqlite_err)?;
-                if let Some(target) = nodes.get(&dst_id)
-                    && count > 0
-                {
-                    counts.insert(target.clone(), count as usize);
-                }
-            }
+        let conn = self.lock_read_conn();
+        let mut codes: Vec<u8> = edge_types.iter().copied().map(edge_to_u8).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        let filter = if codes.is_empty() {
+            String::new()
         } else {
-            let requested: HashSet<u8> = edge_types.iter().copied().map(edge_to_u8).collect();
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT dst_id, edge_type, COUNT(*) FROM edges GROUP BY dst_id, edge_type",
-                )
-                .map_err(map_sqlite_err)?;
-            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                let dst_id: i64 = row.get(0).map_err(map_sqlite_err)?;
-                let code: u8 = row.get(1).map_err(map_sqlite_err)?;
-                let count: i64 = row.get(2).map_err(map_sqlite_err)?;
-                if requested.contains(&code)
-                    && count > 0
-                    && let Some(target) = nodes.get(&dst_id)
-                {
-                    *counts.entry(target.clone()).or_insert(0) += count as usize;
-                }
-            }
+            format!("WHERE edge_type IN ({})", vec!["?"; codes.len()].join(", "))
+        };
+        let sql = format!(
+            "SELECT n.anchor, incoming.total FROM (\
+                SELECT dst_id, COUNT(*) AS total FROM edges {filter} GROUP BY dst_id\
+             ) incoming JOIN nodes n ON n.id = incoming.dst_id"
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(map_sqlite_err)?;
+        let mut rows = stmt
+            .query(params_from_iter(codes))
+            .map_err(map_sqlite_err)?;
+        let mut counts = HashMap::new();
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            let target = row.get(0).map_err(map_sqlite_err)?;
+            let count: i64 = row.get(1).map_err(map_sqlite_err)?;
+            counts.insert(target, count as usize);
         }
         Ok(counts)
     }
 
     fn edge_exists(&self, src: &str, dst: &str, edge_type: &EdgeType) -> Result<bool, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let code = i64::from(edge_to_u8(*edge_type));
         let mut stmt = conn
             .prepare_cached(
@@ -1807,7 +2485,7 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_all_anchors(&self) -> Result<HashSet<String>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached("SELECT anchor FROM nodes WHERE has_doc = 1")
             .map_err(map_sqlite_err)?;
@@ -1823,109 +2501,112 @@ impl GraphStorage for SqliteStorage {
         &self,
         symbol: &str,
     ) -> Result<Option<SymbolCandidateLookup>, StoreError> {
-        let conn = self.lock_conn();
-        let version: Option<String> = {
-            let mut stmt = conn
-                .prepare_cached("SELECT value FROM meta WHERE key = ?1")
-                .map_err(map_sqlite_err)?;
-            stmt.query_row([SYMBOL_LEXICON_META_KEY], |r| r.get(0))
-                .optional()
-                .map_err(map_sqlite_err)?
-        };
-        if version.as_deref() != Some(SYMBOL_LEXICON_VERSION) {
-            return Ok(None);
-        }
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |conn| {
+            let version: Option<String> = {
+                let mut stmt = conn
+                    .prepare_cached("SELECT value FROM meta WHERE key = ?1")
+                    .map_err(map_sqlite_err)?;
+                stmt.query_row([SYMBOL_LEXICON_META_KEY], |r| r.get(0))
+                    .optional()
+                    .map_err(map_sqlite_err)?
+            };
+            if version.as_deref() != Some(SYMBOL_LEXICON_VERSION) {
+                return Ok(None);
+            }
 
-        let natural = aden_core::symbol::natural_symbol_form(symbol);
-        let lower = natural.to_lowercase();
-        let mut exact = HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT n.anchor FROM symbol_exact se \
-                     JOIN nodes n ON n.id = se.node_id \
-                     WHERE se.form = ?1",
-                )
-                .map_err(map_sqlite_err)?;
-            for form in std::iter::once(natural.as_str())
-                .chain((lower != natural).then_some(lower.as_str()))
+            let natural = aden_core::symbol::natural_symbol_form(symbol);
+            let lower = natural.to_lowercase();
+            let mut exact = HashSet::new();
             {
-                let mut rows = stmt.query([form]).map_err(map_sqlite_err)?;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    exact.insert(row.get::<_, String>(0).map_err(map_sqlite_err)?);
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT n.anchor FROM symbol_exact se \
+                         JOIN nodes n ON n.id = se.node_id \
+                         WHERE se.form = ?1",
+                    )
+                    .map_err(map_sqlite_err)?;
+                for form in std::iter::once(natural.as_str())
+                    .chain((lower != natural).then_some(lower.as_str()))
+                {
+                    let mut rows = stmt.query([form]).map_err(map_sqlite_err)?;
+                    while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                        exact.insert(row.get::<_, String>(0).map_err(map_sqlite_err)?);
+                    }
                 }
             }
-        }
-        if !exact.is_empty() {
-            let mut anchors: Vec<String> = exact.into_iter().collect();
-            anchors.sort();
-            return Ok(Some(SymbolCandidateLookup {
-                anchors,
-                records_scanned: 0,
-                distance_evaluations: 0,
-                exact_index_hit: true,
-            }));
-        }
-
-        let symbol_len = lower.chars().count();
-        let mut max_distance = aden_core::symbol::typo_max_distance(symbol_len);
-        let mut substring = SymbolSuggestions::default();
-        let mut typo = SymbolSuggestions::default();
-        let mut records_scanned = 0usize;
-        let mut distance_evaluations = 0usize;
-
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT anchor, segment_lower, leaf_lower, segment_len, leaf_len \
-                 FROM nodes \
-                 WHERE has_doc = 1 AND segment_lower IS NOT NULL \
-                 ORDER BY anchor ASC",
-            )
-            .map_err(map_sqlite_err)?;
-        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-            records_scanned += 1;
-            let anchor: String = row.get(0).map_err(map_sqlite_err)?;
-            let segment_lower: String = row.get(1).map_err(map_sqlite_err)?;
-            let leaf_lower: String = row.get(2).map_err(map_sqlite_err)?;
-            let segment_len: usize = row.get::<_, i64>(3).map_err(map_sqlite_err)?.max(0) as usize;
-            let leaf_len: usize = row.get::<_, i64>(4).map_err(map_sqlite_err)?.max(0) as usize;
-
-            if !lower.is_empty() && segment_lower.contains(&lower) {
-                // A substring wins over every typo, including those in later records.
-                max_distance = None;
-                substring.insert(0, &anchor);
-                continue;
+            if !exact.is_empty() {
+                let mut anchors: Vec<String> = exact.into_iter().collect();
+                anchors.sort();
+                return Ok(Some(SymbolCandidateLookup {
+                    anchors,
+                    records_scanned: 0,
+                    distance_evaluations: 0,
+                    exact_index_hit: true,
+                }));
             }
-            let Some(limit) = max_distance else {
-                continue;
+
+            let symbol_len = lower.chars().count();
+            let mut max_distance = aden_core::symbol::typo_max_distance(symbol_len);
+            let mut substring = SymbolSuggestions::default();
+            let mut typo = SymbolSuggestions::default();
+            let mut records_scanned = 0usize;
+            let mut distance_evaluations = 0usize;
+
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT anchor, segment_lower, leaf_lower, segment_len, leaf_len \
+                     FROM nodes \
+                     WHERE has_doc = 1 AND segment_lower IS NOT NULL \
+                     ORDER BY anchor ASC",
+                )
+                .map_err(map_sqlite_err)?;
+            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                records_scanned += 1;
+                let anchor: String = row.get(0).map_err(map_sqlite_err)?;
+                let segment_lower: String = row.get(1).map_err(map_sqlite_err)?;
+                let leaf_lower: String = row.get(2).map_err(map_sqlite_err)?;
+                let segment_len: usize =
+                    row.get::<_, i64>(3).map_err(map_sqlite_err)?.max(0) as usize;
+                let leaf_len: usize = row.get::<_, i64>(4).map_err(map_sqlite_err)?.max(0) as usize;
+
+                if !lower.is_empty() && segment_lower.contains(&lower) {
+                    // A substring wins over every typo, including those in later records.
+                    max_distance = None;
+                    substring.insert(0, &anchor);
+                    continue;
+                }
+                let Some(limit) = max_distance else {
+                    continue;
+                };
+                let segment = (segment_len, segment_lower.as_str());
+                let leaf = (leaf_len, leaf_lower.as_str());
+                let distance = std::iter::once(segment)
+                    .chain((leaf != segment).then_some(leaf))
+                    .filter(|(len, _)| len.abs_diff(symbol_len) <= limit)
+                    .filter_map(|(_, candidate)| {
+                        distance_evaluations += 1;
+                        aden_core::symbol::edit_distance_within(&lower, candidate, limit)
+                    })
+                    .min();
+                if let Some(distance) = distance {
+                    typo.insert(distance, &anchor);
+                }
+            }
+
+            let candidates = if substring.is_empty() {
+                typo
+            } else {
+                substring
             };
-            let segment = (segment_len, segment_lower.as_str());
-            let leaf = (leaf_len, leaf_lower.as_str());
-            let distance = std::iter::once(segment)
-                .chain((leaf != segment).then_some(leaf))
-                .filter(|(len, _)| len.abs_diff(symbol_len) <= limit)
-                .filter_map(|(_, candidate)| {
-                    distance_evaluations += 1;
-                    aden_core::symbol::edit_distance_within(&lower, candidate, limit)
-                })
-                .min();
-            if let Some(distance) = distance {
-                typo.insert(distance, &anchor);
-            }
-        }
-
-        let candidates = if substring.is_empty() {
-            typo
-        } else {
-            substring
-        };
-        Ok(Some(SymbolCandidateLookup {
-            anchors: candidates.into_anchors(),
-            records_scanned,
-            distance_evaluations,
-            exact_index_hit: false,
-        }))
+            Ok(Some(SymbolCandidateLookup {
+                anchors: candidates.into_anchors(),
+                records_scanned,
+                distance_evaluations,
+                exact_index_hit: false,
+            }))
+        })
     }
 
     fn invalidate_symbol_lexicon(&self) -> Result<(), StoreError> {
@@ -1943,7 +2624,7 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let mut stmt = conn
             .prepare_cached("SELECT value FROM meta WHERE key = ?1")
             .map_err(map_sqlite_err)?;
@@ -1970,27 +2651,12 @@ impl GraphStorage for SqliteStorage {
         depth: usize,
         edge_type: Option<&EdgeType>,
     ) -> Result<Vec<(String, String)>, StoreError> {
-        let mut visited = HashSet::new();
-        let mut queue = vec![(start.to_string(), 0usize)];
-        let mut results = Vec::new();
-        visited.insert(start.to_string());
-        while let Some((current, d)) = queue.pop() {
-            if d >= depth {
-                continue;
-            }
-            for (dst, et) in self.get_outgoing_edges(&current)? {
-                if let Some(want) = edge_type
-                    && &et != want
-                {
-                    continue;
-                }
-                results.push((current.clone(), dst.clone()));
-                if visited.insert(dst.clone()) {
-                    queue.push((dst, d + 1));
-                }
-            }
-        }
-        Ok(results)
+        let Some(source_depth) = depth.checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock_read_conn();
+        let edges = walk_outgoing_edges(&conn, start, source_depth, edge_type, false)?;
+        Ok(edges.into_iter().map(|(src, dst, _)| (src, dst)).collect())
     }
 
     fn neighborhood(
@@ -1998,34 +2664,16 @@ impl GraphStorage for SqliteStorage {
         anchor: &str,
         depth: usize,
     ) -> Result<HashMap<String, Vec<(String, EdgeType)>>, StoreError> {
-        let mut visited = HashSet::new();
-        let mut queue = vec![(anchor.to_string(), 0usize)];
-        let mut result = HashMap::new();
-        visited.insert(anchor.to_string());
-        while let Some((current, d)) = queue.pop() {
-            if d > depth {
-                continue;
-            }
-            let outgoing = self.get_outgoing_edges(&current)?;
-            if !outgoing.is_empty() {
-                result.insert(current.clone(), outgoing.clone());
-            }
-            for (src, _) in self.get_incoming_edges(&current)? {
-                if visited.insert(src.clone()) {
-                    queue.push((src, d + 1));
-                }
-            }
-            for (dst, _) in &outgoing {
-                if visited.insert(dst.clone()) {
-                    queue.push((dst.clone(), d + 1));
-                }
-            }
+        let conn = self.lock_read_conn();
+        let mut result: HashMap<String, Vec<_>> = HashMap::new();
+        for (src, dst, edge_type) in walk_outgoing_edges(&conn, anchor, depth, None, true)? {
+            result.entry(src).or_default().push((dst, edge_type));
         }
         Ok(result)
     }
 
     fn count_nodes(&self) -> Result<usize, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM nodes WHERE has_doc = 1", [], |r| {
                 r.get(0)
@@ -2035,7 +2683,7 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn count_edges(&self) -> Result<usize, StoreError> {
-        let conn = self.lock_conn();
+        let conn = self.lock_read_conn();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))
             .map_err(map_sqlite_err)?;
@@ -2054,6 +2702,7 @@ impl GraphStorage for SqliteStorage {
                  DELETE FROM node_bodies;\n\
                  DELETE FROM bases;\n\
                  DELETE FROM meta;\n\
+                 INSERT INTO meta (key, value) VALUES ('doc_blob_canonical_v1', '1');\n\
                  DELETE FROM nodes;\n\
                  DELETE FROM files;",
             )
@@ -2066,8 +2715,11 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn flush(&self) -> Result<(), StoreError> {
+        self.finish_bulk_load()?;
         let conn = self.lock_conn();
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA incremental_vacuum;")
+        // A reader may hold a WAL snapshot throughout generation. Let it finish
+        // while checkpointing the frames that SQLite can safely reclaim now.
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(map_sqlite_err)?;
         Ok(())
     }
@@ -2076,9 +2728,10 @@ impl GraphStorage for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serialize_document;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn test_store_path(name: &str) -> std::path::PathBuf {
+    pub(super) fn test_store_path(name: &str) -> std::path::PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         std::env::temp_dir().join(format!(
             "aden-sqlite-store-test-{}-{}-{}",
@@ -2098,6 +2751,120 @@ mod tests {
             metadata: None,
             confidence: 1.0,
         }
+    }
+
+    #[test]
+    fn graph_walk_respects_shortest_depth_and_edge_types() {
+        let path = test_store_path("walk-depth");
+        let store = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        for (src, dst, edge_type) in [
+            ("start", "short", EdgeType::Uses),
+            ("start", "long", EdgeType::Uses),
+            ("short", "join", EdgeType::Uses),
+            ("long", "middle", EdgeType::Uses),
+            ("middle", "join", EdgeType::Uses),
+            ("join", "leaf", EdgeType::Uses),
+            ("join", "leaf", EdgeType::Calls),
+            ("leaf", "start", EdgeType::Uses),
+        ] {
+            store.put_edge(src, dst, edge_type).unwrap();
+        }
+
+        assert!(store.bfs("start", 0, None).unwrap().is_empty());
+        assert!(store.bfs("missing", 3, None).unwrap().is_empty());
+        let unfiltered = store.bfs("start", 3, None).unwrap();
+        let leaf_edge = ("join".to_owned(), "leaf".to_owned());
+        assert_eq!(unfiltered.iter().filter(|e| **e == leaf_edge).count(), 2);
+        let filtered = store.bfs("start", 3, Some(&EdgeType::Uses)).unwrap();
+        assert!(filtered.contains(&leaf_edge));
+        assert_eq!(filtered.len(), 6);
+        assert_eq!(store.bfs("start", usize::MAX, None).unwrap().len(), 8);
+
+        let center = store.neighborhood("join", 0).unwrap();
+        assert_eq!(center.len(), 1);
+        assert_eq!(center["join"].len(), 2);
+        let adjacent = store.neighborhood("join", 1).unwrap();
+        assert!(adjacent.contains_key("short"));
+        assert!(adjacent.contains_key("middle"));
+        assert!(adjacent.contains_key("leaf"));
+        assert!(!adjacent.contains_key("start"));
+        assert_eq!(store.neighborhood("join", usize::MAX).unwrap().len(), 6);
+        assert!(
+            store
+                .neighborhood("missing", usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn deep_frontier_keeps_depth_bounds() {
+        let path = test_store_path("walk-frontier");
+        let store = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        let depth = RECURSIVE_WALK_DEPTH + 2;
+        let edges: Vec<_> = (0..depth + 2)
+            .map(|i| (format!("n{i}"), format!("n{}", i + 1), EdgeType::Calls))
+            .collect();
+        store.put_edges_bulk(&edges).unwrap();
+
+        let traversal = store.bfs("n0", depth, Some(&EdgeType::Calls)).unwrap();
+        assert_eq!(traversal.len(), depth);
+        assert_eq!(traversal.last().unwrap().1, format!("n{depth}"));
+        let neighborhood = store.neighborhood("n0", depth).unwrap();
+        assert_eq!(neighborhood.len(), depth + 1);
+        assert_eq!(neighborhood[&format!("n{depth}")].len(), 1);
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn typed_edge_projections_aggregate_without_duplicate_filters() {
+        let path = test_store_path("typed-edge-projections");
+        let store = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        for (src, dst, edge_type) in [
+            ("a", "target", EdgeType::Uses),
+            ("a", "target", EdgeType::Calls),
+            ("b", "target", EdgeType::Uses),
+            ("b", "other", EdgeType::Tests),
+        ] {
+            store.put_edge(src, dst, edge_type).unwrap();
+        }
+        assert_eq!(
+            store.get_edges_by_type(&EdgeType::Uses).unwrap(),
+            vec![
+                ("a".to_owned(), "target".to_owned()),
+                ("b".to_owned(), "target".to_owned()),
+            ],
+        );
+        assert_eq!(
+            store
+                .incoming_counts_by_target(&[EdgeType::Uses, EdgeType::Uses])
+                .unwrap(),
+            HashMap::from([("target".to_owned(), 2)]),
+        );
+        assert_eq!(
+            store
+                .incoming_counts_by_target(&[EdgeType::Calls, EdgeType::Uses])
+                .unwrap(),
+            HashMap::from([("target".to_owned(), 3)]),
+        );
+        assert_eq!(
+            store.incoming_counts_by_target(&[]).unwrap(),
+            HashMap::from([("target".to_owned(), 3), ("other".to_owned(), 1)]),
+        );
+        assert!(
+            store
+                .incoming_counts_by_target(&[EdgeType::Documents])
+                .unwrap()
+                .is_empty()
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -2947,5 +3714,252 @@ mod tests {
 
         drop(storage);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn open_read_only_and_file_filtered_spans_match_authoritative_store() {
+        let path = test_store_path("read-only-spans");
+        let storage = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        let mut docs = Vec::new();
+        for (anchor, file, start, end) in [
+            ("aden://module/c/src/a.rs#alpha", "src/a.rs", 1, 5),
+            ("aden://module/c/src/a.rs#beta", "src/a.rs", 7, 10),
+            ("aden://module/c/src/b.rs#gamma", "src/b.rs", 2, 9),
+        ] {
+            let span = SourceSpan {
+                file: file.to_string(),
+                start_line: start,
+                end_line: end,
+                start_byte: start * 10,
+                end_byte: end * 10,
+            };
+            let doc = symbol_doc(anchor).with_span(&span);
+            docs.push(doc);
+        }
+        storage.put_documents_bulk_canonical(&docs).unwrap();
+        storage.put_meta("graph_revision", "rev-123").unwrap();
+        storage.flush().unwrap();
+        drop(storage);
+
+        let ro = SqliteStorage::open_read_only(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            ro.get_meta("graph_revision").unwrap().as_deref(),
+            Some("rev-123")
+        );
+        assert!(
+            ro.get_document("aden://module/c/src/a.rs#alpha")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            ro.put_meta("x", "y").is_err(),
+            "read-only connection must refuse writes"
+        );
+
+        let filtered = ro
+            .get_source_spans_for_file_predicate(|rel| rel == "src/a.rs")
+            .unwrap();
+        let filtered_anchors: Vec<&str> = filtered.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(
+            filtered_anchors,
+            vec![
+                "aden://module/c/src/a.rs#alpha",
+                "aden://module/c/src/a.rs#beta",
+            ]
+        );
+        assert_eq!(filtered[0].1.start_line, 1);
+        assert_eq!(filtered[1].1.end_line, 10);
+
+        drop(ro);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn get_source_spans_for_files_exact_lookup_and_fallback() {
+        let path = test_store_path("spans-exact-files");
+        let storage = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        let make_doc = |anchor: &str, file: &str, start_line: usize| {
+            symbol_doc(anchor).with_span(&SourceSpan {
+                file: file.to_string(),
+                start_line,
+                end_line: start_line + 2,
+                start_byte: 0,
+                end_byte: 16,
+            })
+        };
+        let docs = [
+            make_doc("aden://module/c/src/a.rs#alpha", "src/a.rs", 1),
+            make_doc("aden://module/c/src/b.rs#beta", "./src/b.rs", 5),
+            make_doc("aden://module/c/src/c.rs#gamma", "src/c.rs", 9),
+        ];
+        storage.put_documents_bulk_canonical(&docs).unwrap();
+        storage.flush().unwrap();
+
+        let exact = std::collections::BTreeSet::from(["src/a.rs".to_string()]);
+        let exact_hits = storage
+            .get_source_spans_for_files(&exact, |rel| rel == "src/a.rs")
+            .unwrap();
+        assert_eq!(exact_hits.len(), 1);
+        assert_eq!(exact_hits[0].0, "aden://module/c/src/a.rs#alpha");
+
+        // `src/b.rs` misses exact lookup (`./src/b.rs` stored) so predicate fallback runs.
+        let mixed =
+            std::collections::BTreeSet::from(["src/a.rs".to_string(), "src/b.rs".to_string()]);
+        let mixed_hits = storage
+            .get_source_spans_for_files(&mixed, |rel| rel == "src/a.rs" || rel == "./src/b.rs")
+            .unwrap();
+        let anchors: Vec<&str> = mixed_hits.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(
+            anchors,
+            vec![
+                "aden://module/c/src/a.rs#alpha",
+                "aden://module/c/src/b.rs#beta",
+            ]
+        );
+
+        let empty = std::collections::BTreeSet::new();
+        assert!(
+            storage
+                .get_source_spans_for_files(&empty, |_| true)
+                .unwrap()
+                .is_empty()
+        );
+
+        drop(storage);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn hot_queries_use_indexes_via_explain_query_plan() {
+        let path = test_store_path("explain-query-plan");
+        let storage = SqliteStorage::new(path.to_str().unwrap()).unwrap();
+        let span = SourceSpan {
+            file: "src/lib.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            start_byte: 0,
+            end_byte: 24,
+        };
+        let caller = symbol_doc("aden://module/c/src/lib.rs#caller").with_span(&span);
+        let callee = symbol_doc("aden://module/c/src/lib.rs#callee").with_span(&span);
+        storage
+            .put_documents_bulk_canonical(&[caller, callee])
+            .unwrap();
+        storage
+            .put_edge(
+                "aden://module/c/src/lib.rs#caller",
+                "aden://module/c/src/lib.rs#callee",
+                EdgeType::Calls,
+            )
+            .unwrap();
+        storage.finalize_symbol_lexicon().unwrap();
+
+        let conn = storage.lock_conn();
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            let mut details = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                details.push(row.get::<_, String>(3).unwrap());
+            }
+            details
+        };
+
+        let cases = [
+            (
+                "get_document",
+                "SELECT nb.doc_blob FROM node_bodies nb JOIN nodes n ON n.id = nb.node_id WHERE n.anchor = 'x' AND n.has_doc = 1",
+                vec!["SCAN nodes", "SCAN node_bodies"],
+            ),
+            (
+                "get_outgoing_edges",
+                "SELECT dst.anchor, e.edge_type FROM edges e JOIN nodes src ON src.id = e.src_id JOIN nodes dst ON dst.id = e.dst_id WHERE src.anchor = 'x'",
+                vec!["SCAN edges", "SCAN nodes", "SCAN src", "SCAN dst"],
+            ),
+            (
+                "get_incoming_edges",
+                "SELECT src.anchor, e.edge_type FROM edges e JOIN nodes dst ON dst.id = e.dst_id JOIN nodes src ON src.id = e.src_id WHERE dst.anchor = 'x'",
+                vec!["SCAN edges", "SCAN nodes", "SCAN src", "SCAN dst"],
+            ),
+            (
+                "symbol_exact_lookup",
+                "SELECT n.anchor FROM symbol_exact se JOIN nodes n ON n.id = se.node_id WHERE se.form = 'caller'",
+                vec!["SCAN symbol_exact", "SCAN se", "SCAN nodes", "SCAN n"],
+            ),
+            (
+                "get_source_spans_for_file_id",
+                "SELECT anchor, start_line, end_line, start_byte, end_byte FROM nodes WHERE file_id = 1 AND file_id IS NOT NULL AND has_doc = 1 AND start_line IS NOT NULL AND end_line IS NOT NULL AND start_byte IS NOT NULL AND end_byte IS NOT NULL",
+                vec!["SCAN nodes"],
+            ),
+            (
+                "get_nodes_in_file",
+                "SELECT n.anchor FROM nodes n JOIN files f ON f.id = n.file_id WHERE f.rel_path = 'src/lib.rs' AND n.file_id IS NOT NULL AND n.has_doc = 1",
+                vec!["SCAN nodes", "SCAN n", "SCAN files", "SCAN f"],
+            ),
+            (
+                "prune_orphan_file",
+                "SELECT EXISTS(SELECT 1 FROM nodes WHERE file_id = 1 AND file_id IS NOT NULL)",
+                vec!["SCAN nodes"],
+            ),
+            (
+                "file_by_rel_path",
+                "SELECT id FROM files WHERE rel_path = 'src/lib.rs'",
+                vec!["SCAN files"],
+            ),
+        ];
+
+        for (name, sql, forbidden) in cases {
+            let plan = explain(sql);
+            let joined = plan.join(" | ");
+            assert!(
+                joined.contains("SEARCH "),
+                "{name} query plan did not use SEARCH: {joined}"
+            );
+            for bad in forbidden {
+                assert!(
+                    !joined.contains(bad),
+                    "{name} query plan unexpectedly contained '{bad}': {joined}"
+                );
+            }
+        }
+
+        drop(conn);
+        drop(storage);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn decompress_blob_into_validates_boundaries_and_reuses_capacity() {
+        assert!(decompress_blob_into(&[], &mut Vec::new()).is_err());
+        assert!(decompress_blob_into(&[BLOB_LZ4_TAG, 1, 2], &mut Vec::new()).is_err());
+        assert!(decompress_blob_into(&[99, 0, 0], &mut Vec::new()).is_err());
+
+        let over_limit = (BLOB_MAX_UNCOMPRESSED_BYTES as u32 + 1).to_le_bytes();
+        let mut invalid_hdr = vec![BLOB_LZ4_TAG];
+        invalid_hdr.extend_from_slice(&over_limit);
+        invalid_hdr.push(0);
+        assert!(decompress_blob_into(&invalid_hdr, &mut Vec::new()).is_err());
+
+        let big_payload = vec![b'x'; 4096];
+        let small_payload = b"hi";
+        let big_blob = compress_blob(&big_payload);
+        let small_blob = compress_blob(small_payload);
+
+        let mut scratch = Vec::new();
+        decompress_blob_into(&big_blob, &mut scratch).unwrap();
+        assert_eq!(scratch, big_payload);
+        let big_cap = scratch.capacity();
+
+        decompress_blob_into(&small_blob, &mut scratch).unwrap();
+        assert_eq!(scratch, small_payload);
+        assert_eq!(
+            scratch.capacity(),
+            big_cap,
+            "scratch buffer must retain capacity"
+        );
+
+        decompress_blob_into(&big_blob, &mut scratch).unwrap();
+        assert_eq!(scratch, big_payload);
+        assert_eq!(scratch.capacity(), big_cap);
     }
 }

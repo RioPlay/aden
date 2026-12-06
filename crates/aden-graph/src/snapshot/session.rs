@@ -4,7 +4,7 @@
 //! A single decoded snapshot retained only by an explicitly enabled read worker.
 //! File byte identity supplements, and never replaces, command freshness checks.
 
-use super::{INITIAL_DECODE_SCRATCH, SnapshotData, decode_snapshot_reader};
+use super::{HEADER_LEN, INITIAL_DECODE_SCRATCH, SnapshotData, decode_snapshot_reader};
 use crate::cache::{
     AnchorResolution, AnchorResolutionAnalysis, analyze_anchor_list, resolve_anchor_from_list,
     symbols::PreparedSymbols,
@@ -117,6 +117,7 @@ struct Entry {
     root: PathBuf,
     path: PathBuf,
     digest: [u8; 32],
+    fnv_revision: String,
     snapshot: Arc<SharedSnapshot>,
 }
 
@@ -140,12 +141,24 @@ pub fn session_cache_enabled() -> bool {
 }
 
 pub(crate) fn try_read_session(root: &Path) -> Option<Arc<SharedSnapshot>> {
-    CACHE.with(|cache| cache.borrow_mut().as_mut()?.load(root))
+    CACHE.with(|cache| cache.borrow_mut().as_mut()?.load(root, None))
 }
 
-fn digest_file(file: &mut File) -> io::Result<[u8; 32]> {
+pub(crate) fn try_read_session_for_revision(
+    root: &Path,
+    expected_revision: &str,
+) -> Option<Arc<SharedSnapshot>> {
+    CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .as_mut()?
+            .load(root, Some(expected_revision))
+    })
+}
+
+fn file_sha256(file: &mut File) -> io::Result<[u8; 32]> {
     file.seek(SeekFrom::Start(0))?;
-    let mut hash = Sha256::new();
+    let mut sha = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut total = 0_u64;
     loop {
@@ -160,25 +173,147 @@ fn digest_file(file: &mut File) -> io::Result<[u8; 32]> {
                 "snapshot exceeds cache eligibility",
             ));
         }
-        hash.update(&buffer[..count]);
+        sha.update(&buffer[..count]);
     }
-    Ok(hash.finalize().into())
+    Ok(sha.finalize().into())
+}
+
+struct HashingReader<R> {
+    inner: R,
+    pos: u64,
+    sha: Sha256,
+    fnv: u64,
+    after_header: Option<(Sha256, u64)>,
+}
+
+impl<R: Read + Seek> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            sha: Sha256::new(),
+            fnv: super::FNV1A_OFFSET,
+            after_header: None,
+        }
+    }
+
+    fn drain_to_eof(&mut self) -> io::Result<()> {
+        let mut buf = [0_u8; 64 * 1024];
+        loop {
+            let count = self.read(&mut buf)?;
+            if count == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn finish(self) -> ([u8; 32], String) {
+        (self.sha.finalize().into(), format!("{:016x}", self.fnv))
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            let chunk = &buf[..count];
+            let next_pos = self.pos.saturating_add(count as u64);
+            if next_pos > MAX_ENCODED_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot exceeds cache eligibility",
+                ));
+            }
+            if self.pos < HEADER_LEN as u64 && next_pos >= HEADER_LEN as u64 {
+                let split = (HEADER_LEN as u64 - self.pos) as usize;
+                self.sha.update(&chunk[..split]);
+                self.fnv = super::fnv1a_update(self.fnv, &chunk[..split]);
+                self.after_header = Some((self.sha.clone(), self.fnv));
+                if split < count {
+                    self.sha.update(&chunk[split..]);
+                    self.fnv = super::fnv1a_update(self.fnv, &chunk[split..]);
+                }
+            } else {
+                self.sha.update(chunk);
+                self.fnv = super::fnv1a_update(self.fnv, chunk);
+            }
+            self.pos = next_pos;
+        }
+        Ok(count)
+    }
+}
+
+impl<R: Seek> Seek for HashingReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Start(0) => {
+                self.sha = Sha256::new();
+                self.fnv = super::FNV1A_OFFSET;
+                self.after_header = None;
+                self.pos = self.inner.seek(SeekFrom::Start(0))?;
+                Ok(self.pos)
+            }
+            SeekFrom::Start(target) if target == HEADER_LEN as u64 => {
+                let (sha, fnv) = self.after_header.as_ref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "seek before header read")
+                })?;
+                self.sha = sha.clone();
+                self.fnv = *fnv;
+                self.pos = self.inner.seek(SeekFrom::Start(target))?;
+                Ok(self.pos)
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported snapshot seek",
+            )),
+        }
+    }
 }
 
 impl SessionCache {
-    fn load(&mut self, root: &Path) -> Option<Arc<SharedSnapshot>> {
-        self.load_file(root, &aden_paths::graph_snapshot_file(root))
+    fn load(
+        &mut self,
+        root: &Path,
+        expected_revision: Option<&str>,
+    ) -> Option<Arc<SharedSnapshot>> {
+        self.load_file_for_revision(
+            root,
+            &aden_paths::graph_snapshot_file(root),
+            expected_revision,
+        )
     }
 
+    #[cfg(test)]
     fn load_file(&mut self, root: &Path, path: &Path) -> Option<Arc<SharedSnapshot>> {
-        let result = self.load_checked(root, path);
-        if result.is_none() {
+        self.load_file_for_revision(root, path, None)
+    }
+
+    fn load_file_for_revision(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        expected_revision: Option<&str>,
+    ) -> Option<Arc<SharedSnapshot>> {
+        let mut cache_hit_revision_mismatch = false;
+        let result = self.load_checked(
+            root,
+            path,
+            expected_revision,
+            &mut cache_hit_revision_mismatch,
+        );
+        if result.is_none() && !cache_hit_revision_mismatch {
             self.entry = None;
         }
         result
     }
 
-    fn load_checked(&mut self, root: &Path, path: &Path) -> Option<Arc<SharedSnapshot>> {
+    fn load_checked(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        expected_revision: Option<&str>,
+        cache_hit_revision_mismatch: &mut bool,
+    ) -> Option<Arc<SharedSnapshot>> {
         let root = root.canonicalize().ok()?;
         let path = path.canonicalize().ok()?;
         let mut file = File::open(&path).ok()?;
@@ -186,32 +321,45 @@ impl SessionCache {
         if len > MAX_ENCODED_BYTES {
             return None;
         }
-        let digest = digest_file(&mut file).ok()?;
-        if let Some(entry) = &self.entry
+        let pre_digest = if let Some(entry) = &self.entry
             && entry.root == root
             && entry.path == path
-            && entry.digest == digest
         {
-            return Some(Arc::clone(&entry.snapshot));
-        }
+            let digest = file_sha256(&mut file).ok()?;
+            if entry.digest == digest {
+                if expected_revision.is_some_and(|exp| entry.fnv_revision != exp) {
+                    *cache_hit_revision_mismatch = true;
+                    return None;
+                }
+                return Some(Arc::clone(&entry.snapshot));
+            }
+            Some(digest)
+        } else {
+            None
+        };
         // Do not retain an old publication while decoding its replacement.
         self.entry = None;
         file.seek(SeekFrom::Start(0)).ok()?;
-        let data =
-            decode_snapshot_reader(BufReader::new(&mut file), len, INITIAL_DECODE_SCRATCH).ok()?;
+        let mut hashing = HashingReader::new(BufReader::new(&mut file));
+        let data = decode_snapshot_reader(&mut hashing, len, INITIAL_DECODE_SCRATCH).ok()?;
+        hashing.drain_to_eof().ok()?;
+        let (decoded_digest, fnv_revision) = hashing.finish();
         if data.0.is_empty() || data.0.len().saturating_add(data.1.len()) > MAX_RECORDS {
             return None;
         }
-        // Atomic publishers leave this handle stable. Also reject in-place
-        // rewrites during decoding rather than retaining mixed evidence.
-        if digest_file(&mut file).ok()? != digest {
+        // Reject in-place rewrites during decode or stale expected revisions.
+        if pre_digest.is_some_and(|d| d != decoded_digest) {
+            return None;
+        }
+        if expected_revision.is_some_and(|exp| fnv_revision != exp) {
             return None;
         }
         let snapshot = Arc::new(SharedSnapshot::new(data));
         self.entry = Some(Entry {
             root,
             path,
-            digest,
+            digest: decoded_digest,
+            fnv_revision,
             snapshot: Arc::clone(&snapshot),
         });
         Some(snapshot)
@@ -390,5 +538,38 @@ mod tests {
         CACHE.with(|cache| assert!(cache.borrow().is_some()));
         set_session_cache_enabled(false);
         assert!(try_read_session(a.path()).is_none());
+    }
+
+    #[test]
+    fn session_cache_verifies_expected_revision_without_evicting_on_mismatch() {
+        let root = root();
+        let path = publish(root.path(), "alpha");
+        let bytes = std::fs::read(&path).unwrap();
+        let expected_rev = crate::snapshot::revision_for_bytes(&bytes);
+
+        let mut cache = SessionCache::default();
+        assert!(
+            cache
+                .load_file_for_revision(root.path(), &path, Some("0000000000000000"))
+                .is_none(),
+            "cold load must reject mismatched revision without caching"
+        );
+        assert!(cache.entry.is_none());
+
+        let loaded = cache
+            .load_file_for_revision(root.path(), &path, Some(&expected_rev))
+            .expect("matching revision must decode and cache in single pass");
+        assert_eq!(cache.entry.as_ref().unwrap().fnv_revision, expected_rev);
+
+        // Warm hit with wrong expected revision returns None but preserves the valid cached entry.
+        assert!(
+            cache
+                .load_file_for_revision(root.path(), &path, Some("ffffffffffffffff"))
+                .is_none()
+        );
+        let hit = cache
+            .load_file_for_revision(root.path(), &path, Some(&expected_rev))
+            .expect("cached entry should survive revision mismatch rejection");
+        assert!(Arc::ptr_eq(&loaded, &hit));
     }
 }

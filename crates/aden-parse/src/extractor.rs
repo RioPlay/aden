@@ -7,7 +7,119 @@
 //! and `aden parse_directory` can remain language-agnostic.
 
 use aden_core::{Document, Result};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+struct ParseSessionCache {
+    verified_at: String,
+    dir_canonical: RwLock<HashMap<PathBuf, PathBuf>>,
+    project_by_dir: RwLock<HashMap<PathBuf, (String, PathBuf)>>,
+    rust_crate_by_dir: RwLock<HashMap<PathBuf, (String, PathBuf)>>,
+}
+
+struct ActiveParseCache {
+    depth: usize,
+    cache: Arc<ParseSessionCache>,
+}
+
+static ACTIVE_PARSE_CACHE: RwLock<Option<ActiveParseCache>> = RwLock::new(None);
+
+/// Scoped cache for batch parse passes (`aden gen`): shares directory canonicalization,
+/// manifest walks, and verification timestamps across parallel worker threads, and frees
+/// all retained paths when the guard drops.
+#[must_use]
+pub struct ParseCacheGuard(());
+
+impl Drop for ParseCacheGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_PARSE_CACHE.write()
+            && let Some(active) = guard.as_mut()
+        {
+            if active.depth <= 1 {
+                *guard = None;
+            } else {
+                active.depth -= 1;
+            }
+        }
+    }
+}
+
+/// Enable the process-scoped parse session cache until the returned guard drops.
+pub fn enter_parse_cache() -> ParseCacheGuard {
+    let mut guard = ACTIVE_PARSE_CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(active) => {
+            active.depth += 1;
+        }
+        None => {
+            *guard = Some(ActiveParseCache {
+                depth: 1,
+                cache: Arc::new(ParseSessionCache {
+                    verified_at: aden_core::rfc3339_now(),
+                    dir_canonical: RwLock::new(HashMap::new()),
+                    project_by_dir: RwLock::new(HashMap::new()),
+                    rust_crate_by_dir: RwLock::new(HashMap::new()),
+                }),
+            });
+        }
+    }
+    ParseCacheGuard(())
+}
+
+fn active_parse_cache() -> Option<Arc<ParseSessionCache>> {
+    ACTIVE_PARSE_CACHE
+        .read()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|active| Arc::clone(&active.cache)))
+}
+
+pub(crate) fn cached_verified_at() -> String {
+    if let Some(cache) = active_parse_cache() {
+        return cache.verified_at.clone();
+    }
+    aden_core::rfc3339_now()
+}
+
+pub(crate) fn cached_canonical_dir(dir: &Path) -> PathBuf {
+    if let Some(cache) = active_parse_cache() {
+        if let Ok(map) = cache.dir_canonical.read()
+            && let Some(canon) = map.get(dir)
+        {
+            return canon.clone();
+        }
+        let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Ok(mut map) = cache.dir_canonical.write() {
+            return map.entry(dir.to_path_buf()).or_insert(canon).clone();
+        }
+        return canon;
+    }
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+pub(crate) fn cached_rust_crate_for_dir(
+    path: &Path,
+    compute: impl FnOnce() -> (String, PathBuf),
+) -> (String, PathBuf) {
+    let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return compute();
+    };
+    let Some(cache) = active_parse_cache() else {
+        return compute();
+    };
+    if let Ok(map) = cache.rust_crate_by_dir.read()
+        && let Some(hit) = map.get(dir)
+    {
+        return hit.clone();
+    }
+    let val = compute();
+    if let Ok(mut map) = cache.rust_crate_by_dir.write() {
+        return map.entry(dir.to_path_buf()).or_insert(val).clone();
+    }
+    val
+}
 
 /// A language-specific extraction engine.
 ///
@@ -75,28 +187,18 @@ fn is_manifest_root(p: &Path) -> bool {
 /// compute project-root-relative file paths, eliminating basename collisions
 /// between files like `src/commands/heal.rs` and `src/util/heal.rs`.
 pub(crate) fn infer_project_root(path: &Path) -> std::path::PathBuf {
-    // Manifest walk — same predicate as infer_project_name.
-    if let Some(root) = path.ancestors().find(|p| is_manifest_root(p)) {
-        // Canonicalize when the manifest sits at `.` (relative-path edge case).
-        return std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    infer_project_name_and_root(path).1
+}
+
+fn format_rel_components(rel: &Path) -> String {
+    let mut s = String::new();
+    for (i, c) in rel.components().enumerate() {
+        if i > 0 {
+            s.push('/');
+        }
+        s.push_str(&c.as_os_str().to_string_lossy());
     }
-    // VCS root, manifest-less: the top-level directory under the git root is
-    // the "project" (e.g. `mm/` or `src/`). The project root IS that directory.
-    if let Some(repo) = path.ancestors().find(|p| p.join(".git").exists())
-        && let Ok(rel) = path.strip_prefix(repo)
-        && rel.components().count() > 1
-        && let Some(std::path::Component::Normal(top)) = rel.components().next()
-    {
-        let root = repo.join(top);
-        return std::fs::canonicalize(&root).unwrap_or(root);
-    }
-    // File directly at repo root — fall through to parent.
-    // Tarball / no-VCS fallback: the file's own parent directory.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(path);
-    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+    s
 }
 
 /// Compute the project-root-relative path of `file` using forward slashes.
@@ -112,17 +214,25 @@ pub(crate) fn infer_project_root(path: &Path) -> std::path::PathBuf {
 /// different canonicalization), returns the bare filename as before so existing
 /// single-file fixture anchors remain stable.
 pub(crate) fn project_relative_file(file: &Path, root: &Path) -> String {
-    // Try to strip the root prefix.  Canonicalize both sides so symlinks and
-    // `.` components don't prevent the match.
+    let canon_root = cached_canonical_dir(root);
+    if active_parse_cache().is_some()
+        && let (Some(parent), Some(fname)) = (
+            file.parent().filter(|p| !p.as_os_str().is_empty()),
+            file.file_name().filter(|n| *n != "." && *n != ".."),
+        )
+    {
+        let canon_file = cached_canonical_dir(parent).join(fname);
+        if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
+            let s = format_rel_components(rel);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    // Canonicalize both sides so symlinks and `.` components resolve cleanly.
     let canon_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
-        // Convert to forward-slash string.
-        let s = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let s = format_rel_components(rel);
         if !s.is_empty() {
             return s;
         }
@@ -134,41 +244,68 @@ pub(crate) fn project_relative_file(file: &Path, root: &Path) -> String {
         .into_owned()
 }
 
-/// Infer the owning project name for `path` by walking up to the nearest
-/// language manifest. Shared by every shallow extractor so a file's anchor is
-/// identical no matter which one parses it.
-///
-/// Critically, this resolves the project name consistently whether `path` is
-/// absolute or relative: when the manifest sits at the current directory, the
-/// matched ancestor is `"."`/`""` and `Path::file_name()` is `None`, so we
-/// canonicalize to recover the real directory name. Without this, `gen`
-/// (absolute paths) and the heal scanner (relative paths) produced divergent
-/// `aden://module/{project}/…` anchors for the same file (`aden` vs `unknown`),
-/// double-flagging every such symbol as MissingContract *and* OrphanAnchor.
-///
-/// Delegates to `infer_project_root` for consistent logic.
-pub(crate) fn infer_project_name(path: &Path) -> String {
-    // Manifest walk.
-    if let Some(root) = path.ancestors().find(|p| is_manifest_root(p))
-        && let Some(name) = dir_name(root)
+/// Combined manifest/VCS project inference returning `(project_name, project_root)`
+/// in a single ancestor walk and directory cache lookup.
+pub(crate) fn infer_project_name_and_root(path: &Path) -> (String, std::path::PathBuf) {
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(cache) = active_parse_cache()
     {
-        return name;
+        if let Ok(map) = cache.project_by_dir.read()
+            && let Some(hit) = map.get(dir)
+        {
+            return hit.clone();
+        }
+        let val = infer_project_name_and_root_uncached(path);
+        if let Ok(mut map) = cache.project_by_dir.write() {
+            return map.entry(dir.to_path_buf()).or_insert(val).clone();
+        }
+        return val;
     }
-    // Manifest-less fallback (C, Makefile-built trees like the Linux kernel):
-    // the top-level directory under the VCS root is the subsystem the file
-    // belongs to (`mm/page_alloc.c` → `mm`, `net/core/sock.c` → `net`).
-    // Without this, EVERY anchor in such a tree collapses into one
-    // `aden://module/unknown/…` group and community labels become useless at
-    // scale. Files directly at the root fall through to the parent-dir name.
+    infer_project_name_and_root_uncached(path)
+}
+
+fn infer_project_name_and_root_uncached(path: &Path) -> (String, std::path::PathBuf) {
+    // Manifest walk.
+    if let Some(root) = path.ancestors().find(|p| is_manifest_root(p)) {
+        let canon_root = cached_canonical_dir(root);
+        let name = dir_name(root).unwrap_or_else(|| vcs_or_parent_name(path));
+        return (name, canon_root);
+    }
+    // VCS root, manifest-less: the top-level directory under the git root is
+    // the "project" (e.g. `mm/` or `src/`). The project root IS that directory.
     if let Some(repo) = path.ancestors().find(|p| p.join(".git").exists())
         && let Ok(rel) = path.strip_prefix(repo)
         && rel.components().count() > 1
         && let Some(std::path::Component::Normal(top)) = rel.components().next()
     {
-        return top.to_string_lossy().to_string();
+        let root = repo.join(top);
+        return (
+            top.to_string_lossy().into_owned(),
+            cached_canonical_dir(&root),
+        );
     }
-    // No VCS root either (e.g. a tarball checkout): the file's own directory
-    // is still a more honest group than a global "unknown" bucket.
+    // Tarball / no-VCS fallback: the file's own parent directory.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(path);
+    let name = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(dir_name)
+        .filter(|n| n != "." && n != "..")
+        .unwrap_or_else(|| "unknown".to_string());
+    (name, cached_canonical_dir(parent))
+}
+
+fn vcs_or_parent_name(path: &Path) -> String {
+    if let Some(repo) = path.ancestors().find(|p| p.join(".git").exists())
+        && let Ok(rel) = path.strip_prefix(repo)
+        && rel.components().count() > 1
+        && let Some(std::path::Component::Normal(top)) = rel.components().next()
+    {
+        return top.to_string_lossy().into_owned();
+    }
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .and_then(dir_name)
@@ -176,13 +313,20 @@ pub(crate) fn infer_project_name(path: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Infer the owning project name for `path` by walking up to the nearest
+/// language manifest. Shared by every shallow extractor so a file's anchor is
+/// identical no matter which one parses it.
+pub(crate) fn infer_project_name(path: &Path) -> String {
+    infer_project_name_and_root(path).0
+}
+
 fn dir_name(p: &Path) -> Option<String> {
     if let Some(name) = p.file_name() {
         return Some(name.to_string_lossy().to_string());
     }
-    std::fs::canonicalize(p)
-        .ok()
-        .and_then(|abs| abs.file_name().map(|n| n.to_string_lossy().to_string()))
+    cached_canonical_dir(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
 }
 
 /// Span for a node that owns its ENTIRE file — a plain-text doc, a CSV table, or
@@ -222,20 +366,24 @@ pub(crate) fn build_code_attributes(
         source.to_string()
     };
     metadata_counts::record_hash(hash_source.len());
+    let verified_at = cached_verified_at();
+    let sf = source_file.map(|p| p.to_string_lossy().into_owned());
     build_code_attributes_hashed(
         &aden_core::hash_source(&hash_source),
+        &verified_at,
         node_type,
-        source_file,
+        sf.as_deref(),
         span,
     )
 }
 
-/// Metadata for one complete parser input. Reuse its hash across symbols rather
-/// than reopening and hashing the physical file for every method or function.
-/// The hash describes the same bytes as the AST, even for an unsaved buffer.
+/// Metadata for one complete parser input. Reuse its hash, verification timestamp,
+/// and formatted path across symbols rather than reopening/hashing/allocating per symbol.
 pub(crate) struct CodeSource<'a> {
     pub path: &'a Path,
     hash: String,
+    verified_at: String,
+    source_file: String,
 }
 
 impl<'a> CodeSource<'a> {
@@ -245,6 +393,8 @@ impl<'a> CodeSource<'a> {
         Self {
             path,
             hash: aden_core::hash_source(source),
+            verified_at: cached_verified_at(),
+            source_file: path.to_string_lossy().into_owned(),
         }
     }
 
@@ -252,7 +402,13 @@ impl<'a> CodeSource<'a> {
         &self,
         node_type: &str,
     ) -> std::collections::HashMap<String, String> {
-        build_code_attributes_hashed(&self.hash, node_type, Some(self.path), None)
+        build_code_attributes_hashed(
+            &self.hash,
+            &self.verified_at,
+            node_type,
+            Some(&self.source_file),
+            None,
+        )
     }
 
     pub fn attributes(
@@ -260,25 +416,29 @@ impl<'a> CodeSource<'a> {
         node_type: &str,
         span: &aden_core::SourceSpan,
     ) -> std::collections::HashMap<String, String> {
-        build_code_attributes_hashed(&self.hash, node_type, Some(self.path), Some(span))
+        build_code_attributes_hashed(
+            &self.hash,
+            &self.verified_at,
+            node_type,
+            Some(&self.source_file),
+            Some(span),
+        )
     }
 }
 
 fn build_code_attributes_hashed(
     source_hash: &str,
+    verified_at: &str,
     node_type: &str,
-    source_file: Option<&Path>,
+    source_file: Option<&str>,
     span: Option<&aden_core::SourceSpan>,
 ) -> std::collections::HashMap<String, String> {
-    let mut attrs = std::collections::HashMap::new();
+    let mut attrs = std::collections::HashMap::with_capacity(if span.is_some() { 9 } else { 4 });
     attrs.insert("source_hash".to_string(), source_hash.to_string());
-    attrs.insert("last-verified".to_string(), aden_core::rfc3339_now());
+    attrs.insert("last-verified".to_string(), verified_at.to_string());
     attrs.insert("node-type".to_string(), node_type.to_string());
-    if let Some(path) = source_file {
-        attrs.insert(
-            "source_file".to_string(),
-            path.to_string_lossy().to_string(),
-        );
+    if let Some(sf) = source_file {
+        attrs.insert("source_file".to_string(), sf.to_string());
     }
     if let Some(s) = span {
         attrs.insert("start_line".to_string(), s.start_line.to_string());
@@ -760,12 +920,23 @@ pub(crate) fn collect_backtick_mentions(line: &str, idx: usize, out: &mut Vec<(u
 ///
 /// `"superseded" + "by"` is checked first so the passive form wins when a line
 /// somehow carries both phrasings (the rarer, more specific pattern).
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 pub(crate) fn supersede_direction(line: &str) -> Option<&'static str> {
-    let l = line.to_lowercase();
-    if !l.contains("supersed") {
+    let bytes = line.as_bytes();
+    if !contains_ascii_icase(bytes, b"supersed") {
         return None;
     }
-    if l.contains("superseded") && l.contains("by") {
+    if contains_ascii_icase(bytes, b"superseded") && contains_ascii_icase(bytes, b"by") {
         Some("by")
     } else {
         Some("of")

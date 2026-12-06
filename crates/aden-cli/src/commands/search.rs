@@ -91,211 +91,235 @@ pub fn cmd_search(opts: SearchOptions<'_>) -> Result<(), Box<dyn std::error::Err
         return Err("search requires a directory path".into());
     }
     let _stale_hint = super::StaleHintGuard::new(path, json);
-    super::ensure_fresh(path);
 
     if cursor.is_some() && !json {
         return Err("search --cursor requires structured JSON output".into());
     }
     let scope_hash = search_scope_hash(query, doc_type, include_semantics);
-    let decoded_cursor = cursor.map(decode_search_cursor).transpose();
-    let effective_offset = decoded_cursor
-        .as_ref()
-        .ok()
-        .and_then(|decoded| decoded.as_ref().map(|(_, _, offset)| *offset))
-        .unwrap_or(offset);
 
-    // Load config to check for private patterns (ADRs, retros, etc.)
-    let config = AdenConfig::load(path);
+    let machine_body = super::generate::run_with_optimistic_freshness(
+        path,
+        super::generate::FreshPolicy::Explore,
+        json,
+        || -> Result<_, Box<dyn std::error::Error>> {
+            let decoded_cursor = cursor.map(decode_search_cursor).transpose();
+            let effective_offset = decoded_cursor
+                .as_ref()
+                .ok()
+                .and_then(|decoded| decoded.as_ref().map(|(_, _, offset)| *offset))
+                .unwrap_or(offset);
 
-    let index = load_or_build_index(path)?;
-    let mut results = query_index_with_navigation(&index, query, path);
+            // Load config to check for private patterns (ADRs, retros, etc.)
+            let config = AdenConfig::load(path);
 
-    // Filter out private anchors (ADRs, retros, kickoffs, etc.) in public mode
-    let is_public = matches!(config.profile.mode, aden_core::ProfileMode::Public);
-    if is_public {
-        results.retain(|r| !config.is_private_anchor(&r.anchor));
-    }
+            let index = load_or_build_index(path)?;
+            let mut results = query_index_with_navigation(&index, query, path);
 
-    // Filter by document type if specified. The doc-type lives in the anchor
-    // URI scheme (code symbols are `aden://module/…`) or the document's filename
-    // segment for docs (`…/adr-001.adoc`, `…/plan-phase2.adoc`, `…/use-cases.adoc`,
-    // `…/agent.md`), plus legacy short-form anchors (`mod-`, `adr-`, …). A bare
-    // `starts_with("mod-")` matched only the 25 legacy anchors and dropped all
-    // 1000+ real `aden://module/…` symbols, so the most common filter returned
-    // zero. Match against the real anchor shapes instead.
-    if let Some(dt) = doc_type {
-        let dtl = dt.to_lowercase();
-        if !matches!(
-            dtl.as_str(),
-            "module" | "mod" | "adr" | "plan" | "use-case" | "usecase" | "agent"
-        ) {
-            eprintln!(
-                "Warning: Unknown doc type '{}'. Valid: module, adr, plan, use-case, agent",
-                dt
-            );
-            return Err(format!(
-                "Invalid --type '{}'. Use: module, adr, plan, use-case, agent",
-                dt
-            )
-            .into());
-        }
-        results.retain(|r| anchor_matches_doc_type(&r.anchor, &dtl));
-    }
+            // Filter out private anchors (ADRs, retros, kickoffs, etc.) in public mode
+            let is_public = matches!(config.profile.mode, aden_core::ProfileMode::Public);
+            if is_public {
+                results.retain(|r| !config.is_private_anchor(&r.anchor));
+            }
 
-    // If --semantics, also search the graph for semantic relationships
-    let mut semantic_results: Vec<(String, String)> = Vec::new();
-    if include_semantics && let Ok(graph) = aden_graph::cache::build_from_directory_cached(path) {
-        let query_lower = query.to_lowercase();
-        for edge_idx in graph.graph.edge_indices() {
-            let (src, tgt) = graph.graph.edge_endpoints(edge_idx).expect("valid edge");
-            let edge_type = &graph.graph[edge_idx];
-            let semantic_types = [
-                aden_core::EdgeType::IsA,
-                aden_core::EdgeType::PartOf,
-                aden_core::EdgeType::RelatesTo,
-                aden_core::EdgeType::SimilarTo,
-                aden_core::EdgeType::Causes,
-                aden_core::EdgeType::Implies,
-                aden_core::EdgeType::SynonymOf,
-                aden_core::EdgeType::AntonymOf,
-                aden_core::EdgeType::AssociatedWith,
-                aden_core::EdgeType::PrerequisiteFor,
-                aden_core::EdgeType::Explains,
-                aden_core::EdgeType::IsEquivalentTo,
-            ];
-            if semantic_types.contains(&edge_type.edge_type) {
-                let src_anchor = graph.graph[src].doc.anchor.to_lowercase();
-                let tgt_anchor = graph.graph[tgt].doc.anchor.to_lowercase();
-                if src_anchor.contains(&query_lower) || tgt_anchor.contains(&query_lower) {
-                    semantic_results.push((
-                        graph.graph[tgt].doc.anchor.clone(),
-                        format!("{:?} via {:?}", edge_type, graph.graph[src].doc.anchor),
-                    ));
+            // Filter by document type if specified. The doc-type lives in the anchor
+            // URI scheme (code symbols are `aden://module/…`) or the document's filename
+            // segment for docs (`…/adr-001.adoc`, `…/plan-phase2.adoc`, `…/use-cases.adoc`,
+            // `…/agent.md`), plus legacy short-form anchors (`mod-`, `adr-`, …). A bare
+            // `starts_with("mod-")` matched only the 25 legacy anchors and dropped all
+            // 1000+ real `aden://module/…` symbols, so the most common filter returned
+            // zero. Match against the real anchor shapes instead.
+            if let Some(dt) = doc_type {
+                let dtl = dt.to_lowercase();
+                if !matches!(
+                    dtl.as_str(),
+                    "module" | "mod" | "adr" | "plan" | "use-case" | "usecase" | "agent"
+                ) {
+                    eprintln!(
+                        "Warning: Unknown doc type '{}'. Valid: module, adr, plan, use-case, agent",
+                        dt
+                    );
+                    return Err(format!(
+                        "Invalid --type '{}'. Use: module, adr, plan, use-case, agent",
+                        dt
+                    )
+                    .into());
+                }
+                results.retain(|r| anchor_matches_doc_type(&r.anchor, &dtl));
+            }
+
+            // If --semantics, also search the graph for semantic relationships
+            let mut semantic_results: Vec<(String, String)> = Vec::new();
+            if include_semantics
+                && let Ok(graph) = aden_graph::cache::build_from_directory_cached(path)
+            {
+                let query_lower = query.to_lowercase();
+                for edge_idx in graph.graph.edge_indices() {
+                    let (src, tgt) = graph.graph.edge_endpoints(edge_idx).expect("valid edge");
+                    let edge_type = &graph.graph[edge_idx];
+                    let semantic_types = [
+                        aden_core::EdgeType::IsA,
+                        aden_core::EdgeType::PartOf,
+                        aden_core::EdgeType::RelatesTo,
+                        aden_core::EdgeType::SimilarTo,
+                        aden_core::EdgeType::Causes,
+                        aden_core::EdgeType::Implies,
+                        aden_core::EdgeType::SynonymOf,
+                        aden_core::EdgeType::AntonymOf,
+                        aden_core::EdgeType::AssociatedWith,
+                        aden_core::EdgeType::PrerequisiteFor,
+                        aden_core::EdgeType::Explains,
+                        aden_core::EdgeType::IsEquivalentTo,
+                    ];
+                    if semantic_types.contains(&edge_type.edge_type) {
+                        let src_anchor = graph.graph[src].doc.anchor.to_lowercase();
+                        let tgt_anchor = graph.graph[tgt].doc.anchor.to_lowercase();
+                        if src_anchor.contains(&query_lower) || tgt_anchor.contains(&query_lower) {
+                            semantic_results.push((
+                                graph.graph[tgt].doc.anchor.clone(),
+                                format!("{:?} via {:?}", edge_type, graph.graph[src].doc.anchor),
+                            ));
+                        }
+                    }
                 }
             }
-        }
-    }
 
-    // Machine-readable envelope for agents: explicit counts + pagination so the
-    // caller never has to parse the human table or guess whether more exists.
-    if json {
-        let total = results.len();
-        let page: Vec<_> = results.iter().skip(effective_offset).take(limit).collect();
-        let mut env = super::augment_read_json(
-            path,
-            serde_json::json!({
-                "total": total,
-                "returned": page.len(),
-                "offset": effective_offset,
-                "truncated": effective_offset + page.len() < total,
-                "results": page.iter().map(|r| serde_json::json!({
-                    "anchor": r.anchor,
-                    "score": r.score,
-                    "snippet": r.snippet,
-                })).collect::<Vec<_>>(),
-                "semantic": semantic_results.iter().map(|(anchor, rel)| serde_json::json!({
-                    "anchor": anchor,
-                    "relationship": rel,
-                })).collect::<Vec<_>>(),
-            }),
-        );
-        let revision = env["context_receipt"]["graph_revision"].as_str();
-        let cursor_error = match decoded_cursor {
-            Err(message) => Some(("cursor_invalid", message.to_string())),
-            Ok(Some((expected_revision, expected_scope, _)))
-                if Some(expected_revision) != revision || expected_scope != scope_hash =>
-            {
-                Some((
-                    "cursor_stale",
-                    "search cursor does not match this graph revision or query".to_string(),
-                ))
+            // Machine-readable envelope for agents: explicit counts + pagination so the
+            // caller never has to parse the human table or guess whether more exists.
+            if json {
+                let total = results.len();
+                let page: Vec<_> = results.iter().skip(effective_offset).take(limit).collect();
+                let obs = super::generate::observe_read_freshness(path);
+                let mut env = super::generate::augment_read_json_observed(
+                    serde_json::json!({
+                        "total": total,
+                        "returned": page.len(),
+                        "offset": effective_offset,
+                        "truncated": effective_offset + page.len() < total,
+                        "results": page.iter().map(|r| {
+                            let snippet = if r.snippet.is_empty() {
+                                index.snippet_for(&r.anchor, query)
+                            } else {
+                                r.snippet.clone()
+                            };
+                            serde_json::json!({
+                                "anchor": r.anchor,
+                                "score": r.score,
+                                "snippet": snippet,
+                            })
+                        }).collect::<Vec<_>>(),
+                        "semantic": semantic_results.iter().map(|(anchor, rel)| serde_json::json!({
+                            "anchor": anchor,
+                            "relationship": rel,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    &obs,
+                );
+                let revision = env["context_receipt"]["graph_revision"].as_str();
+                let cursor_error = match decoded_cursor {
+                    Err(message) => Some(("cursor_invalid", message.to_string())),
+                    Ok(Some((expected_revision, expected_scope, _)))
+                        if Some(expected_revision) != revision || expected_scope != scope_hash =>
+                    {
+                        Some((
+                            "cursor_stale",
+                            "search cursor does not match this graph revision or query".to_string(),
+                        ))
+                    }
+                    Ok(_) => None,
+                };
+                if let Some((code, message)) = cursor_error {
+                    let restart = super::next_actions::search_results_page(
+                        query,
+                        path,
+                        limit,
+                        None,
+                        doc_type,
+                        include_semantics,
+                        "Restart this search from the current graph revision",
+                    );
+                    let error = serde_json::json!({
+                        "schema_version": 1,
+                        "error": {
+                            "code": code,
+                            "message": message,
+                            "recovery": "restart from offset 0 using the current graph revision",
+                        },
+                        "next_actions": restart.into_iter().collect::<Vec<_>>(),
+                        "context_receipt": env["context_receipt"].clone(),
+                        "freshness": env["freshness"].clone(),
+                        "index_stale": env["index_stale"].clone(),
+                    });
+                    return Ok((Some(serde_json::to_string(&error)?), Some(obs)));
+                }
+
+                if effective_offset + page.len() < total
+                    && let Some(revision) = revision
+                {
+                    let next_cursor = encode_search_cursor(
+                        revision,
+                        scope_hash,
+                        effective_offset.saturating_add(page.len()),
+                    );
+                    let action = super::next_actions::search_results_page(
+                        query,
+                        path,
+                        limit,
+                        Some(&next_cursor),
+                        doc_type,
+                        include_semantics,
+                        "Continue this search on the same graph revision",
+                    );
+                    env["next_cursor"] = next_cursor.into();
+                    env["next_actions"] = serde_json::json!(action.into_iter().collect::<Vec<_>>());
+                }
+                return Ok((Some(serde_json::to_string(&env)?), Some(obs)));
             }
-            Ok(_) => None,
-        };
-        if let Some((code, message)) = cursor_error {
-            let restart = super::next_actions::search_results_page(
-                query,
-                path,
-                limit,
-                None,
-                doc_type,
-                include_semantics,
-                "Restart this search from the current graph revision",
+
+            if results.is_empty() && semantic_results.is_empty() {
+                println!("No results for '{}'", query);
+                return Ok((None, None));
+            }
+
+            let total = results.len();
+            let limited: Vec<_> = results.into_iter().skip(offset).take(limit).collect();
+
+            println!(
+                "Showing {}/{} results (offset={})",
+                limited.len(),
+                total,
+                offset
             );
-            let error = serde_json::json!({
-                "schema_version": 1,
-                "error": {
-                    "code": code,
-                    "message": message,
-                    "recovery": "restart from offset 0 using the current graph revision",
-                },
-                "next_actions": restart.into_iter().collect::<Vec<_>>(),
-                "context_receipt": env["context_receipt"].clone(),
-                "freshness": env["freshness"].clone(),
-                "index_stale": env["index_stale"].clone(),
-            });
-            crate::read_worker::emit_machine_body(serde_json::to_string(&error)?);
-            return Ok(());
-        }
+            println!("| Anchor | Score | Snippet |");
+            println!("|=== |");
+            for r in &limited {
+                let snippet = if r.snippet.is_empty() {
+                    std::borrow::Cow::Owned(index.snippet_for(&r.anchor, query))
+                } else {
+                    std::borrow::Cow::Borrowed(r.snippet.as_str())
+                };
+                println!(
+                    "| {} | {} | {} |",
+                    r.anchor,
+                    fmt_score(r.score),
+                    display_snippet(&snippet)
+                );
+            }
 
-        if effective_offset + page.len() < total
-            && let Some(revision) = revision
-        {
-            let next_cursor = encode_search_cursor(
-                revision,
-                scope_hash,
-                effective_offset.saturating_add(page.len()),
-            );
-            let action = super::next_actions::search_results_page(
-                query,
-                path,
-                limit,
-                Some(&next_cursor),
-                doc_type,
-                include_semantics,
-                "Continue this search on the same graph revision",
-            );
-            env["next_cursor"] = next_cursor.into();
-            env["next_actions"] = serde_json::json!(action.into_iter().collect::<Vec<_>>());
-        }
-        crate::read_worker::emit_machine_body(serde_json::to_string(&env)?);
-        return Ok(());
-    }
-
-    if results.is_empty() && semantic_results.is_empty() {
-        println!("No results for '{}'", query);
-        return Ok(());
-    }
-
-    let total = results.len();
-    let limited: Vec<_> = results.into_iter().skip(offset).take(limit).collect();
-
-    println!(
-        "Showing {}/{} results (offset={})",
-        limited.len(),
-        total,
-        offset
-    );
-    println!("| Anchor | Score | Snippet |");
-    println!("|=== |");
-    for r in &limited {
-        println!(
-            "| {} | {} | {} |",
-            r.anchor,
-            fmt_score(r.score),
-            display_snippet(&r.snippet)
-        );
-    }
-
-    // Print semantic results if any
-    if !semantic_results.is_empty() {
-        println!();
-        println!("Semantic relationships (--semantics):");
-        println!("| Anchor | Relationship |");
-        println!("|=== |");
-        for (anchor, rel) in &semantic_results {
-            println!("| {} | {} |", anchor, rel);
-        }
+            // Print semantic results if any
+            if !semantic_results.is_empty() {
+                println!();
+                println!("Semantic relationships (--semantics):");
+                println!("| Anchor | Relationship |");
+                println!("|=== |");
+                for (anchor, rel) in &semantic_results {
+                    println!("| {} | {} |", anchor, rel);
+                }
+            }
+            Ok((None, None))
+        },
+    )?;
+    if let Some(body) = machine_body {
+        crate::read_worker::emit_machine_body(body);
     }
     Ok(())
 }
@@ -481,7 +505,11 @@ pub fn cmd_list(
 /// materializing documents and edges. Without a readable, populated graph this
 /// falls back to the cached build (which parses sources), as `list` always did.
 fn stored_anchors(path: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let reader = aden_graph::cache::GraphReadSession::open_snapshot_first(path);
+    let expected_revision = crate::indexer::fresh::published_revision(path);
+    let reader = aden_graph::cache::GraphReadSession::open_selective_or_snapshot(
+        path,
+        expected_revision.as_deref(),
+    );
     if let Ok(anchors) = reader.anchors()
         && !anchors.is_empty()
     {

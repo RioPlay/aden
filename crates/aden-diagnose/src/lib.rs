@@ -1009,11 +1009,14 @@ fn scan_god_hubs(
         let Some((src, tgt)) = code_graph.graph.edge_endpoints(edge_idx) else {
             continue;
         };
-        if synthetic_mod_edge(
-            code_graph.graph[edge_idx].edge_type,
-            code_graph.graph[src].anchor(),
-            code_graph.graph[tgt].anchor(),
-        ) {
+        let edge_type = code_graph.graph[edge_idx].edge_type;
+        if !is_code_dependency_edge(edge_type)
+            || synthetic_mod_edge(
+                edge_type,
+                code_graph.graph[src].anchor(),
+                code_graph.graph[tgt].anchor(),
+            )
+        {
             continue;
         }
         if let Some(ends) = degree.get_mut(&src) {
@@ -1235,6 +1238,24 @@ fn ends_with_prose_doc(path: &str) -> bool {
 fn synthetic_mod_edge(edge_type: EdgeType, src_anchor: &str, tgt_anchor: &str) -> bool {
     matches!(edge_type, EdgeType::Contains | EdgeType::PartOf)
         && (src_anchor.starts_with("mod-") || tgt_anchor.starts_with("mod-"))
+}
+
+fn is_code_dependency_edge(edge_type: EdgeType) -> bool {
+    matches!(
+        edge_type,
+        EdgeType::Calls
+            | EdgeType::Uses
+            | EdgeType::UsedBy
+            | EdgeType::Implements
+            | EdgeType::Extends
+            | EdgeType::Imports
+            | EdgeType::Mutates
+            | EdgeType::Requires
+            | EdgeType::Invokes
+            | EdgeType::Constrains
+            | EdgeType::Contains
+            | EdgeType::PartOf
+    )
 }
 
 fn is_skipped_duplicate_path(path: &str) -> bool {
@@ -2290,6 +2311,43 @@ mod tests {
                 .as_deref()
                 .is_none_or(|file| !file.ends_with(".md"))
         }));
+    }
+
+    #[test]
+    fn test_scan_god_hubs_ignores_advisory_and_duplicate_test_edges() {
+        let mut graph = AdenGraph::new();
+        let sym = "aden://module/crates/a/src/lib.rs#small_fn";
+        push_node(&mut graph, sym, Some("crates/a/src/lib.rs"));
+        for i in 0..8 {
+            let other = format!("aden://module/crates/a/src/other_{i}.rs#f{i}");
+            push_node(
+                &mut graph,
+                &other,
+                Some(&format!("crates/a/src/other_{i}.rs")),
+            );
+            link(&mut graph, &other, sym, EdgeType::RelatesTo);
+            link(&mut graph, sym, &other, EdgeType::AssociatedWith);
+            link(&mut graph, &other, sym, EdgeType::Mentions);
+            link(&mut graph, &other, sym, EdgeType::Documents);
+            link(&mut graph, sym, &other, EdgeType::SimilarTo);
+            link(&mut graph, &other, sym, EdgeType::Tests);
+        }
+        link(
+            &mut graph,
+            "aden://module/crates/a/src/other_0.rs#f0",
+            sym,
+            EdgeType::Calls,
+        );
+
+        let rules = DiagnosticRules {
+            god_hub_degree_threshold: 4,
+            ..Default::default()
+        };
+        let issues = scan_god_hubs(&graph, &rules);
+        assert!(
+            issues.is_empty(),
+            "advisory/prose/duplicate-test edges must not trigger god-hub findings; got {issues:?}"
+        );
     }
 
     #[test]

@@ -12,7 +12,10 @@ pub use crate::indexer::fresh::{
 };
 pub use crate::indexer::r#gen::{cmd_gen, cmd_gen_opts, cmd_gen_silent};
 
-pub(crate) use crate::indexer::fresh::{recover_if_incompatible_store, skip_auto_gen_on_read};
+pub(crate) use crate::indexer::fresh::{
+    ReadObservation, augment_read_json_observed, observe_read_freshness,
+    recover_if_incompatible_store, run_with_optimistic_freshness, skip_auto_gen_on_read,
+};
 pub(crate) use crate::indexer::link::doc_anchor_file;
 pub(crate) use crate::indexer::merge::slim_doc_for_store;
 
