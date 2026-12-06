@@ -16,8 +16,7 @@
 //!   • Dynamic method dispatch (`send`, `method_missing`)
 
 use crate::extractor::{
-    CodeSource, LanguageExtractor, infer_project_name, infer_project_root, make_anchor,
-    project_relative_file,
+    CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Parameter, Result};
 use std::path::Path;
@@ -49,22 +48,17 @@ impl LanguageExtractor for RubyResolver {
     fn extract_documents(&self, source: &str, path: &Path) -> Result<Vec<Document>> {
         let language = crate::get_ts_language("ruby")
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
         // Project component for the anchor (shared canonical logic).
-        let proj_name = infer_project_name(path);
+        let (proj_name, project_root) = infer_project_name_and_root(path);
         // Module-namespace prefix used only for qualified_name building inside
         // walk_program. Keeps the lib/-relative module path as symbol context
         // while the anchor's project component stays canonical.
         let module_prefix = infer_ruby_module(path);
         let file_source = &CodeSource::new(source, path);
-        let project_root = infer_project_root(path);
         let file_name_owned = project_relative_file(path, &project_root);
         let file_name = file_name_owned.as_str();
 
@@ -498,102 +492,101 @@ fn emit_ruby_symbol(
     })
 }
 
-const RUBY_SKIP_CALLEES: &[&str] = &[
-    "puts",
-    "print",
-    "p",
-    "pp",
-    "to_s",
-    "to_i",
-    "to_f",
-    "to_sym",
-    "to_a",
-    "to_h",
-    "to_json",
-    "map",
-    "select",
-    "filter",
-    "reject",
-    "find",
-    "detect",
-    "each",
-    "each_with_index",
-    "reduce",
-    "inject",
-    "fold",
-    "collect",
-    "flat_map",
-    "compact",
-    "uniq",
-    "length",
-    "size",
-    "count",
-    "empty?",
-    "blank?",
-    "present?",
-    "gsub",
-    "sub",
-    "split",
-    "join",
-    "strip",
-    "chomp",
-    "downcase",
-    "upcase",
-    "new",
-    "initialize",
-    "allocate",
-    "include?",
-    "include",
-    "extend",
-    "prepend",
-    "freeze",
-    "dup",
-    "clone",
-    "taint",
-    "untaint",
-    "require",
-    "require_relative",
-    "load",
-    "autoload",
-    "attr_reader",
-    "attr_writer",
-    "attr_accessor",
-    "attr",
-    "raise",
-    "fail",
-    "throw",
-    "catch",
-    "loop",
-    "times",
-    "upto",
-    "downto",
-    "step",
-    "open",
-    "read",
-    "write",
-    "close",
-    "flush",
-    "rewind",
-    "send",
-    "__send__",
-    "method_missing",
-    "respond_to?",
-    "is_a?",
-    "kind_of?",
-    "instance_of?",
-    "nil?",
-    "nil",
-    "true",
-    "false",
-    "tap",
-    "then",
-    "yield_self",
-];
-
 fn is_ruby_std_noise(name: &str) -> bool {
-    RUBY_SKIP_CALLEES.contains(&name)
-        || name.starts_with("to_")
-        || name.ends_with("?") && name.len() <= 8
+    name.starts_with("to_")
+        || (name.ends_with("?") && name.len() <= 8)
+        || matches!(
+            name,
+            "puts"
+                | "print"
+                | "p"
+                | "pp"
+                | "to_s"
+                | "to_i"
+                | "to_f"
+                | "to_sym"
+                | "to_a"
+                | "to_h"
+                | "to_json"
+                | "map"
+                | "select"
+                | "filter"
+                | "reject"
+                | "find"
+                | "detect"
+                | "each"
+                | "each_with_index"
+                | "reduce"
+                | "inject"
+                | "fold"
+                | "collect"
+                | "flat_map"
+                | "compact"
+                | "uniq"
+                | "length"
+                | "size"
+                | "count"
+                | "empty?"
+                | "blank?"
+                | "present?"
+                | "gsub"
+                | "sub"
+                | "split"
+                | "join"
+                | "strip"
+                | "chomp"
+                | "downcase"
+                | "upcase"
+                | "new"
+                | "initialize"
+                | "allocate"
+                | "include?"
+                | "include"
+                | "extend"
+                | "prepend"
+                | "freeze"
+                | "dup"
+                | "clone"
+                | "taint"
+                | "untaint"
+                | "require"
+                | "require_relative"
+                | "load"
+                | "autoload"
+                | "attr_reader"
+                | "attr_writer"
+                | "attr_accessor"
+                | "attr"
+                | "raise"
+                | "fail"
+                | "throw"
+                | "catch"
+                | "loop"
+                | "times"
+                | "upto"
+                | "downto"
+                | "step"
+                | "open"
+                | "read"
+                | "write"
+                | "close"
+                | "flush"
+                | "rewind"
+                | "send"
+                | "__send__"
+                | "method_missing"
+                | "respond_to?"
+                | "is_a?"
+                | "kind_of?"
+                | "instance_of?"
+                | "nil?"
+                | "nil"
+                | "true"
+                | "false"
+                | "tap"
+                | "then"
+                | "yield_self"
+        )
 }
 
 fn extract_ruby_call_sites(node: tree_sitter::Node, source: &str) -> Vec<(String, usize)> {

@@ -32,7 +32,7 @@ pub fn try_load(path: &Path) -> Option<AdenGraph<DocumentNode, AdenEdge>> {
 
     if store_path.exists()
         && !store_writer_is_active(&store_path)
-        && let Ok(storage) = Storage::open_existing(store_path.to_str()?)
+        && let Ok(storage) = Storage::open_read_only(store_path.to_str()?)
         && let Ok((docs, edges)) = GraphBridge::load_from_storage(&storage)
         && !docs.is_empty()
     {
@@ -273,7 +273,7 @@ pub fn resolve_anchor_detailed(dir: &Path, anchor: &str) -> AnchorResolution {
     let (store_path, _) = aden_paths::resolve_read_store(dir);
     if !store_writer_is_active(&store_path)
         && let Some(store_path) = store_path.to_str()
-        && let Ok(storage) = Storage::open_existing(store_path)
+        && let Ok(storage) = Storage::open_read_only(store_path)
         && let Some(resolution) = resolve_anchor_with_storage(&storage, anchor)
     {
         return resolution;
@@ -316,7 +316,7 @@ fn resolve_anchor_with_storage(storage: &Storage, anchor: &str) -> Option<Anchor
 }
 
 enum ReadSource {
-    Store(Storage),
+    Store(Box<Storage>),
     Snapshot(snapshot::SnapshotData),
     SharedSnapshot(std::sync::Arc<snapshot::SharedSnapshot>),
     Unavailable(String),
@@ -331,6 +331,7 @@ pub struct GraphReadSession<'a> {
     anchors: OnceCell<Vec<String>>,
     outgoing: OnceCell<HashMap<String, Vec<(String, EdgeType)>>>,
     incoming: OnceCell<HashMap<String, Vec<(String, EdgeType)>>>,
+    snapshot_adj_probes: std::cell::Cell<u8>,
 }
 
 impl<'a> GraphReadSession<'a> {
@@ -339,7 +340,7 @@ impl<'a> GraphReadSession<'a> {
             return Self::with_source(dir, ReadSource::SharedSnapshot(snapshot));
         }
         let source = match Self::open_store(dir) {
-            Ok(storage) => ReadSource::Store(storage),
+            Ok(storage) => ReadSource::Store(Box::new(storage)),
             Err(error) => match snapshot::try_read_fresh(dir) {
                 Some(data) => ReadSource::Snapshot(data),
                 None => ReadSource::Unavailable(error),
@@ -357,7 +358,57 @@ impl<'a> GraphReadSession<'a> {
             ));
         }
         let path = store_path.to_str().ok_or("invalid store path")?;
-        Storage::open_existing(path).map_err(|error| error.to_string())
+        Storage::open_read_only(path).map_err(|error| error.to_string())
+    }
+
+    fn open_store_with_revision(dir: &Path, expected_revision: &str) -> Result<Storage, String> {
+        let (store_path, _) = aden_paths::resolve_read_store(dir);
+        if store_writer_is_active(&store_path) {
+            return Err(format!(
+                "store locked by active writer at {}",
+                aden_core::lock::store_lock_path(&store_path).display()
+            ));
+        }
+        let path = store_path.to_str().ok_or("invalid store path")?;
+        Storage::open_read_only_pinned_revision(path, expected_revision)
+            .map_err(|error| error.to_string())
+    }
+
+    fn open_store_verified_revision(dir: &Path, expected_revision: &str) -> Option<Storage> {
+        if snapshot::session_cache_enabled() {
+            return None;
+        }
+        let (store_path, _) = aden_paths::resolve_read_store(dir);
+        if store_writer_is_active(&store_path) || !Storage::has_current_format_marker(&store_path) {
+            return None;
+        }
+        Self::open_store_with_revision(dir, expected_revision).ok()
+    }
+
+    /// For a project with a published revision, prefer SQLite WAL indexed reads
+    /// when no writer holds the store and SQLite's `graph_revision` matches
+    /// inside a pinned read snapshot, falling back to a verified snapshot
+    /// without accepting mismatched or unversioned stores.
+    pub fn open_for_revision_verified(
+        dir: &'a Path,
+        expected_revision: &str,
+        matches_revision: impl FnOnce(&[u8]) -> bool,
+    ) -> Self {
+        if let Some(snapshot) = snapshot::try_read_session_for_revision(dir, expected_revision) {
+            return Self::with_source(dir, ReadSource::SharedSnapshot(snapshot));
+        }
+        if let Some(storage) = Self::open_store_verified_revision(dir, expected_revision) {
+            return Self::with_source(dir, ReadSource::Store(Box::new(storage)));
+        }
+        let path = aden_paths::graph_snapshot_file(dir);
+        let source = match snapshot::read_small_verified(&path, matches_revision) {
+            Ok(Some(data)) => ReadSource::Snapshot(data),
+            Ok(None) | Err(_) => match Self::open_store_with_revision(dir, expected_revision) {
+                Ok(storage) => ReadSource::Store(Box::new(storage)),
+                Err(error) => ReadSource::Unavailable(error),
+            },
+        };
+        Self::with_source(dir, source)
     }
 
     /// For a project with a published revision, prefer its verified small or
@@ -367,11 +418,45 @@ impl<'a> GraphReadSession<'a> {
         let source = match snapshot::read_small_verified(&path, matches_revision) {
             Ok(Some(data)) => ReadSource::Snapshot(data),
             Ok(None) | Err(_) => match Self::open_store(dir) {
-                Ok(storage) => ReadSource::Store(storage),
+                Ok(storage) => ReadSource::Store(Box::new(storage)),
                 Err(error) => ReadSource::Unavailable(error),
             },
         };
         Self::with_source(dir, source)
+    }
+
+    /// Prefer resident worker snapshot cache in daemon mode; for one-shot CLI
+    /// reads with an expected revision, prefer revision-checked SQLite reads
+    /// and otherwise verify the snapshot rather than serving an unchecked view.
+    pub fn open_selective_or_snapshot(dir: &'a Path, expected_revision: Option<&str>) -> Self {
+        if let Some(exp) = expected_revision {
+            if let Some(snapshot) = snapshot::try_read_session_for_revision(dir, exp) {
+                return Self::with_source(dir, ReadSource::SharedSnapshot(snapshot));
+            }
+            if !snapshot::session_cache_enabled()
+                && let Some(storage) = Self::open_store_verified_revision(dir, exp)
+            {
+                return Self::with_source(dir, ReadSource::Store(Box::new(storage)));
+            }
+            return Self::open_for_revision_verified(dir, exp, |bytes| {
+                snapshot::revision_for_bytes(bytes) == exp
+            });
+        }
+        if let Some(snapshot) = snapshot::try_read_session(dir) {
+            return Self::with_source(dir, ReadSource::SharedSnapshot(snapshot));
+        }
+        if !snapshot::session_cache_enabled() && !aden_paths::graph_snapshot_file(dir).is_file() {
+            let (store_path, _) = aden_paths::resolve_read_store(dir);
+            if !store_writer_is_active(&store_path)
+                && Storage::has_current_format_marker(&store_path)
+                && let Some(path_str) = store_path.to_str()
+                && let Ok(storage) = Storage::open_read_only(path_str)
+                && storage.count_nodes().unwrap_or(0) > 0
+            {
+                return Self::with_source(dir, ReadSource::Store(Box::new(storage)));
+            }
+        }
+        Self::open_snapshot_first(dir)
     }
 
     /// Exhaustive symbol listing is faster from an available snapshot on the
@@ -394,6 +479,7 @@ impl<'a> GraphReadSession<'a> {
             anchors: OnceCell::new(),
             outgoing: OnceCell::new(),
             incoming: OnceCell::new(),
+            snapshot_adj_probes: std::cell::Cell::new(0),
         }
     }
 
@@ -495,11 +581,42 @@ impl<'a> GraphReadSession<'a> {
                 crate::Direction::Outgoing => storage.get_outgoing_edges(anchor),
             }
             .map_err(|error| crate::graph::GraphError::Io(error.to_string())),
-            ReadSource::Snapshot(_) | ReadSource::SharedSnapshot(_) => Ok(self
-                .snapshot_adjacency(direction)
+            ReadSource::SharedSnapshot(snapshot) => Ok(snapshot
+                .adjacency(direction)
                 .get(anchor)
                 .cloned()
                 .unwrap_or_default()),
+            ReadSource::Snapshot((_, edges)) => {
+                let cell = match direction {
+                    crate::Direction::Incoming => &self.incoming,
+                    crate::Direction::Outgoing => &self.outgoing,
+                };
+                if let Some(map) = cell.get() {
+                    return Ok(map.get(anchor).cloned().unwrap_or_default());
+                }
+                let probes = self.snapshot_adj_probes.get();
+                if probes < 4 {
+                    self.snapshot_adj_probes.set(probes + 1);
+                    let mut out = Vec::new();
+                    for (src, dst, edge_type) in edges {
+                        match direction {
+                            crate::Direction::Incoming if dst == anchor => {
+                                out.push((src.clone(), *edge_type));
+                            }
+                            crate::Direction::Outgoing if src == anchor => {
+                                out.push((dst.clone(), *edge_type));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(out);
+                }
+                Ok(self
+                    .snapshot_adjacency(direction)
+                    .get(anchor)
+                    .cloned()
+                    .unwrap_or_default())
+            }
             ReadSource::Unavailable(error) => Err(crate::graph::GraphError::Io(error.clone())),
         }
     }
@@ -604,12 +721,10 @@ impl<'a> GraphReadSession<'a> {
                 caller_types,
                 caller_filter,
             ),
-            ReadSource::Snapshot((docs, _)) => build_neighborhood_from_adjacency(
+            ReadSource::Snapshot((docs, edges)) => build_neighborhood_from_adjacency(
                 docs,
                 self.snapshot_adjacency(crate::Direction::Outgoing),
-                filtered_incoming(start, caller_types, || {
-                    self.snapshot_adjacency(crate::Direction::Incoming)
-                }),
+                filtered_incoming_from_edges(start, caller_types, edges),
                 self.dir,
                 start,
                 depth,
@@ -639,7 +754,7 @@ impl<'a> GraphReadSession<'a> {
         &self,
     ) -> Result<AdenGraph<DocumentNode, AdenEdge>, crate::graph::GraphError> {
         match &self.source {
-            ReadSource::Store(storage) => GraphBridge::load_from_storage(storage)
+            ReadSource::Store(storage) => GraphBridge::load_from_storage(storage.as_ref())
                 .map_err(|error| crate::graph::GraphError::Io(error.to_string()))
                 .map(|(docs, edges)| build_graph_from_docs_and_edges(docs, edges, self.dir)),
             ReadSource::Snapshot((docs, edges)) => Ok(build_graph_from_docs_and_edges(
@@ -703,6 +818,21 @@ fn filtered_incoming<'a>(
             })
             .unwrap_or_default()
     }
+}
+
+fn filtered_incoming_from_edges(
+    start: &str,
+    caller_types: &[EdgeType],
+    edges: &[(String, String, EdgeType)],
+) -> Vec<(String, EdgeType)> {
+    if caller_types.is_empty() {
+        return Vec::new();
+    }
+    edges
+        .iter()
+        .filter(|(_, dst, et)| dst == start && caller_types.contains(et))
+        .map(|(src, _, et)| (src.clone(), *et))
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1144,6 +1274,7 @@ mod query_neighborhood_tests {
             anchors: OnceCell::new(),
             outgoing: OnceCell::new(),
             incoming: OnceCell::new(),
+            snapshot_adj_probes: std::cell::Cell::new(0),
             source: ReadSource::Snapshot((
                 docs,
                 vec![
@@ -1475,7 +1606,8 @@ mod query_neighborhood_tests {
         }
         storage.put_edges_bulk(&edges).unwrap();
 
-        let store_session = GraphReadSession::with_source(dir.path(), ReadSource::Store(storage));
+        let store_session =
+            GraphReadSession::with_source(dir.path(), ReadSource::Store(Box::new(storage)));
         let snap_session = GraphReadSession::with_source(
             dir.path(),
             ReadSource::Snapshot((docs.clone(), edges.clone())),

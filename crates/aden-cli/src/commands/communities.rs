@@ -33,8 +33,14 @@ pub fn cmd_communities(
     let communities = prepare_communities(all, min_size);
 
     if json {
-        let payload =
-            format_communities_json_value(&communities, min_size, limit, summary, max_members);
+        let payload = format_communities_json_value_with_graph(
+            Some(&graph),
+            &communities,
+            min_size,
+            limit,
+            summary,
+            max_members,
+        );
         let env = super::augment_read_json(&root, payload);
         println!("{}", serde_json::to_string_pretty(&env)?);
         return Ok(());
@@ -52,10 +58,10 @@ pub fn cmd_communities(
     );
     for (i, members) in communities.iter().take(limit).enumerate() {
         println!(
-            "\nCommunity {} — {} symbols [mostly {}]",
+            "\nCommunity {} — {} symbols [{}]",
             i + 1,
             members.len(),
-            dominant_module(members)
+            community_label_for(Some(&graph), members)
         );
         for m in members.iter().take(8) {
             println!("  - {}", short(m));
@@ -88,7 +94,26 @@ fn prepare_communities(all: Vec<Vec<String>>, min_size: usize) -> Vec<Vec<String
 }
 
 /// Format prepared (already filtered and sorted) communities as bounded JSON.
+#[cfg(test)]
 fn format_communities_json_value(
+    communities: &[Vec<String>],
+    min_size: usize,
+    limit: usize,
+    summary: bool,
+    max_members: usize,
+) -> serde_json::Value {
+    format_communities_json_value_with_graph(
+        None,
+        communities,
+        min_size,
+        limit,
+        summary,
+        max_members,
+    )
+}
+
+fn format_communities_json_value_with_graph(
+    graph: Option<&aden_graph::AdenGraph<aden_graph::DocumentNode, aden_graph::AdenEdge>>,
     communities: &[Vec<String>],
     min_size: usize,
     limit: usize,
@@ -100,7 +125,7 @@ fn format_communities_json_value(
         .iter()
         .take(limit)
         .map(|members| {
-            let label = dominant_module(members);
+            let label = community_label_for(graph, members);
             if summary {
                 let shown = members.len().min(SUMMARY_SAMPLE_LIMIT);
                 serde_json::json!({
@@ -135,6 +160,47 @@ fn format_communities_json_value(
         "summary": summary,
         "items": arr,
     })
+}
+
+/// Label a community by its dominant source area plus its strongest `CodeDeps`
+/// non-test hub symbol (`area · HubSymbol`) when available and distinct.
+pub(crate) fn community_label_for(
+    graph: Option<&aden_graph::AdenGraph<aden_graph::DocumentNode, aden_graph::AdenEdge>>,
+    members: &[String],
+) -> String {
+    let area = dominant_module(members);
+    let Some(graph) = graph else {
+        return area;
+    };
+    let best_hub = members
+        .iter()
+        .filter(|m| !m.starts_with("mod-") && !super::query::is_test_anchor(m))
+        .filter_map(|m| {
+            let idx = graph.get_index(m)?;
+            let doc = &graph.graph[idx].doc;
+            if super::query::is_test_node(m, doc.attributes.get("source_file").map(String::as_str))
+            {
+                return None;
+            }
+            let code_deg = graph
+                .graph
+                .edges_directed(idx, aden_graph::Direction::Outgoing)
+                .chain(
+                    graph
+                        .graph
+                        .edges_directed(idx, aden_graph::Direction::Incoming),
+                )
+                .filter(|e| e.weight().edge_type.is_code_dependency())
+                .count();
+            (code_deg > 0).then(|| (code_deg, super::query::compact_display_symbol(m)))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    match best_hub {
+        Some((_, sym)) if !sym.is_empty() && !area.eq_ignore_ascii_case(&sym) => {
+            format!("{area} · {sym}")
+        }
+        _ => area,
+    }
 }
 
 /// The source *area* (directory) most members live in, as a human label for the
@@ -177,13 +243,9 @@ fn area_of(anchor: &str) -> String {
     }
 }
 
-/// Short, human display name from a full anchor.
+/// Short, human display name from a full anchor (with generic noise stripped).
 fn short(anchor: &str) -> String {
-    anchor
-        .rsplit(['#', '/'])
-        .next()
-        .unwrap_or(anchor)
-        .to_string()
+    super::query::compact_display_symbol(anchor)
 }
 
 #[cfg(test)]

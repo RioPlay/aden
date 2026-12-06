@@ -54,21 +54,35 @@ struct RankedResults<'a> {
     tokens: Vec<String>,
 }
 
+const MAX_EAGER_SNIPPETS: usize = 200;
+
 impl RankedResults<'_> {
     fn into_results(self) -> Vec<SearchResult> {
         self.hits
             .into_iter()
-            .map(|(document, score)| materialize_result(document, score, &self.tokens))
+            .enumerate()
+            .map(|(idx, (document, score))| {
+                materialize_result(document, score, &self.tokens, idx < MAX_EAGER_SNIPPETS)
+            })
             .collect()
     }
 }
 
-fn materialize_result(document: &IndexedDocument, score: f64, tokens: &[String]) -> SearchResult {
+fn materialize_result(
+    document: &IndexedDocument,
+    score: f64,
+    tokens: &[String],
+    with_snippet: bool,
+) -> SearchResult {
     SearchResult {
         anchor: document.anchor.clone(),
         source_path: document.source_path.clone(),
         score,
-        snippet: build_snippet(&document.text, tokens),
+        snippet: if with_snippet {
+            build_snippet(&document.text, tokens)
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -441,10 +455,12 @@ fn is_is_plural(word: &str) -> bool {
 ///   stripped before Porter2 sees them. Porter2 step-1a fires on the trailing `s`
 ///   first and collapses `statuses` → `statu`; stripping `-es` first exposes
 ///   the `-us` stem so Porter2 returns `status`.
-fn stem(word: &str) -> String {
+fn stem_cow<'a>(word: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+
     // Guard: only stem purely-alphabetic ASCII tokens.
     if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return word.to_string();
+        return Cow::Borrowed(word);
     }
 
     // Pre-guard: `-us` plurals formed with `-es` (statuses, focuses, nexuses).
@@ -455,68 +471,167 @@ fn stem(word: &str) -> String {
     // `analyses` → `analys`, so the two never converge. Normalize both to the
     // `-is` base (`analysi`-style) by rewriting a trailing `-es` plural back to
     // `-is` before Porter2 sees it: `analyses` → `analysis`, `bases` → `basis`.
-    let normalized;
+    let stemmer = ENGLISH_STEMMER.get_or_init(|| Stemmer::create(Algorithm::English));
+    if is_is_plural(word) {
+        let normalized = format!("{}is", &word[..word.len() - 2]);
+        return Cow::Owned(stemmer.stem(&normalized).into_owned());
+    }
     let word_for_porter = if word.len() >= 6 && word.ends_with("uses") {
         &word[..word.len() - 2] // "statuses" → "status"
-    } else if is_is_plural(word) {
-        // "analyses" → "analysis", "theses" → "thesis", "crises" → "crisis".
-        // Restricted to recognized Greek `-sis`/`-ses` endings so common words
-        // ("cases", "phrases", "houses") are NOT rewritten.
-        normalized = format!("{}is", &word[..word.len() - 2]);
-        &normalized
     } else {
         word
     };
+    stemmer.stem(word_for_porter)
+}
 
-    let stemmer = ENGLISH_STEMMER.get_or_init(|| Stemmer::create(Algorithm::English));
-    stemmer.stem(word_for_porter).into_owned()
+fn stem(word: &str) -> String {
+    stem_cow(word).into_owned()
+}
+
+/// Core token streamer backing both [`tokenize`] and zero-alloc bigram checks.
+/// Preserves exact full-token emission order (including TF repeats) and sub-token
+/// deduplication against all previously emitted tokens.
+fn stream_tokens(
+    text: &str,
+    mut out_vec: Option<&mut Vec<String>>,
+    mut visit: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    use std::collections::HashSet;
+    use std::ops::ControlFlow;
+
+    // Only allocated once an unmatched compound token appears after >24 unique tokens.
+    let mut seen_small: Vec<String> = Vec::new();
+    let mut seen_large: Option<HashSet<String>> = None;
+
+    for w in text.split_whitespace() {
+        // Keep the original case here so camelCase humps survive into
+        // `split_subtokens` below; lowercase only for the full-token form.
+        let trimmed = w.trim_matches(|c: char| c.is_ascii_punctuation());
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Lowercase ASCII words and numbers have no sub-token boundaries or uppercase.
+        if trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            if is_stop_word(trimmed) {
+                continue;
+            }
+            let full = stem_cow(trimmed);
+            visit(&full)?;
+            if let Some(ref mut out) = out_vec {
+                if let Some(ref mut set) = seen_large {
+                    set.insert(full.as_ref().to_owned());
+                }
+                out.push(full.into_owned());
+            } else if let Some(ref mut set) = seen_large {
+                set.insert(full.as_ref().to_owned());
+            } else if !seen_small.iter().any(|x| x == full.as_ref()) {
+                seen_small.push(full.into_owned());
+                if seen_small.len() > 24 {
+                    seen_large = Some(seen_small.drain(..).collect());
+                }
+            }
+            continue;
+        }
+
+        let cleaned = trimmed.to_lowercase();
+        if cleaned.is_empty() || is_stop_word(&cleaned) {
+            continue;
+        }
+        let full = stem_cow(&cleaned);
+        visit(&full)?;
+        let subs = split_subtokens(trimmed);
+        if let Some(ref mut out) = out_vec {
+            if let Some(ref mut set) = seen_large {
+                set.insert(full.as_ref().to_owned());
+            }
+            out.push(full.as_ref().to_owned());
+            if subs.len() > 1 {
+                if seen_large.is_none() && out.len() > 24 {
+                    seen_large = Some(out.iter().cloned().collect());
+                }
+                for sub in subs {
+                    if sub.len() < 2 || is_stop_word(&sub) {
+                        continue;
+                    }
+                    let s = stem_cow(&sub);
+                    if s.as_ref() == full.as_ref() {
+                        continue;
+                    }
+                    let already_seen = match seen_large {
+                        Some(ref set) => set.contains(s.as_ref()),
+                        None => out.iter().any(|x| x == s.as_ref()),
+                    };
+                    if !already_seen {
+                        visit(&s)?;
+                        if let Some(ref mut set) = seen_large {
+                            set.insert(s.as_ref().to_owned());
+                        }
+                        out.push(s.into_owned());
+                        if seen_large.is_none() && out.len() > 24 {
+                            seen_large = Some(out.iter().cloned().collect());
+                        }
+                    }
+                }
+            }
+        } else {
+            if let Some(ref mut set) = seen_large {
+                set.insert(full.as_ref().to_owned());
+            } else if !seen_small.iter().any(|x| x == full.as_ref()) {
+                seen_small.push(full.as_ref().to_owned());
+                if seen_small.len() > 24 {
+                    seen_large = Some(seen_small.drain(..).collect());
+                }
+            }
+            if subs.len() > 1 {
+                for sub in subs {
+                    if sub.len() < 2 || is_stop_word(&sub) {
+                        continue;
+                    }
+                    let s = stem_cow(&sub);
+                    if s.as_ref() == full.as_ref() {
+                        continue;
+                    }
+                    let already_seen = match seen_large {
+                        Some(ref set) => set.contains(s.as_ref()),
+                        None => seen_small.iter().any(|x| x == s.as_ref()),
+                    };
+                    if !already_seen {
+                        visit(&s)?;
+                        if let Some(ref mut set) = seen_large {
+                            set.insert(s.as_ref().to_owned());
+                        } else {
+                            seen_small.push(s.into_owned());
+                            if seen_small.len() > 24 {
+                                seen_large = Some(seen_small.drain(..).collect());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Stream tokenized terms for `text` until `visit` returns `ControlFlow::Break(())`.
+fn for_each_token(
+    text: &str,
+    visit: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> std::ops::ControlFlow<()> {
+    stream_tokens(text, None, visit)
 }
 
 /// Tokenize a string into lowercase, punctuation-stripped, stemmed words.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in text.split_whitespace() {
-        // Keep the original case here so camelCase humps survive into
-        // `split_subtokens` below; lowercase only for the full-token form.
-        let trimmed = w.trim_matches(|c: char| c.is_ascii_punctuation());
-        let cleaned = trimmed.to_lowercase();
-        if cleaned.is_empty() || is_stop_word(&cleaned) {
-            continue;
-        }
-        // Always index the full (stemmed) form so an exact identifier query —
-        // `dispatch_request`, `url_map` — still matches a single strong posting.
-        let full = stem(&cleaned);
-        // Lowercase ASCII words and numbers have no sub-token boundaries.
-        if trimmed
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        {
-            out.push(full);
-            continue;
-        }
-        out.push(full.clone());
-
-        // For compound identifiers (snake_case, kebab-case, dotted paths,
-        // camelCase) ALSO index each component so a natural-language sub-word
-        // query matches the production symbol that carries it. Without this,
-        // `aden ask "how does dispatching work"` can't see `Flask.dispatch_request`
-        // (indexed only as the whole token) and falls through to whatever stray
-        // test fixture happens to have a bare `dispatch`/`url` param — the
-        // ask-routing-to-tests defect. Plain prose words have a single sub-token
-        // and are unaffected.
-        let subs = split_subtokens(trimmed);
-        if subs.len() > 1 {
-            for sub in subs {
-                if sub.len() < 2 || is_stop_word(&sub) {
-                    continue;
-                }
-                let s = stem(&sub);
-                if s != full && !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-        }
-    }
+    let _ = stream_tokens(
+        text,
+        Some(&mut out),
+        |_| std::ops::ControlFlow::Continue(()),
+    );
     out
 }
 
@@ -551,33 +666,25 @@ fn split_subtokens(haystack: &str) -> Vec<String> {
     subtokens
 }
 
-/// True if a stemmed query token matches a whole field token or a camelCase
-/// sub-token. Preserve the original case until splitting so humps remain
-/// visible, and check the query terms together as each component is visited.
-fn token_boundary_match(haystack: &str, query_tokens: &[String]) -> bool {
-    if query_tokens.is_empty() {
-        return false;
-    }
-
-    let matches = |word: &str| query_tokens.contains(&stem(&word.to_lowercase()));
+fn visit_boundary_tokens(haystack: &str, mut visit: impl FnMut(&str) -> bool) -> bool {
     for raw in haystack.split_whitespace() {
         let word = raw.trim_matches(|c: char| c.is_ascii_punctuation());
         if word.is_empty() {
             continue;
         }
         // Preserve literal compound names, including snake_case and qualified names.
-        if matches(word) {
+        if visit(word) {
             return true;
         }
         for name in word
             .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-')))
             .filter(|name| !name.is_empty())
         {
-            if name != word && matches(name) {
+            if name != word && visit(name) {
                 return true;
             }
             for part in name.split(['_', '-']).filter(|part| !part.is_empty()) {
-                if part != name && matches(part) {
+                if part != name && visit(part) {
                     return true;
                 }
                 // Only allocate sub-tokens for names with an actual camelCase boundary.
@@ -585,13 +692,47 @@ fn token_boundary_match(haystack: &str, query_tokens: &[String]) -> bool {
                     (pair[0].is_ascii_lowercase() || pair[0].is_ascii_digit())
                         && pair[1].is_ascii_uppercase()
                 });
-                if has_hump && split_subtokens(part).iter().any(|sub| matches(sub)) {
+                if has_hump && split_subtokens(part).iter().any(|sub| visit(sub)) {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// True if a stemmed query token matches a whole field token or a camelCase
+/// sub-token. Preserve the original case until splitting so humps remain
+/// visible, and check the query terms together as each component is visited.
+fn token_boundary_match(haystack: &str, query_tokens: &[String]) -> bool {
+    if query_tokens.is_empty() {
+        return false;
+    }
+    visit_boundary_tokens(haystack, |word| {
+        query_tokens.contains(&stem(&word.to_lowercase()))
+    })
+}
+
+fn mark_boundary_token_matches(
+    haystack: &str,
+    query_tokens: &[String],
+    matched: &mut [bool],
+) -> bool {
+    if query_tokens.is_empty() {
+        return false;
+    }
+    let mut any = false;
+    visit_boundary_tokens(haystack, |word| {
+        let stemmed = stem(&word.to_lowercase());
+        for (idx, q) in query_tokens.iter().enumerate() {
+            if q == &stemmed {
+                matched[idx] = true;
+                any = true;
+            }
+        }
+        false
+    });
+    any
 }
 
 /// Byte edit distance capped at three; fuzzy ranking only accepts zero to two.
@@ -787,21 +928,39 @@ fn parse_adoc(path: &Path, text: &str) -> Option<(String, PathBuf, HashMap<Strin
     anchor.map(|a| (a, path.to_path_buf(), counts))
 }
 
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+    })
+}
+
+fn line_contains_any_token(line: &str, query_tokens: &[String]) -> bool {
+    if line.is_ascii() && query_tokens.iter().all(|t| t.is_ascii()) {
+        let bytes = line.as_bytes();
+        return query_tokens
+            .iter()
+            .any(|token| contains_ascii_icase(bytes, token.as_bytes()));
+    }
+    let line_lower = line.to_lowercase();
+    query_tokens.iter().any(|token| line_lower.contains(token))
+}
+
 fn build_snippet(text: &str, query_tokens: &[String]) -> String {
     // Find the first line that contains any query token.
     for line in text.lines() {
-        let line_lower = line.to_lowercase();
-        for token in query_tokens {
-            if line_lower.contains(token) {
-                let snippet = line.trim();
-                // Truncate by chars, not bytes: a raw `&snippet[..200]` byte slice
-                // panics when byte 200 falls inside a multi-byte UTF-8 char (e.g. `→`).
-                if snippet.chars().count() > 200 {
-                    let truncated: String = snippet.chars().take(200).collect();
-                    return format!("{truncated}...");
-                }
-                return snippet.to_string();
+        if line_contains_any_token(line, query_tokens) {
+            let snippet = line.trim();
+            // Truncate by chars, not bytes: a raw `&snippet[..200]` byte slice
+            // panics when byte 200 falls inside a multi-byte UTF-8 char (e.g. `→`).
+            if let Some((idx, _)) = snippet.char_indices().nth(200) {
+                return format!("{}...", &snippet[..idx]);
             }
+            return snippet.to_string();
         }
     }
     // Fallback: first non-empty line or empty string.
@@ -1000,6 +1159,13 @@ impl Index {
         self.anchor_to_id
             .get(anchor)
             .and_then(|id| self.document(*id))
+    }
+
+    /// Compute a display snippet for one anchor on demand (e.g. paginated results past 200).
+    pub fn snippet_for(&self, anchor: &str, query: &str) -> String {
+        self.document_by_anchor(anchor)
+            .map(|doc| build_snippet(&doc.text, &tokenize(query)))
+            .unwrap_or_default()
     }
 
     /// Seed complete file-level evidence. Existing evidence wins so callers can
@@ -1453,6 +1619,73 @@ impl Index {
         }
     }
 
+    /// Match `needle_lower_slash` (ASCII lowercase with `'/'` separators) against
+    /// `path` treating `'\\'` as `'/'` without allocating on UTF-8 paths.
+    fn path_contains_slash_segment_ascii_icase(path: &Path, needle_lower_slash: &[u8]) -> bool {
+        fn bytes_match(haystack: &[u8], needle: &[u8]) -> bool {
+            if needle.len() > haystack.len() {
+                return false;
+            }
+            haystack.windows(needle.len()).any(|w| {
+                w.iter().zip(needle).all(|(&hb, &nb)| {
+                    let norm = if hb == b'\\' {
+                        b'/'
+                    } else {
+                        hb.to_ascii_lowercase()
+                    };
+                    norm == nb
+                })
+            })
+        }
+        match path.to_str() {
+            Some(s) => bytes_match(s.as_bytes(), needle_lower_slash),
+            None => bytes_match(path.to_string_lossy().as_bytes(), needle_lower_slash),
+        }
+    }
+
+    fn is_test_or_bench_document(path: &Path, anchor: &str) -> bool {
+        if path.to_string_lossy().split(['/', '\\']).any(|seg| {
+            seg.eq_ignore_ascii_case("tests")
+                || seg.eq_ignore_ascii_case("test")
+                || seg.eq_ignore_ascii_case("__tests__")
+                || seg.eq_ignore_ascii_case("spec")
+                || seg.eq_ignore_ascii_case("specs")
+                || seg.eq_ignore_ascii_case("__specs__")
+                || seg.eq_ignore_ascii_case("benches")
+                || seg.eq_ignore_ascii_case("fixtures")
+        }) {
+            return true;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let lower = stem.to_ascii_lowercase();
+            if lower == "tests"
+                || lower == "test"
+                || lower.starts_with("test_")
+                || lower.ends_with("_test")
+                || lower.ends_with("_tests")
+                || lower.ends_with("_spec")
+                || lower.ends_with("_specs")
+                || lower.ends_with(".test")
+                || lower.ends_with(".spec")
+            {
+                return true;
+            }
+        }
+        if let Some((_, frag)) = anchor.rsplit_once('#') {
+            let frag = frag.to_ascii_lowercase();
+            if frag.starts_with("test_")
+                || frag.starts_with("tests::")
+                || frag.starts_with("test::")
+                || frag.contains("::tests::")
+                || frag.contains("::test::")
+                || frag.contains("::test_")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// True when two adjacent query terms occur adjacently in `text`.
     /// `tokenize` keeps phrase matching aligned with indexing: both sides stem,
     /// discard stop words, and recognize identifier boundaries. Matching a
@@ -1462,12 +1695,22 @@ impl Index {
         if query_tokens.len() < 2 {
             return false;
         }
-        let document_tokens = tokenize(text);
-        query_tokens.windows(2).any(|query_bigram| {
-            document_tokens
-                .windows(2)
-                .any(|document_bigram| document_bigram == query_bigram)
+        let mut prev_buf = String::new();
+        let mut has_prev = false;
+        for_each_token(text, |tok| {
+            if has_prev
+                && query_tokens
+                    .windows(2)
+                    .any(|pair| pair[0] == prev_buf && pair[1] == tok)
+            {
+                return std::ops::ControlFlow::Break(());
+            }
+            prev_buf.clear();
+            prev_buf.push_str(tok);
+            has_prev = true;
+            std::ops::ControlFlow::Continue(())
         })
+        .is_break()
     }
 
     /// Query the index with semantic normalization and BM25 scoring.
@@ -1580,61 +1823,116 @@ impl Index {
 
         // Apply title/anchor boosts
         let query_lower = query_str.to_lowercase();
-        // Stemmed, stop-word-filtered query tokens for the ranking boosts, so the
-        // anchor/title boosts key off the SAME normalization as BM25. Without this,
-        // the plural "overlays" would fail to boost an "overlay-delivery" anchor
-        // even though BM25 already matches the stemmed "overlay". Computed once.
-        let significant_query_tokens: Vec<String> = query_lower
+        let mut significant_query_tokens: Vec<String> = Vec::new();
+        for term in query_lower
             .split_whitespace()
             .map(|term| term.trim_matches(|ch: char| ch.is_ascii_punctuation()))
             .filter(|term| !term.is_empty() && !is_stop_word(term))
             .map(stem)
+        {
+            if !significant_query_tokens.contains(&term) {
+                significant_query_tokens.push(term);
+            }
+        }
+        let query_mentions_tests = raw_tokens
+            .iter()
+            .chain(significant_query_tokens.iter())
+            .any(|term| {
+                matches!(
+                    term.as_str(),
+                    "test"
+                        | "tests"
+                        | "spec"
+                        | "specs"
+                        | "mock"
+                        | "mocks"
+                        | "fixture"
+                        | "fixtures"
+                        | "fixtur"
+                        | "bench"
+                        | "benches"
+                )
+            });
+        let query_token_idfs: Vec<f64> = significant_query_tokens
+            .iter()
+            .map(|tok| {
+                let df = self.doc_frequency(tok) as f64;
+                if df > 0.0 {
+                    ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0)
+                } else {
+                    0.0
+                }
+            })
             .collect();
+        let total_query_idf: f64 = query_token_idfs.iter().sum();
+        let mut matched_tokens = vec![false; significant_query_tokens.len()];
+
         for (doc_id, score) in scores.iter_mut() {
             let Some(document) = self.document(*doc_id) else {
                 continue;
             };
             let anchor = &document.anchor;
-            let source_path = Some(&document.source_path);
+            let path = &document.source_path;
 
             // Penalize .agent/ templates - they're for AI agents, not human-facing docs
-            if let Some(path) = source_path {
-                let path_str = path.to_string_lossy().to_lowercase();
-                if path_str.contains(".agent/") || path_str.contains(".agent\\") {
-                    *score *= 0.01; // 99% penalty — almost exclude from search results
-                }
-                // Down-weight reference / vendored material: it's legitimately
-                // searchable but should not outrank the project's own code/docs for
-                // "how does X work" questions. A CWE catalog under research/ (many
-                // "[rank N]" headings) was hijacking queries like "search ranking".
-                let p = path_str.replace('\\', "/");
-                if p.contains("research/")
-                    || p.contains("vendor/")
-                    || p.contains("third_party/")
-                    || p.contains("third-party/")
-                    || p.contains("node_modules/")
-                {
-                    *score *= 0.1; // 90% penalty — keep findable, but below project content
-                }
+            if Self::path_contains_slash_segment_ascii_icase(path, b".agent/") {
+                *score *= 0.01; // 99% penalty — almost exclude from search results
+            }
+            // Down-weight reference / vendored material: it's legitimately
+            // searchable but should not outrank the project's own code/docs for
+            // "how does X work" questions. A CWE catalog under research/ (many
+            // "[rank N]" headings) was hijacking queries like "search ranking".
+            if Self::path_contains_slash_segment_ascii_icase(path, b"research/")
+                || Self::path_contains_slash_segment_ascii_icase(path, b"vendor/")
+                || Self::path_contains_slash_segment_ascii_icase(path, b"third_party/")
+                || Self::path_contains_slash_segment_ascii_icase(path, b"third-party/")
+                || Self::path_contains_slash_segment_ascii_icase(path, b"node_modules/")
+            {
+                *score *= 0.1; // 90% penalty — keep findable, but below project content
+            }
+            if !query_mentions_tests && Self::is_test_or_bench_document(path, anchor) {
+                *score *= 0.4;
             }
 
             // Symbol names match only after the final '#'. Other anchors match the whole slug.
             let (name, anchor_boost) = anchor
                 .rsplit_once('#')
                 .map_or((anchor.as_str(), 20.0), |(_, fragment)| (fragment, 30.0));
-            // Only the largest boost applies. A matching anchor always outranks the title.
-            *score *= if token_boundary_match(name, &significant_query_tokens) {
-                anchor_boost
-            } else if document
-                .text
-                .lines()
-                .next()
-                .is_some_and(|title| token_boundary_match(title, &significant_query_tokens))
+            // Only the largest boost applies. A matching anchor always matches at
+            // least as strongly as the document's title boost when the title also hits.
+            matched_tokens.fill(false);
+            let name_boost = if mark_boundary_token_matches(
+                name,
+                &significant_query_tokens,
+                &mut matched_tokens,
+            ) {
+                if significant_query_tokens.len() > 1 && total_query_idf > 0.0 {
+                    let matched_idf: f64 = matched_tokens
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, hit)| **hit)
+                        .map(|(idx, _)| query_token_idfs[idx])
+                        .sum();
+                    let ratio = (matched_idf / total_query_idf).clamp(0.15, 1.0);
+                    1.0 + (anchor_boost - 1.0) * ratio
+                } else {
+                    anchor_boost
+                }
+            } else {
+                1.0
+            };
+            let title_boost = if name_boost < 10.0
+                && document
+                    .text
+                    .lines()
+                    .next()
+                    .is_some_and(|title| token_boundary_match(title, &significant_query_tokens))
             {
                 10.0
             } else {
                 1.0
             };
+            *score *= name_boost.max(title_boost);
         }
 
         let mut results: Vec<(&IndexedDocument, f64)> = scores
@@ -1977,9 +2275,15 @@ impl Index {
             .collect();
         fused
             .into_iter()
-            .filter_map(|(anchor, score)| {
+            .enumerate()
+            .filter_map(|(idx, (anchor, score))| {
                 let (document, tokens) = by_anchor.get(anchor.as_str())?;
-                Some(materialize_result(document, score, tokens))
+                Some(materialize_result(
+                    document,
+                    score,
+                    tokens,
+                    idx < MAX_EAGER_SNIPPETS,
+                ))
             })
             .collect()
     }
@@ -2151,6 +2455,134 @@ mod tests {
     fn build_snippet_short_line_unchanged() {
         let snippet = build_snippet("a short → line", &["short".to_string()]);
         assert_eq!(snippet, "a short → line");
+    }
+
+    #[test]
+    fn streaming_tokenize_matches_naive_reference_on_short_and_long_compound_inputs() {
+        fn naive_tokenize(text: &str) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for w in text.split_whitespace() {
+                let trimmed = w.trim_matches(|c: char| c.is_ascii_punctuation());
+                let cleaned = trimmed.to_lowercase();
+                if cleaned.is_empty() || is_stop_word(&cleaned) {
+                    continue;
+                }
+                let full = stem(&cleaned);
+                if trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                {
+                    out.push(full);
+                    continue;
+                }
+                out.push(full.clone());
+                let subs = split_subtokens(trimmed);
+                if subs.len() > 1 {
+                    for sub in subs {
+                        if sub.len() < 2 || is_stop_word(&sub) {
+                            continue;
+                        }
+                        let s = stem(&sub);
+                        if s != full && !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        let short = "Flask.dispatch_request handles url_map routing and HTTP errors.";
+        assert_eq!(tokenize(short), naive_tokenize(short));
+
+        let long = "The dispatchRequest helper coordinates openReadOnlySessions and \
+            visitRawDocumentsOrdered across snapshot serialization, sqlite_store caching, \
+            freshnessManifest checking, and orphanAnchor diagnostics. Repeated dispatchRequest \
+            calls and repeated sqlite_store lookups together with camelCase Identifiers, \
+            snake_case_identifiers, kebab-case-paths, statuses, analyses, theses, and plain \
+            prose words beyond thirty tokens must preserve exact order, counts, and sub-token \
+            deduplication without drift across dispatchRequest_v2 or sqlite_store_v2.";
+        let got = tokenize(long);
+        assert!(got.len() > 50, "expected >50 tokens, got {}", got.len());
+        assert_eq!(got, naive_tokenize(long));
+    }
+
+    #[test]
+    fn streaming_contains_query_bigram_matches_tokenized_windows_across_edge_cases() {
+        let corpus = [
+            "detect orphan anchors cleanly",
+            "How the orphan_anchor_scanner works in camelCaseHandlers.",
+            "the quick brown fox and the orphan of the anchors",
+            "detect the orphan and detect anchors",
+            "----\ndetect orphan anchors inside listing\n----",
+            "first_dispatchRequest second_dispatchRequest orphan_handler",
+            "purely unrelated single token document orphan",
+        ];
+        let queries = [
+            vec!["detect".to_string(), "orphan".to_string()],
+            vec!["orphan".to_string(), "anchor".to_string()],
+            vec![
+                "detect".to_string(),
+                "orphan".to_string(),
+                "anchor".to_string(),
+            ],
+            vec!["camel".to_string(), "case".to_string()],
+            vec!["case".to_string(), "handler".to_string()],
+            vec!["handler".to_string(), "orphan".to_string()],
+            vec!["single".to_string()],
+            vec![],
+        ];
+        for doc in corpus {
+            let doc_tokens = tokenize(doc);
+            for query in &queries {
+                let expected = query.len() >= 2
+                    && query
+                        .windows(2)
+                        .any(|qb| doc_tokens.windows(2).any(|db| db == qb));
+                assert_eq!(
+                    Index::contains_query_bigram(doc, query),
+                    expected,
+                    "mismatch for doc={doc:?}, query={query:?}, doc_tokens={doc_tokens:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_alloc_path_penalty_helper_matches_lowercased_slash_normalized_contains() {
+        let needles: &[&[u8]] = &[
+            b".agent/",
+            b"research/",
+            b"vendor/",
+            b"third_party/",
+            b"third-party/",
+            b"node_modules/",
+        ];
+        let paths = [
+            "crates/aden-index/src/lib.rs",
+            ".agent/session.md",
+            ".AGENT\\skills\\run.md",
+            "docs\\Research\\CWE-190.adoc",
+            "deps\\VENDOR\\pkg\\index.js",
+            "ext/Third_Party/zlib/adler32.c",
+            "ext\\THIRD-PARTY\\zlib\\crc32.c",
+            "web/node_modules/react/index.js",
+            "src/research_notes.rs",
+            "src/vendor.rs",
+            "src/.agent_backup/foo.rs",
+        ];
+        for raw in paths {
+            let p = Path::new(raw);
+            let norm = p.to_string_lossy().to_lowercase().replace('\\', "/");
+            for needle in needles {
+                let needle_str = std::str::from_utf8(needle).unwrap();
+                assert_eq!(
+                    Index::path_contains_slash_segment_ascii_icase(p, needle),
+                    norm.contains(needle_str),
+                    "path={raw:?}, needle={needle_str:?}"
+                );
+            }
+        }
     }
 
     /// An [`EmbeddingProvider`] that counts how many times it embeds, so a test can
@@ -3585,6 +4017,156 @@ Third line.
         let results = index.query("zebra");
         assert_eq!(results.len(), 1);
         assert!(results[0].snippet.contains("zebra"));
+    }
+
+    #[test]
+    fn test_documents_are_demoted_unless_query_mentions_tests() {
+        let mut index = Index::default();
+        index.ingest(vec![
+            (
+                PathBuf::from("tests/alpha_test.rs"),
+                "[[aden://module/c/tests/alpha_test.rs#test_parse_widget]]\n= test_parse_widget\n\nparse_widget parse widget validation helper".into(),
+            ),
+            (
+                PathBuf::from("src/widget.rs"),
+                "[[aden://module/c/src/widget.rs#parse_widget]]\n= parse_widget\n\nparse_widget parse widget validation helper".into(),
+            ),
+        ]);
+        index.finalize();
+
+        let prod_query = index.query("parse_widget");
+        assert_eq!(
+            prod_query[0].anchor,
+            "aden://module/c/src/widget.rs#parse_widget"
+        );
+        assert!(prod_query[0].score > prod_query[1].score * 2.0);
+
+        let test_query = index.query("testing parse_widget");
+        assert_eq!(
+            test_query[0].anchor, "aden://module/c/tests/alpha_test.rs#test_parse_widget",
+            "query mentioning test should not demote test doc: {test_query:?}"
+        );
+        assert!(test_query[0].score > test_query[1].score);
+    }
+
+    #[test]
+    fn multi_token_name_boost_weights_by_token_idf() {
+        let mut index = Index::default();
+        let mut entries: Vec<(PathBuf, String)> = (0..10)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("src/pad{i}.rs")),
+                    format!(
+                        "[[aden://module/c/src/pad{i}.rs#pad_{i}]]\n= pad_{i}\n\nindex helper entry"
+                    ),
+                )
+            })
+            .collect();
+        entries.push((
+            PathBuf::from("src/a.rs"),
+            "[[aden://module/c/src/a.rs#index_runner]]\n= index_runner\n\nindex compaction coordinator".into(),
+        ));
+        entries.push((
+            PathBuf::from("src/b.rs"),
+            "[[aden://module/c/src/b.rs#run_compaction]]\n= run_compaction\n\nindex compaction coordinator".into(),
+        ));
+        index.ingest(entries);
+        index.finalize();
+
+        let results = index.query("index compaction");
+        let pos_comp = results
+            .iter()
+            .position(|r| r.anchor.ends_with("#run_compaction"))
+            .unwrap();
+        let pos_index = results
+            .iter()
+            .position(|r| r.anchor.ends_with("#index_runner"))
+            .unwrap();
+        assert!(
+            pos_comp < pos_index,
+            "rare token match must beat common token match: {results:?}"
+        );
+    }
+
+    #[test]
+    fn tests_rs_and_partial_anchor_with_title_boost_rank_correctly() {
+        let mut index = Index::default();
+        let mut entries: Vec<(PathBuf, String)> = (0..12)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("src/filler{i}.rs")),
+                    format!("[[aden://module/c/src/filler{i}.rs#filler_{i}]]\n= filler_{i}\n\nparse widget helper"),
+                )
+            })
+            .collect();
+        entries.push((
+            PathBuf::from("src/tests.rs"),
+            "[[aden://module/c/src/tests.rs#tests::helper]]\n= tests::helper\n\nparse widget token"
+                .into(),
+        ));
+        entries.push((
+            PathBuf::from("src/title_only.rs"),
+            "[[aden://module/c/src/title_only.rs#entry]]\n= parse widget guide\n\nwidget overview"
+                .into(),
+        ));
+        entries.push((
+            PathBuf::from("src/both.rs"),
+            "[[aden://module/c/src/both.rs#parse_entry]]\n= parse widget overview\n\nwidget overview".into(),
+        ));
+        index.ingest(entries);
+        index.finalize();
+
+        let results = index.query("parse widget");
+        let tests_score = results
+            .iter()
+            .find(|r| r.anchor.ends_with("#tests::helper"))
+            .unwrap()
+            .score;
+        let both_score = results
+            .iter()
+            .find(|r| r.anchor.ends_with("#parse_entry"))
+            .unwrap()
+            .score;
+        let title_only_score = results
+            .iter()
+            .find(|r| r.anchor.ends_with("#entry"))
+            .unwrap()
+            .score;
+        assert!(Index::is_test_or_bench_document(
+            Path::new("src/tests.rs"),
+            "aden://module/c/src/tests.rs#tests::helper"
+        ));
+        assert!(tests_score < title_only_score, "{results:?}");
+        assert!(both_score >= title_only_score * 0.99, "{results:?}");
+    }
+
+    #[test]
+    fn eager_snippets_cap_at_200_and_snippet_for_computes_tail_on_demand() {
+        let mut index = Index::default();
+        let entries: Vec<(PathBuf, String)> = (0..215)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("src/f{i}.rs")),
+                    format!(
+                        "[[aden://module/c/src/f{i}.rs#item_{i:03}]]\n= item_{i:03}\n\nsharedneedle document number {i} line with sharedneedle"
+                    ),
+                )
+            })
+            .collect();
+        index.ingest(entries);
+        index.finalize();
+
+        let results = index.query("sharedneedle");
+        assert_eq!(results.len(), 215);
+        assert!(results[0].snippet.contains("sharedneedle"));
+        assert!(results[199].snippet.contains("sharedneedle"));
+        assert!(results[200].snippet.is_empty());
+        assert!(results[214].snippet.is_empty());
+        assert!(
+            index
+                .snippet_for(&results[214].anchor, "sharedneedle")
+                .contains("sharedneedle")
+        );
     }
 
     #[test]

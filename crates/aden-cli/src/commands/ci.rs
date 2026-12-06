@@ -427,14 +427,14 @@ pub fn cmd_ci_check(path: &Path, json: bool) -> Result<(), Box<dyn std::error::E
 
     macro_rules! gate {
         ($name:expr, $cmd:expr) => {{
-            if !json { println!("[CI] Running: {} ...", $name); }
+            if json { eprintln!("[CI] Running: {} ...", $name); } else { println!("[CI] Running: {} ...", $name); }
             match $cmd {
                 Ok(_) => {
-                    if !json { println!("{}[CI] PASS: {}{}", green, $name, reset); }
+                    if json { eprintln!("[CI] PASS: {}", $name); } else { println!("{}[CI] PASS: {}{}", green, $name, reset); }
                     gate_results.push(serde_json::json!({"name":$name,"status":"pass","blocking":true}));
                 }
                 Err(e) => {
-                    if !json { println!("{}[CI] FAIL: {} — {}{}", red, $name, e, reset); }
+                    if json { eprintln!("[CI] FAIL: {} — {}", $name, e); } else { println!("{}[CI] FAIL: {} — {}{}", red, $name, e, reset); }
                     gate_results.push(serde_json::json!({"name":$name,"status":"fail","blocking":true,"message":e.to_string()}));
                     exit_code = 1;
                 }
@@ -444,14 +444,14 @@ pub fn cmd_ci_check(path: &Path, json: bool) -> Result<(), Box<dyn std::error::E
 
     macro_rules! warn {
         ($name:expr, $cmd:expr) => {{
-            if !json { println!("[CI] Checking: {} ...", $name); }
+            if json { eprintln!("[CI] Checking: {} ...", $name); } else { println!("[CI] Checking: {} ...", $name); }
             match $cmd {
                 Ok(()) => {
-                    if !json { println!("{}[CI] OK:   {}{}", green, $name, reset); }
+                    if json { eprintln!("[CI] OK:   {}", $name); } else { println!("{}[CI] OK:   {}{}", green, $name, reset); }
                     gate_results.push(serde_json::json!({"name":$name,"status":"ok","blocking":false}));
                 }
                 Err(e) => {
-                    if !json { println!("{}[CI] WARN: {} — {}{}", yellow, $name, e, reset); }
+                    if json { eprintln!("[CI] WARN: {} — {}", $name, e); } else { println!("{}[CI] WARN: {} — {}{}", yellow, $name, e, reset); }
                     warnings.push(format!("{}: {}", $name, e));
                     gate_results.push(serde_json::json!({"name":$name,"status":"warn","blocking":false,"message":e.to_string()}));
                 }

@@ -1,7 +1,10 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use crate::extractor::{CodeSource, LanguageExtractor, make_anchor, project_relative_file};
+use crate::extractor::{
+    CodeSource, LanguageExtractor, cached_canonical_dir, cached_rust_crate_for_dir, make_anchor,
+    project_relative_file,
+};
 use aden_core::{Block, Document, FieldDef, NodeType, Parameter, Result, Visibility};
 use std::path::Path;
 
@@ -39,12 +42,8 @@ impl LanguageExtractor for RustExtractor {
 pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document>> {
     let language = crate::get_ts_language("rust")
         .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&language)
-        .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-    let tree = parser
-        .parse(source, None)
+    let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+        .map_err(|e| aden_core::Error::Parse(e.to_string()))?
         .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
     let file_source = &CodeSource::new(source, path);
     let root = tree.root_node();
@@ -503,14 +502,17 @@ fn infer_crate_name(path: &Path) -> String {
 /// (or the file's parent when no manifest exists).  It is used by
 /// `project_relative_file` to build the file component of module anchors.
 fn infer_crate_name_and_root(path: &Path) -> (String, std::path::PathBuf) {
+    cached_rust_crate_for_dir(path, || infer_crate_name_and_root_uncached(path))
+}
+
+fn infer_crate_name_and_root_uncached(path: &Path) -> (String, std::path::PathBuf) {
     // Walk from the file's parent upwards.
     let start = path.parent().unwrap_or(path);
     for ancestor in start.ancestors() {
         let manifest = ancestor.join("Cargo.toml");
         if manifest.exists() {
             if let Some(name) = package_name_from_cargo_toml(&manifest) {
-                let root =
-                    std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+                let root = cached_canonical_dir(ancestor);
                 return (name, root);
             }
             // Workspace root without [package]: stop here and fall through.
@@ -523,7 +525,7 @@ fn infer_crate_name_and_root(path: &Path) -> (String, std::path::PathBuf) {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let root = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let root = cached_canonical_dir(parent);
     (name, root)
 }
 
@@ -647,10 +649,15 @@ fn extract_function(
         let mut pc = params_node.walk();
         for param in params_node.children(&mut pc) {
             if param.kind() == "parameter" {
-                let pat = param.child_by_field_name("pattern")?;
-                let ty = param.child_by_field_name("type")?;
+                let pat_name = param
+                    .child_by_field_name("pattern")
+                    .map(|n| node_text(n, source))
+                    .unwrap_or("_");
+                let Some(ty) = param.child_by_field_name("type") else {
+                    continue;
+                };
                 params.push(Parameter {
-                    name: node_text(pat, source).to_string(),
+                    name: pat_name.to_string(),
                     ty: node_text(ty, source).to_string(),
                     default_value: None,
                 });
@@ -765,6 +772,35 @@ fn extract_function(
             for t in extract_type_idents(rt) {
                 if !type_uses.contains(&t) {
                     type_uses.push(t);
+                }
+            }
+        }
+        // Extract trait bounds from generic parameters (`fn f<T: MyTrait>(...)`)
+        // and `where` clauses (`where T: MyTrait`) so trait-bounded dispatch has
+        // signature `Uses` edges pointing to the bound traits.
+        let mut bound_roots = Vec::new();
+        if let Some(tp) = node.child_by_field_name("type_parameters") {
+            bound_roots.push(tp);
+        }
+        let mut nc = node.walk();
+        for ch in node.children(&mut nc) {
+            if ch.kind() == "where_clause" {
+                bound_roots.push(ch);
+            }
+        }
+        while let Some(cur) = bound_roots.pop() {
+            if cur.kind() == "trait_bounds" {
+                for t in extract_type_idents(node_text(cur, source)) {
+                    if !type_uses.contains(&t) {
+                        type_uses.push(t);
+                    }
+                }
+            } else {
+                let mut cc = cur.walk();
+                for sub in cur.children(&mut cc) {
+                    if sub.is_named() {
+                        bound_roots.push(sub);
+                    }
                 }
             }
         }
@@ -1074,16 +1110,19 @@ fn extract_type_alias(
 /// match a stored symbol actually become edges.
 fn extract_type_idents(ty: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    for ch in ty.chars() {
+    let mut start: Option<usize> = None;
+    for (idx, ch) in ty.char_indices() {
         if ch.is_alphanumeric() || ch == '_' || ch == ':' {
-            cur.push(ch);
-        } else {
-            push_type_ident(&mut out, &cur);
-            cur.clear();
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            push_type_ident(&mut out, &ty[s..idx]);
         }
     }
-    push_type_ident(&mut out, &cur);
+    if let Some(s) = start {
+        push_type_ident(&mut out, &ty[s..]);
+    }
     out
 }
 
@@ -1097,12 +1136,35 @@ fn push_type_ident(out: &mut Vec<String>, ident: &str) {
     if !first.is_ascii_uppercase() {
         return;
     }
-    const SKIP: &[&str] = &[
-        "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "HashMap", "HashSet", "BTreeMap",
-        "BTreeSet", "Cow", "Path", "PathBuf", "Self", "Ok", "Err", "Some", "None", "VecDeque",
-        "Cell", "RefCell", "Mutex", "RwLock", "Duration", "Instant",
-    ];
-    if SKIP.contains(&basename) {
+    if matches!(
+        basename,
+        "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Rc"
+            | "Arc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "Cow"
+            | "Path"
+            | "PathBuf"
+            | "Self"
+            | "Ok"
+            | "Err"
+            | "Some"
+            | "None"
+            | "VecDeque"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "Duration"
+            | "Instant"
+    ) {
         return;
     }
     if !out.iter().any(|x| x == ident) {
@@ -1112,101 +1174,99 @@ fn push_type_ident(out: &mut Vec<String>, ident: &str) {
 
 /// Standard-library and common utility functions to exclude from call-graph extraction.
 /// These generate noise (to_string, push, unwrap, etc.) without meaningful cross-module edges.
-const SKIP_CALLEES: &[&str] = &[
-    "to_string",
-    "to_string_lossy",
-    "to_str",
-    "to_path_buf",
-    "to_owned",
-    "clone",
-    "copy",
-    "eq",
-    "ne",
-    "partial_cmp",
-    "cmp",
-    "push",
-    "pop",
-    "insert",
-    "remove",
-    "clear",
-    "extend",
-    "append",
-    "map",
-    "filter",
-    "fold",
-    "collect",
-    "join",
-    "split",
-    "iter",
-    "into_iter",
-    "contains",
-    "is_empty",
-    "len",
-    "get",
-    "get_mut",
-    "entry",
-    "unwrap",
-    "unwrap_or",
-    "unwrap_or_else",
-    "expect",
-    "ok",
-    "err",
-    "map_err",
-    "new",
-    "default",
-    "from",
-    "into",
-    "try_from",
-    "try_into",
-    "parse",
-    "format",
-    "write",
-    "writeln",
-    "print",
-    "println",
-    "eprintln",
-    "walk",
-    "children",
-    "goto_first_child",
-    "goto_next_sibling",
-    "goto_parent",
-    "kind",
-    "utf8_text",
-    "start_position",
-    "end_position",
-    "start_byte",
-    "end_byte",
-    "is_named",
-    "is_ok",
-    "is_err",
-    "is_some",
-    "is_none",
-    "as_ref",
-    "as_mut",
-    "as_str",
-    "as_bytes",
-    "as_path",
-    "chars",
-    "lines",
-    "bytes",
-    "trim",
-    "trim_start",
-    "trim_end",
-    "read_to_string",
-    "read_dir",
-    "read",
-    "write_all",
-    "create_dir_all",
-    "canonicalize",
-    "join",
-    "parent",
-    "extension",
-    "file_name",
-    "file_stem",
-];
-
 fn is_std_noise(name: &str) -> bool {
-    SKIP_CALLEES.contains(&name)
+    matches!(
+        name,
+        "to_string"
+            | "to_string_lossy"
+            | "to_str"
+            | "to_path_buf"
+            | "to_owned"
+            | "clone"
+            | "copy"
+            | "eq"
+            | "ne"
+            | "partial_cmp"
+            | "cmp"
+            | "push"
+            | "pop"
+            | "insert"
+            | "remove"
+            | "clear"
+            | "extend"
+            | "append"
+            | "map"
+            | "filter"
+            | "fold"
+            | "collect"
+            | "join"
+            | "split"
+            | "iter"
+            | "into_iter"
+            | "contains"
+            | "is_empty"
+            | "len"
+            | "get"
+            | "get_mut"
+            | "entry"
+            | "unwrap"
+            | "unwrap_or"
+            | "unwrap_or_else"
+            | "expect"
+            | "ok"
+            | "err"
+            | "map_err"
+            | "new"
+            | "default"
+            | "from"
+            | "into"
+            | "try_from"
+            | "try_into"
+            | "parse"
+            | "format"
+            | "write"
+            | "writeln"
+            | "print"
+            | "println"
+            | "eprintln"
+            | "walk"
+            | "children"
+            | "goto_first_child"
+            | "goto_next_sibling"
+            | "goto_parent"
+            | "kind"
+            | "utf8_text"
+            | "start_position"
+            | "end_position"
+            | "start_byte"
+            | "end_byte"
+            | "is_named"
+            | "is_ok"
+            | "is_err"
+            | "is_some"
+            | "is_none"
+            | "as_ref"
+            | "as_mut"
+            | "as_str"
+            | "as_bytes"
+            | "as_path"
+            | "chars"
+            | "lines"
+            | "bytes"
+            | "trim"
+            | "trim_start"
+            | "trim_end"
+            | "read_to_string"
+            | "read_dir"
+            | "read"
+            | "write_all"
+            | "create_dir_all"
+            | "canonicalize"
+            | "parent"
+            | "extension"
+            | "file_name"
+            | "file_stem"
+    )
 }
 
 /// Flatten a `_use_clause` node into one canonical path string per imported
@@ -1301,10 +1361,6 @@ fn extract_call_sites(node: tree_sitter::Node, source: &str) -> Vec<(String, usi
     let Ok(language) = crate::get_ts_language("rust") else {
         return direct;
     };
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language).is_err() {
-        return direct;
-    }
 
     // Reparse the entire owning body, rather than separate arguments, so let
     // bindings and closure shadowing retain their original lexical scope.
@@ -1343,7 +1399,9 @@ fn extract_call_sites(node: tree_sitter::Node, source: &str) -> Vec<(String, usi
             return direct;
         };
         rewritten = text;
-        let Some(tree) = parser.parse(&rewritten, None) else {
+        let Ok(Some(tree)) =
+            crate::tree_sitter_common::parse_with_ts_language(&language, &rewritten)
+        else {
             return direct;
         };
         // Do not infer calls from error recovery on unsupported macro syntax.
@@ -1423,7 +1481,7 @@ fn collect_call_expressions(
             && !(func.kind() == "identifier" && is_local_closure(func, source))
         {
             let callee = resolve_callee_name(func, source);
-            if !callee.is_empty() && callee.len() >= 3 && !SKIP_CALLEES.contains(&callee.as_str()) {
+            if !callee.is_empty() && callee.len() >= 3 && !is_std_noise(&callee) {
                 calls.push((callee, func.start_position().row + 1 + line_offset));
             }
         }
@@ -1745,7 +1803,7 @@ fn extract_trait(
         node_type: NodeType::Type,
         attributes: attrs,
         blocks,
-        source_span: None,
+        source_span: Some(span),
         metadata: None,
         confidence: 0.9,
     })
@@ -2090,7 +2148,7 @@ mod right {
         assert!(!uses.contains("edge::uses[aden://module/inline_fixture/src#right::Item]"));
         let action = docs
             .iter()
-            .find(|doc| doc.anchor.ends_with("::action"))
+            .find(|doc| doc.anchor.ends_with("Item::action"))
             .unwrap();
         let listing = listing_text(action);
         for edge in ["member_of", "mutates"] {

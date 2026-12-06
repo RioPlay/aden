@@ -24,7 +24,7 @@ pub type SnapshotData = (HashMap<String, Document>, Vec<(String, String, EdgeTyp
 
 mod session;
 mod storage;
-pub(crate) use session::{SharedSnapshot, try_read_session};
+pub(crate) use session::{SharedSnapshot, try_read_session, try_read_session_for_revision};
 pub use session::{session_cache_enabled, set_session_cache_enabled};
 
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +71,30 @@ pub fn encode_snapshot(
 
 const HEADER_LEN: usize = MAGIC.len() + 4;
 const INITIAL_DECODE_SCRATCH: usize = 64 * 1024;
+pub(crate) const FNV1A_OFFSET: u64 = 0xcbf29ce484222325;
+pub(crate) const FNV1A_PRIME: u64 = 0x100000001b3;
+
+pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Compute the 64-bit FNV-1a hex revision digest used for snapshot consistency checks.
+pub fn revision_for_bytes(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv1a_update(FNV1A_OFFSET, bytes))
+}
+
+/// True when `path` is an existing file whose leading header matches ADR-011 v1.
+pub fn has_valid_header(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; HEADER_LEN];
+    file.read_exact(&mut header).is_ok() && validate_header(&header).is_ok()
+}
 
 fn validate_header(header: &[u8]) -> Result<(), SnapshotError> {
     if header.len() < HEADER_LEN {
@@ -205,6 +229,12 @@ fn temporary_path(dest: &Path) -> PathBuf {
     dest.with_extension("snapshot.tmp")
 }
 
+/// Path of the staged temporary snapshot produced by [`prepare_from_storage`]
+/// prior to [`publish_prepared`].
+pub fn prepared_temp_path(dest: &Path) -> PathBuf {
+    temporary_path(dest)
+}
+
 #[cfg(test)]
 fn write_snapshot_to_temp(
     dest: &Path,
@@ -214,6 +244,7 @@ fn write_snapshot_to_temp(
     write_payload_to_temp(dest, &SnapshotPayloadRef { docs, edges })
 }
 
+#[cfg(test)]
 fn write_payload_to_temp(
     dest: &Path,
     payload: &impl serde::Serialize,
@@ -251,6 +282,15 @@ pub fn prepare_from_storage<S: GraphStorage>(
     storage::prepare(dest, storage, false).map(|_| ())
 }
 
+/// Prepare the same v1 snapshot and return its FNV-1a revision hash computed
+/// in-flight without re-reading the written snapshot file.
+pub fn prepare_from_storage_with_revision<S: GraphStorage>(
+    dest: &Path,
+    storage: &S,
+) -> Result<String, SnapshotError> {
+    storage::prepare(dest, storage, false).map(|(_, revision)| revision)
+}
+
 /// Orphans in the stored graph, with up to five examples in anchor order.
 #[derive(Debug, Default)]
 pub struct OrphanSummary {
@@ -263,6 +303,14 @@ pub fn prepare_from_storage_with_orphans<S: GraphStorage>(
     dest: &Path,
     storage: &S,
 ) -> Result<OrphanSummary, SnapshotError> {
+    storage::prepare(dest, storage, true).map(|(orphans, _)| orphans)
+}
+
+/// Prepare the same v1 snapshot, returning both orphan summary and in-flight revision hash.
+pub fn prepare_from_storage_with_orphans_and_revision<S: GraphStorage>(
+    dest: &Path,
+    storage: &S,
+) -> Result<(OrphanSummary, String), SnapshotError> {
     storage::prepare(dest, storage, true)
 }
 

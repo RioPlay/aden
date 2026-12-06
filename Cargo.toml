@@ -90,6 +90,7 @@ documentation = "https://docs.rs/aden"
 # aden-parse degrades that panic to a skipped file rather than aborting the run.
 [profile.release]
 overflow-checks = true
+strip = "symbols"
 
 [workspace.dependencies]
 percent-encoding = "2.3"

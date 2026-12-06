@@ -16,10 +16,10 @@ use crate::indexer::link::{EdgeRecords, link_include_edges, link_store_edges};
 use crate::indexer::merge::{slim_doc_for_store, write_merge_proposals};
 use crate::types::{FileDispositionEntry, GenCacheEntry};
 use crate::util::{
-    cochange_pairs, discover_file_dispositions, extract_callees, extract_demonstrates,
-    extract_doc_includes, extract_doc_mentions, extract_doc_refs, extract_doc_supersedes,
-    extract_doc_terms, extract_edge_macro, extract_uses, find_project_root, load_gen_cache,
-    normalize_sep, sanitize_source_file, save_gen_cache,
+    discover_file_dispositions, extract_callees, extract_demonstrates, extract_doc_includes,
+    extract_doc_mentions, extract_doc_refs, extract_doc_supersedes, extract_doc_terms,
+    extract_edge_macro, extract_uses, find_project_root, load_gen_cache, normalize_sep,
+    sanitize_source_file, save_gen_cache,
 };
 
 const COALESCED_DOC_BATCH_LIMIT: usize = 4096;
@@ -229,6 +229,53 @@ fn warn_large_scope(discovered: usize, silent: bool) {
     );
 }
 
+fn current_git_head(root: &Path) -> Option<String> {
+    const GIT_ENV: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+    ];
+    if GIT_ENV.iter().any(|k| std::env::var_os(k).is_some()) {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    match dot_git.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if root
+                .ancestors()
+                .skip(1)
+                .any(|dir| dir.join(".git").exists())
+            {
+                return None;
+            }
+            return Some("no-git".to_string());
+        }
+        Err(_) => return None,
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+        }
+    }
+    let head_raw = std::fs::read_to_string(dot_git.join("HEAD")).ok()?;
+    let head = head_raw.trim();
+    if let Some(ref_rel) = head.strip_prefix("ref:") {
+        let ref_rel = ref_rel.trim();
+        if ref_rel.is_empty()
+            || ref_rel.contains("..")
+            || ref_rel.starts_with('/')
+            || ref_rel.contains('\\')
+        {
+            return None;
+        }
+        let oid = std::fs::read_to_string(dot_git.join(ref_rel)).ok()?;
+        let oid = oid.trim();
+        return (!oid.is_empty()).then(|| oid.to_string());
+    }
+    (head.len() >= 40 && head.bytes().all(|b| b.is_ascii_hexdigit())).then(|| head.to_string())
+}
+
 fn cmd_gen_inner(
     path: &Path,
     quiet: bool,
@@ -288,7 +335,8 @@ fn cmd_gen_inner(
     // Store-first: `gen` writes ONLY to .aden/store. Module hub nodes
     // (mod-project, mod-<crate>) are synthesized into the store by
     // link_store_edges — no .adoc files or contracts/ directory are emitted.
-    let pending_snapshot: Option<std::path::PathBuf>;
+    let pending_snapshot: Option<(std::path::PathBuf, String)>;
+    let mut noop_manifest: Option<(String, String)> = None;
     let writer_lease;
     let journal;
     {
@@ -395,7 +443,10 @@ fn cmd_gen_inner(
             // An unknown/old marker must reach the real engine open below,
             // including its guarded per-project format-recovery path.
             && Storage::has_current_format_marker(&store_path)
-            && !crate::indexer::fresh::index_is_stale_for_root(&root)
+            && indexed_source_fingerprint.as_ref().is_some_and(|fp| {
+                super::fresh::current_manifest_if_valid(&root)
+                    .is_some_and(|m| &m.source_fingerprint == fp)
+            })
         {
             return Ok(());
         }
@@ -414,12 +465,98 @@ fn cmd_gen_inner(
             )
         })?;
 
-        super::generation_job::checkpoint("store_open", None, None)?;
-
-        trace.stage("store_open");
         let store_str = store_path
             .to_str()
             .expect("Store path should be valid UTF-8");
+        if quiet
+            && !force
+            && !propose
+            && !path.is_file()
+            && store_path.exists()
+            && std::env::var_os("ADEN_STORE").is_none()
+            && !cache_requires_rebuild
+            && Storage::has_current_format_marker(&store_path)
+            && !journal.has_recovery_journal()
+            && aden_graph::snapshot::has_valid_header(&aden_paths::graph_snapshot_file(&root))
+            && let Some(indexed_fp) = indexed_source_fingerprint.as_deref()
+            && let Some(prior_manifest) = super::fresh::current_manifest_if_valid(&root)
+            && prior_manifest.source_fingerprint == indexed_fp
+            && let Some(git_head) = current_git_head(&root)
+        {
+            let mtime_of = |p: &Path| -> u64 {
+                p.metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            };
+            let cache_matches_tree = cache.entries.len() == sources.len()
+                && cache.dispositions.len() == discovered.len().saturating_sub(sources.len())
+                && discovered.iter().all(|file| {
+                    let key = crate::util::project_relative_key(&root, &file.path);
+                    let mtime_secs = mtime_of(&file.path);
+                    if file.disposition.is_indexed() {
+                        cache.entries.get(&key).is_some_and(|entry| {
+                            !entry.source_digest.is_empty() && entry.source_mtime == mtime_secs
+                        })
+                    } else {
+                        let source_path = file.path.to_string_lossy();
+                        !cache.entries.contains_key(&key)
+                            && cache.dispositions.get(&key).is_some_and(|existing| {
+                                existing.disposition == file.disposition
+                                    && existing.source_mtime == mtime_secs
+                                    && existing.source_path == source_path.as_ref()
+                            })
+                    }
+                });
+            if cache_matches_tree
+                && let Ok(ro) = Storage::open_read_only(store_str)
+                && ro.get_meta("graph_revision").ok().flatten().as_deref()
+                    == Some(prior_manifest.graph_revision.as_str())
+                && ro.get_meta("cochange_git_head").ok().flatten().as_deref()
+                    == Some(git_head.as_str())
+                && ro
+                    .get_meta("symbol_lexicon_version")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some(aden_store::SYMBOL_LEXICON_VERSION)
+            {
+                drop(ro);
+                trace.count("parse_batches", 0);
+                trace.count("peak_parse_batch_files", 0);
+                trace.count("peak_parse_batch_bytes", 0);
+                trace.count("peak_parse_batch_snapshot_bytes", 0);
+                trace.count("peak_parse_batch_documents", 0);
+                trace.count("recovery_journal_writes", 0);
+                trace.count("generated_contracts", 0);
+                trace.count("skipped_files", sources.len());
+                trace.count("pruned_symbols", 0);
+                trace.count("cochange_pairs", 0);
+                trace.count("snapshot_prepared", 0);
+                trace.count("snapshot_published", 0);
+                trace.count("freshness_manifest_published", 0);
+                progress!(
+                    silent,
+                    "\nStored {} contracts. Skipped {} unchanged files.",
+                    0,
+                    sources.len()
+                );
+                journal.clear_recovery()?;
+                drop(writer_lease);
+                trace.finish();
+                crate::commands::store::housekeeping::maybe_run_automatic_housekeeping(
+                    aden_paths::try_project_dir(&root).ok().as_deref(),
+                    silent,
+                );
+                return Ok(());
+            }
+        }
+
+        super::generation_job::checkpoint("store_open", None, None)?;
+
+        trace.stage("store_open");
         // A store that does not exist yet — first gen, a manual `rm -rf store/`,
         // or a `regen` wipe — is empty: its incremental gen-cache, if any, is now
         // stale and must be ignored, or every file would be skipped as
@@ -451,7 +588,12 @@ fn cmd_gen_inner(
             }
         }
         let existing_store = store_path.exists();
-        let storage = match Storage::new_with_retry(store_str, WRITE_QUEUE_TIMEOUT) {
+        let open_storage = if propose || std::env::var_os("ADEN_STORE").is_some() {
+            Storage::new_with_retry
+        } else {
+            Storage::new_bulk_with_retry
+        };
+        let storage = match open_storage(store_str, WRITE_QUEUE_TIMEOUT) {
             Ok(s) => s,
             Err(aden_store::StoreError::IncompatibleVersion(_)) if propose => {
                 return Err("The existing store must be upgraded before proposals can be compared; run aden gen first".into());
@@ -494,7 +636,7 @@ fn cmd_gen_inner(
                         .map(|file| file.path.clone())
                         .collect();
                 }
-                Storage::new(store_str).map_err(|e| {
+                open_storage(store_str, WRITE_QUEUE_TIMEOUT).map_err(|e| {
                     format!("Failed to rebuild store at {}: {}", store_path.display(), e)
                 })?
             }
@@ -512,6 +654,17 @@ fn cmd_gen_inner(
 
         super::generation_job::checkpoint("cache_recovery", None, None)?;
         trace.stage("cache_recovery");
+        let prior_manifest = (!propose)
+            .then(|| super::fresh::current_manifest_if_valid(&root))
+            .flatten();
+        let prior_store_revision = storage.get_meta("graph_revision").ok().flatten();
+        let prior_cochange_head = storage.get_meta("cochange_git_head").ok().flatten();
+        let prior_lexicon_current = storage
+            .get_meta("symbol_lexicon_version")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(aden_store::SYMBOL_LEXICON_VERSION);
         if !propose {
             super::fresh::clear_freshness_manifest(&root);
         }
@@ -546,6 +699,10 @@ fn cmd_gen_inner(
         });
         let mut generated = 0usize;
         let mut skipped = 0usize;
+        let mut store_mutated = false;
+        let mut cache_mutated = false;
+        let mut dispositions_changed = false;
+        let mut lexicon_invalidated = false;
         let mut pre_prune_anchors = Vec::new();
         let mut pre_recovery = std::collections::BTreeMap::new();
 
@@ -562,6 +719,7 @@ fn cmd_gen_inner(
                 }
                 let key = crate::util::project_relative_key(&root, &file.path);
                 if let Some(previous) = cache.entries.remove(&key) {
+                    cache_mutated = true;
                     pre_prune_anchors.extend(previous.anchors.iter().cloned());
                     pre_recovery.insert(key.clone(), previous.anchors);
                 }
@@ -573,14 +731,23 @@ fn cmd_gen_inner(
                     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|duration| duration.as_secs())
                     .unwrap_or(0);
-                cache.dispositions.insert(
-                    key,
-                    FileDispositionEntry {
-                        disposition: file.disposition,
-                        source_mtime: mtime,
-                        source_path: file.path.to_string_lossy().to_string(),
-                    },
-                );
+                let source_path = file.path.to_string_lossy().to_string();
+                let entry_matches = cache.dispositions.get(&key).is_some_and(|existing| {
+                    existing.disposition == file.disposition
+                        && existing.source_mtime == mtime
+                        && existing.source_path == source_path
+                });
+                if !entry_matches {
+                    dispositions_changed = true;
+                    cache.dispositions.insert(
+                        key,
+                        FileDispositionEntry {
+                            disposition: file.disposition,
+                            source_mtime: mtime,
+                            source_path,
+                        },
+                    );
+                }
             }
         }
 
@@ -643,15 +810,16 @@ fn cmd_gen_inner(
                 WorkItem::Skip => "",
             }
         }
-        if !propose {
-            // Resolution must never trust a lexicon from a partially completed
-            // multi-batch generation. Readers use the last snapshot while this
-            // writer holds the store; a crash leaves the marker absent and
-            // selective resolution falls back to the canonical doc keys.
-            storage
-                .invalidate_symbol_lexicon()
-                .map_err(|e| format!("Failed to invalidate symbol lexicon: {e}"))?;
-        }
+        let ensure_lexicon_invalidated =
+            |invalidated: &mut bool| -> Result<(), Box<dyn std::error::Error>> {
+                if !propose && !*invalidated {
+                    storage
+                        .invalidate_symbol_lexicon()
+                        .map_err(|e| format!("Failed to invalidate symbol lexicon: {e}"))?;
+                    *invalidated = true;
+                }
+                Ok(())
+            };
         let mut recovery = pre_recovery;
         let mut recovery_journal_dirty = !recovery.is_empty();
         trace.count("recovery_journal_writes", 0);
@@ -679,6 +847,26 @@ fn cmd_gen_inner(
             || std::env::var_os("ADEN_TEST_HOLD_AFTER_FILE_WRITE").is_some();
         #[cfg(not(debug_assertions))]
         let per_file = false;
+        struct JoinOnDrop(Option<std::thread::JoinHandle<Option<String>>>);
+        impl JoinOnDrop {
+            fn take_join(&mut self) -> Option<Option<String>> {
+                self.0.take().map(|handle| handle.join().unwrap_or(None))
+            }
+        }
+        impl Drop for JoinOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let parse_cache = aden_parse::enter_parse_cache();
+        let pre_parse_git_head = current_git_head(&root);
+        let mut git_log_handle = JoinOnDrop((!propose && !sources.is_empty()).then(|| {
+            let git_root = root.clone();
+            std::thread::spawn(move || crate::util::fetch_git_cochange_log(&git_root))
+        }));
         while batch_start < sources.len() {
             let (batch_len, batch_bytes) = bounded::batch_len_with_limits(
                 sources[batch_start..].iter().map(|source| {
@@ -1020,8 +1208,10 @@ fn cmd_gen_inner(
                         // parsing. Remove its old symbols and persist the reason so
                         // it is never a silent omission.
                         if let Some(previous) = cache.entries.remove(&cache_key) {
+                            cache_mutated = true;
                             stale_anchors.extend(previous.anchors);
                         }
+                        dispositions_changed = true;
                         cache.dispositions.insert(
                             cache_key,
                             FileDispositionEntry {
@@ -1041,13 +1231,20 @@ fn cmd_gen_inner(
                         conflicts,
                     } => {
                         trace.increment("reindexed_files");
+                        cache_mutated = true;
                         if per_file {
+                            if !docs.is_empty() {
+                                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                                store_mutated = true;
+                            }
                             storage.put_documents_bulk_canonical(&docs).map_err(|e| {
                                 format!("Failed to store documents for {source_path}: {e}")
                             })?;
                         } else if docs.len() >= COALESCED_DOC_BATCH_LIMIT {
                             // Keep large single-file stores atomic instead of splitting one file
                             // across multiple partial WAL commits.
+                            ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                            store_mutated = true;
                             coalesced.flush(&storage)?;
                             storage.put_documents_bulk_canonical(&docs).map_err(|e| {
                                 format!("Failed to store documents for {source_path}: {e}")
@@ -1057,6 +1254,8 @@ fn cmd_gen_inner(
                                 coalesced.push(doc);
                             }
                             if coalesced.docs.len() >= COALESCED_DOC_BATCH_LIMIT {
+                                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                                store_mutated = true;
                                 coalesced.flush(&storage)?;
                             }
                         }
@@ -1167,6 +1366,17 @@ fn cmd_gen_inner(
             }
 
             batch_start += batch_len;
+            if !silent && !quiet && sources.len() >= 250 {
+                let done = batch_start.min(sources.len());
+                if done == sources.len() || (batch_start - batch_len) / 250 != done / 250 {
+                    eprintln!("  indexed {}/{} files...", done, sources.len());
+                }
+            }
+        }
+        drop(parse_cache);
+        if !coalesced.docs.is_empty() {
+            ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+            store_mutated = true;
         }
         coalesced.flush(&storage)?;
         trace.count("parse_batches", batch_count);
@@ -1200,7 +1410,7 @@ fn cmd_gen_inner(
         // re-index, which only knows about one file), any cache entry whose
         // source file is no longer in the discovered set is gone — prune all
         // anchors it owned and drop the entry.
-        if let Some(live) = live_keys {
+        if let Some(ref live) = live_keys {
             let dead_keys: Vec<String> = cache
                 .entries
                 .keys()
@@ -1209,10 +1419,15 @@ fn cmd_gen_inner(
                 .collect();
             for k in dead_keys {
                 if let Some(entry) = cache.entries.remove(&k) {
+                    cache_mutated = true;
                     stale_anchors.extend(entry.anchors);
                 }
             }
+            let prev_disp_len = cache.dispositions.len();
             cache.dispositions.retain(|key, _| live.contains(key));
+            if cache.dispositions.len() != prev_disp_len {
+                dispositions_changed = true;
+            }
         }
 
         // The journal identifies the reindexed files. A shared anchor can carry
@@ -1226,6 +1441,9 @@ fn cmd_gen_inner(
                 .flat_map(|entry| entry.anchors.iter().map(String::as_str))
                 .collect();
             if !refreshed.is_empty() {
+                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                store_mutated = true;
+                // Keep each storage transaction bounded even on a forced reparse.
                 for (key, entry) in &cache.entries {
                     if !recovery.contains_key(key) {
                         for anchor in &entry.anchors {
@@ -1233,7 +1451,6 @@ fn cmd_gen_inner(
                         }
                     }
                 }
-                // Keep each storage transaction bounded even on a forced reparse.
                 let mut batch = Vec::with_capacity(256);
                 for anchor in refreshed {
                     batch.push(anchor);
@@ -1271,12 +1488,16 @@ fn cmd_gen_inner(
             }
             prune_batch.push(anchor.as_str());
             if prune_batch.len() == 256 {
+                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                store_mutated = true;
                 storage.delete_nodes_bulk(&prune_batch)?;
                 pruned += prune_batch.len();
                 prune_batch.clear();
             }
         }
         if !prune_batch.is_empty() {
+            ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+            store_mutated = true;
             storage.delete_nodes_bulk(&prune_batch)?;
             pruned += prune_batch.len();
         }
@@ -1286,201 +1507,299 @@ fn cmd_gen_inner(
         trace.count("generated_contracts", generated);
         trace.count("skipped_files", skipped);
         trace.count("pruned_symbols", pruned);
-        super::generation_job::checkpoint("git_history", None, None)?;
-        trace.stage("git_history");
-        let cochange = cochange_pairs(&root, &cache);
-        trace.count("cochange_pairs", cochange.len());
-        super::generation_job::checkpoint("linking", None, None)?;
-        trace.stage("linking");
-        let callee_stats = match link_store_edges(
-            &storage,
-            EdgeRecords {
-                calls: &link_records,
-                uses: &use_records,
-                refs: &ref_records,
-                implements: &impl_records,
-                mutates: &mutates_records,
-                member_of: &member_of_records,
-                mentions: &mention_records,
-                supersedes: &supersede_records,
-                demonstrates: &demo_records,
-                terms: &term_records,
-                cochange: &cochange,
-                test_anchors: &test_anchors,
-            },
-        ) {
-            Ok(stats) => stats,
-            Err(e) => {
-                return Err(format!("Failed to link graph edges: {e}").into());
-            }
-        };
 
-        // Additive second pass: include:: directives -> Requires edges. Kept
-        // separate from link_store_edges (which works from anchors only); this
-        // resolves file-wise and put_edges_bulk appends, so prior edges persist.
-        super::generation_job::checkpoint("include_linking", None, None)?;
-        trace.stage("include_linking");
-        if let Err(e) = link_include_edges(&storage, &include_records) {
-            return Err(format!("Failed to link include edges: {e}").into());
-        }
-
-        // Every document write, stale-node prune, and synthesized hub write is
-        // now complete. Synchronize discovered file metadata into SQLite `files`,
-        // publish the lexicon marker last, and durably flush before preparing a
-        // snapshot.
-        super::generation_job::checkpoint("store_flush", None, None)?;
-        trace.stage("store_flush");
-        let mut file_records = Vec::with_capacity(cache.entries.len() + cache.dispositions.len());
-        for (rel_path, entry) in &cache.entries {
-            file_records.push(aden_store::FileRecord {
-                rel_path: rel_path.clone(),
-                mtime: Some(entry.source_mtime),
-                digest: (!entry.source_digest.is_empty()).then(|| entry.source_digest.clone()),
-                disposition: Some("indexed".to_string()),
-            });
-        }
-        for (rel_path, entry) in &cache.dispositions {
-            if cache.entries.contains_key(rel_path) {
-                continue;
-            }
-            file_records.push(aden_store::FileRecord {
-                rel_path: rel_path.clone(),
-                mtime: Some(entry.source_mtime),
-                digest: None,
-                disposition: Some(format!("{:?}", entry.disposition)),
-            });
-        }
-        storage
-            .sync_file_records(&file_records)
-            .map_err(|e| format!("Failed to sync file metadata: {e}"))?;
-        storage
-            .finalize_symbol_lexicon()
-            .map_err(|e| format!("Failed to finalize symbol lexicon: {e}"))?;
-        storage
-            .flush()
-            .map_err(|e| format!("Store flush failed: {}", e))?;
-
-        super::generation_job::checkpoint("extraction_cleanup", None, None)?;
-
-        trace.stage("extraction_cleanup");
-        // Linking is complete. Release extraction-only strings before loading
-        // docs + edges for the read snapshot; retaining both sets made cold
-        // kernel-scale indexing carry the call/reference corpus twice.
-        drop((
-            link_records,
-            use_records,
-            ref_records,
-            include_records,
-            impl_records,
-            mutates_records,
-            member_of_records,
-            mention_records,
-            supersede_records,
-            demo_records,
-            term_records,
-            test_anchors,
-        ));
-        drop(cochange);
-
-        // ADR-011: serialize the read snapshot to its temporary file while
-        // storage is open; publish after the store handle drops so a final store
-        // checkpoint/flush cannot age the store past the snapshot file.
-        super::generation_job::checkpoint("snapshot_prepare", None, None)?;
-        trace.stage("snapshot_prepare");
+        let git_head = current_git_head(&root);
         let snapshot_path = aden_paths::graph_snapshot_file(&root);
-        trace.count("snapshot_prepared", 0);
-        let orphans = if quiet {
-            aden_graph::snapshot::prepare_from_storage(&snapshot_path, &storage)
-                .map(|()| aden_graph::snapshot::OrphanSummary::default())
-        } else {
-            aden_graph::snapshot::prepare_from_storage_with_orphans(&snapshot_path, &storage)
-        }
-        .map_err(|e| format!("Failed to prepare read snapshot: {e}"))?;
-        trace.count("snapshot_prepared", 1);
-        pending_snapshot = Some(snapshot_path);
+        let is_verified_noop = !full_rebuild
+            && !propose
+            && quiet
+            && existing_store
+            && std::env::var_os("ADEN_STORE").is_none()
+            && !pending_recovery
+            && !store_mutated
+            && !cache_mutated
+            && !dispositions_changed
+            && generated == 0
+            && pruned == 0
+            && stale.is_empty()
+            && link_records.is_empty()
+            && use_records.is_empty()
+            && ref_records.is_empty()
+            && include_records.is_empty()
+            && impl_records.is_empty()
+            && mutates_records.is_empty()
+            && member_of_records.is_empty()
+            && mention_records.is_empty()
+            && supersede_records.is_empty()
+            && demo_records.is_empty()
+            && term_records.is_empty()
+            && live_keys.is_some()
+            && prior_lexicon_current
+            && aden_graph::snapshot::has_valid_header(&snapshot_path)
+            && git_head.is_some()
+            && prior_cochange_head.as_deref() == git_head.as_deref()
+            && indexed_source_fingerprint.as_ref().is_some_and(|fp| {
+                prior_manifest.as_ref().is_some_and(|m| {
+                    &m.source_fingerprint == fp
+                        && prior_store_revision.as_deref() == Some(m.graph_revision.as_str())
+                })
+            });
 
-        super::generation_job::checkpoint("cache_write", None, None)?;
-
-        trace.stage("cache_write");
-        save_gen_cache(&cache_path, &cache)?;
-        super::generation_job::checkpoint("summary_and_notices", None, None)?;
-        trace.stage("summary_and_notices");
-
-        // The summary is "summary only" output: shown under --quiet/regen, but
-        // suppressed entirely on the silent refresh-on-read path.
-        if pruned > 0 {
-            progress!(
-                silent,
-                "\nStored {} contracts. Skipped {} unchanged files. Pruned {} stale symbol(s).",
-                generated,
-                skipped,
-                pruned
-            );
-        } else {
+        if is_verified_noop {
+            super::generation_job::checkpoint("git_history", None, None)?;
+            trace.stage("git_history");
+            trace.count("cochange_pairs", 0);
+            super::generation_job::checkpoint("linking", None, None)?;
+            trace.stage("linking");
+            super::generation_job::checkpoint("include_linking", None, None)?;
+            trace.stage("include_linking");
+            super::generation_job::checkpoint("store_flush", None, None)?;
+            trace.stage("store_flush");
+            super::generation_job::checkpoint("extraction_cleanup", None, None)?;
+            trace.stage("extraction_cleanup");
+            super::generation_job::checkpoint("snapshot_prepare", None, None)?;
+            trace.stage("snapshot_prepare");
+            trace.count("snapshot_prepared", 0);
+            super::generation_job::checkpoint("cache_write", None, None)?;
+            trace.stage("cache_write");
+            super::generation_job::checkpoint("summary_and_notices", None, None)?;
+            trace.stage("summary_and_notices");
             progress!(
                 silent,
                 "\nStored {} contracts. Skipped {} unchanged files.",
                 generated,
                 skipped
             );
-        }
-        if skipped == 0 && generated == sources.len() {
-            progress!(
-                silent,
-                "(All files were skipped — nothing changed since last run)"
-            );
-        }
+            super::generation_job::checkpoint("orphan_diagnostics", None, None)?;
+            trace.stage("orphan_diagnostics");
+            super::generation_job::checkpoint("store_close", None, None)?;
+            trace.stage("store_close");
+            drop(storage);
+            super::generation_job::checkpoint("scope_cleanup", None, None)?;
+            trace.stage("scope_cleanup");
+            drop(git_log_handle);
+            pending_snapshot = None;
+            noop_manifest = Some((
+                prior_manifest.as_ref().unwrap().graph_revision.clone(),
+                indexed_source_fingerprint.take().unwrap(),
+            ));
+        } else {
+            super::generation_job::checkpoint("git_history", None, None)?;
+            trace.stage("git_history");
+            let git_log = match git_log_handle.take_join() {
+                Some(log) => log,
+                None => crate::util::fetch_git_cochange_log(&root),
+            };
+            let cochange = crate::util::cochange_pairs_from_log(&cache, git_log.as_deref());
+            trace.count("cochange_pairs", cochange.len());
+            super::generation_job::checkpoint("linking", None, None)?;
+            trace.stage("linking");
+            let callee_stats = match link_store_edges(
+                &storage,
+                EdgeRecords {
+                    calls: &link_records,
+                    uses: &use_records,
+                    refs: &ref_records,
+                    implements: &impl_records,
+                    mutates: &mutates_records,
+                    member_of: &member_of_records,
+                    mentions: &mention_records,
+                    supersedes: &supersede_records,
+                    demonstrates: &demo_records,
+                    terms: &term_records,
+                    cochange: &cochange,
+                    test_anchors: &test_anchors,
+                },
+            ) {
+                Ok(stats) => stats,
+                Err(e) => {
+                    return Err(format!("Failed to link graph edges: {e}").into());
+                }
+            };
 
-        // Notices: a guarded symbol's generated content changed while a durable
-        // overlay annotates it. The store was updated (no drift) and the overlay
-        // is preserved + delivered; the notice asks the author to re-review.
-        if !merge_conflicts.is_empty() {
-            let written = write_merge_proposals(&root, &merge_conflicts);
-            progress!(
-                silent,
-                "{} annotated symbol(s) changed → {} review notice(s) in .aden/proposals/ (your overlay intent is preserved; re-check it in .aden/overlays/).",
-                merge_conflicts.len(),
-                written
-            );
-        }
+            // Additive second pass: include:: directives -> Requires edges. Kept
+            // separate from link_store_edges (which works from anchors only); this
+            // resolves file-wise and put_edges_bulk appends, so prior edges persist.
+            super::generation_job::checkpoint("include_linking", None, None)?;
+            trace.stage("include_linking");
+            if let Err(e) = link_include_edges(&storage, &include_records) {
+                return Err(format!("Failed to link include edges: {e}").into());
+            }
 
-        // Call-graph resolution health. Dropped call sites (unresolved/ambiguous
-        // callees) are exactly where the graph thins out, so surface the counts
-        // on the same summary channel — quiet/regen still shows it, the silent
-        // refresh-on-read path stays silent. Only emit when something dropped to
-        // keep the clean case uncluttered. Counts are per callee reference, not
-        // per built edge (self-calls / collapsed targets inflate `resolved`).
-        if callee_stats.unresolved > 0 || callee_stats.ambiguous > 0 {
-            progress!(
-                silent,
-                "Call graph: {} internal calls linked, {} external (stdlib/other crate — no \
+            // Every document write, stale-node prune, and synthesized hub write is
+            // now complete. Synchronize discovered file metadata into SQLite `files`,
+            // publish the lexicon marker last, and durably flush before preparing a
+            // snapshot.
+            super::generation_job::checkpoint("store_flush", None, None)?;
+            trace.stage("store_flush");
+            let mut file_records =
+                Vec::with_capacity(cache.entries.len() + cache.dispositions.len());
+            for (rel_path, entry) in &cache.entries {
+                file_records.push(aden_store::FileRecord {
+                    rel_path: rel_path.clone(),
+                    mtime: Some(entry.source_mtime),
+                    digest: (!entry.source_digest.is_empty()).then(|| entry.source_digest.clone()),
+                    disposition: Some("indexed".to_string()),
+                });
+            }
+            for (rel_path, entry) in &cache.dispositions {
+                if cache.entries.contains_key(rel_path) {
+                    continue;
+                }
+                file_records.push(aden_store::FileRecord {
+                    rel_path: rel_path.clone(),
+                    mtime: Some(entry.source_mtime),
+                    digest: None,
+                    disposition: Some(format!("{:?}", entry.disposition)),
+                });
+            }
+            storage
+                .sync_file_records(&file_records)
+                .map_err(|e| format!("Failed to sync file metadata: {e}"))?;
+            storage
+                .finish_bulk_load()
+                .map_err(|e| format!("Failed to prepare store indexes: {e}"))?;
+            storage
+                .finalize_symbol_lexicon()
+                .map_err(|e| format!("Failed to finalize symbol lexicon: {e}"))?;
+
+            super::generation_job::checkpoint("extraction_cleanup", None, None)?;
+
+            trace.stage("extraction_cleanup");
+            // Linking is complete. Release extraction-only strings before loading
+            // docs + edges for the read snapshot; retaining both sets made cold
+            // kernel-scale indexing carry the call/reference corpus twice.
+            drop((
+                link_records,
+                use_records,
+                ref_records,
+                include_records,
+                impl_records,
+                mutates_records,
+                member_of_records,
+                mention_records,
+                supersede_records,
+                demo_records,
+                term_records,
+                test_anchors,
+            ));
+            drop(cochange);
+
+            // ADR-011: serialize the read snapshot to its temporary file while
+            // storage is open; publish after the store handle drops so a final store
+            // checkpoint/flush cannot age the store past the snapshot file.
+            super::generation_job::checkpoint("snapshot_prepare", None, None)?;
+            trace.stage("snapshot_prepare");
+            trace.count("snapshot_prepared", 0);
+            let (orphans, prepared_revision) = if quiet {
+                aden_graph::snapshot::prepare_from_storage_with_revision(&snapshot_path, &storage)
+                    .map(|rev| (aden_graph::snapshot::OrphanSummary::default(), rev))
+            } else {
+                aden_graph::snapshot::prepare_from_storage_with_orphans_and_revision(
+                    &snapshot_path,
+                    &storage,
+                )
+            }
+            .map_err(|e| format!("Failed to prepare read snapshot: {e}"))?;
+            if git_log.is_some()
+                && let Some(ref head) = pre_parse_git_head
+            {
+                storage
+                    .put_meta("cochange_git_head", head)
+                    .map_err(|e| format!("Failed to record cochange git head: {e}"))?;
+            }
+            storage
+                .put_meta("graph_revision", &prepared_revision)
+                .map_err(|e| format!("Failed to record graph revision: {e}"))?;
+            storage
+                .flush()
+                .map_err(|e| format!("Store flush failed: {}", e))?;
+            trace.count("snapshot_prepared", 1);
+            pending_snapshot = Some((snapshot_path, prepared_revision));
+
+            super::generation_job::checkpoint("cache_write", None, None)?;
+
+            trace.stage("cache_write");
+            save_gen_cache(&cache_path, &cache)?;
+            super::generation_job::checkpoint("summary_and_notices", None, None)?;
+            trace.stage("summary_and_notices");
+
+            // The summary is "summary only" output: shown under --quiet/regen, but
+            // suppressed entirely on the silent refresh-on-read path.
+            if pruned > 0 {
+                progress!(
+                    silent,
+                    "\nStored {} contracts. Skipped {} unchanged files. Pruned {} stale symbol(s).",
+                    generated,
+                    skipped,
+                    pruned
+                );
+            } else {
+                progress!(
+                    silent,
+                    "\nStored {} contracts. Skipped {} unchanged files.",
+                    generated,
+                    skipped
+                );
+            }
+            if skipped > 0 && skipped == sources.len() && generated == 0 {
+                progress!(
+                    silent,
+                    "(All files were skipped — nothing changed since last run)"
+                );
+            }
+
+            // Notices: a guarded symbol's generated content changed while a durable
+            // overlay annotates it. The store was updated (no drift) and the overlay
+            // is preserved + delivered; the notice asks the author to re-review.
+            if !merge_conflicts.is_empty() {
+                let written = write_merge_proposals(&root, &merge_conflicts);
+                progress!(
+                    silent,
+                    "{} annotated symbol(s) changed → {} review notice(s) in .aden/proposals/ (your overlay intent is preserved; re-check it in .aden/overlays/).",
+                    merge_conflicts.len(),
+                    written
+                );
+            }
+
+            // Call-graph resolution health. Dropped call sites (unresolved/ambiguous
+            // callees) are exactly where the graph thins out, so surface the counts
+            // on the same summary channel — quiet/regen still shows it, the silent
+            // refresh-on-read path stays silent. Only emit when something dropped to
+            // keep the clean case uncluttered. Counts are per callee reference, not
+            // per built edge (self-calls / collapsed targets inflate `resolved`).
+            if callee_stats.unresolved > 0 || callee_stats.ambiguous > 0 {
+                progress!(
+                    silent,
+                    "Call graph: {} internal calls linked, {} external (stdlib/other crate — no \
                  project symbol), {} polymorphic (name defined in several places, e.g. \
                  new/from/trait methods — left unlinked to avoid false edges).",
-                callee_stats.resolved,
-                callee_stats.unresolved,
-                callee_stats.ambiguous
-            );
-        }
+                    callee_stats.resolved,
+                    callee_stats.unresolved,
+                    callee_stats.ambiguous
+                );
+            }
 
-        super::generation_job::checkpoint("orphan_diagnostics", None, None)?;
-        trace.stage("orphan_diagnostics");
-        if orphans.total > 0 {
-            eprintln!("\nWARNING: {} orphan symbol(s) detected:", orphans.total);
-            for orphan in &orphans.examples {
-                eprintln!("  - {}", orphan);
+            super::generation_job::checkpoint("orphan_diagnostics", None, None)?;
+            trace.stage("orphan_diagnostics");
+            if orphans.total > 0 {
+                eprintln!("\nWARNING: {} orphan symbol(s) detected:", orphans.total);
+                for orphan in &orphans.examples {
+                    eprintln!("  - {}", orphan);
+                }
+                if orphans.total > orphans.examples.len() {
+                    eprintln!("  ... and {} more", orphans.total - orphans.examples.len());
+                }
+                eprintln!("  Run 'aden heal . --gc' to auto-link or remove orphans");
             }
-            if orphans.total > orphans.examples.len() {
-                eprintln!("  ... and {} more", orphans.total - orphans.examples.len());
-            }
-            eprintln!("  Run 'aden heal . --gc' to auto-link or remove orphans");
+            // Keep the writer lock through DB close, as before, and publish only
+            // after the final engine flush performed by the storage destructor.
+            super::generation_job::checkpoint("store_close", None, None)?;
+            trace.stage("store_close");
+            drop(storage);
+            super::generation_job::checkpoint("scope_cleanup", None, None)?;
+            trace.stage("scope_cleanup");
         }
-        // Keep the writer lock through DB close, as before, and publish only
-        // after the final engine flush performed by the storage destructor.
-        super::generation_job::checkpoint("store_close", None, None)?;
-        trace.stage("store_close");
-        drop(storage);
-        super::generation_job::checkpoint("scope_cleanup", None, None)?;
-        trace.stage("scope_cleanup");
     }
 
     super::generation_job::checkpoint("snapshot_publish", None, None)?;
@@ -1488,12 +1807,12 @@ fn cmd_gen_inner(
     trace.stage("snapshot_publish");
     trace.count("snapshot_published", 0);
     trace.count("freshness_manifest_published", 0);
-    if let Some(snapshot_path) = pending_snapshot {
+    let preserve_search_cache = noop_manifest.is_some();
+    if let Some((snapshot_path, graph_revision)) = pending_snapshot {
         match aden_graph::snapshot::publish_prepared(&snapshot_path) {
             Ok(()) => {
                 trace.count("snapshot_published", 1);
                 if let Some(indexed_source_fingerprint) = indexed_source_fingerprint {
-                    let graph_revision = super::fresh::snapshot_revision(&snapshot_path)?;
                     super::fresh::publish_freshness_manifest(
                         &root,
                         graph_revision,
@@ -1504,15 +1823,20 @@ fn cmd_gen_inner(
             }
             Err(e) => return Err(format!("Failed to publish read snapshot: {e}").into()),
         }
+    } else if let Some((graph_revision, fp)) = noop_manifest {
+        super::fresh::publish_freshness_manifest(&root, graph_revision, fp)?;
+        trace.count("freshness_manifest_published", 1);
     }
 
-    // Invalidate caches after generating so the next query rebuilds
+    // Invalidate caches after generating unless verified no-op left graph untouched.
     super::generation_job::checkpoint("cache_invalidation", None, None)?;
     trace.stage("cache_invalidation");
-    let cache_dir = aden_paths::cache_dir(&root);
-    if cache_dir.exists() {
-        let _ = std::fs::remove_dir_all(&cache_dir);
-        let _ = std::fs::create_dir_all(&cache_dir);
+    if !preserve_search_cache {
+        let cache_dir = aden_paths::cache_dir(&root);
+        if cache_dir.exists() {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            let _ = std::fs::create_dir_all(&cache_dir);
+        }
     }
 
     journal.clear_recovery()?;

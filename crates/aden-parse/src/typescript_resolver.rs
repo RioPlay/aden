@@ -14,8 +14,7 @@
 //!   • Dynamic imports `import('./path')`
 
 use crate::extractor::{
-    CodeSource, LanguageExtractor, infer_project_name, infer_project_root, make_anchor,
-    project_relative_file,
+    CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Parameter, Result};
 use std::path::Path;
@@ -50,16 +49,11 @@ impl LanguageExtractor for TypeScriptResolver {
             .or_else(|_| crate::get_ts_language("javascript"))
             .map_err(|e| aden_core::Error::Parse(format!("language-pack: {}", e)))?;
 
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&language)
-            .map_err(|e| aden_core::Error::Parse(e.to_string()))?;
-        let tree = parser
-            .parse(source, None)
+        let tree = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+            .map_err(|e| aden_core::Error::Parse(e.to_string()))?
             .ok_or_else(|| aden_core::Error::Parse("tree-sitter returned None".to_string()))?;
 
-        let proj_name = infer_project_name(path);
-        let project_root = infer_project_root(path);
+        let (proj_name, project_root) = infer_project_name_and_root(path);
         let file_name_owned = project_relative_file(path, &project_root);
         let file_name = file_name_owned.as_str();
 
@@ -910,58 +904,58 @@ fn resolve_ts_callee(
 }
 
 fn is_ts_std_noise(name: &str) -> bool {
-    const SKIP: &[&str] = &[
-        "console.log",
-        "console.error",
-        "console.warn",
-        "console.info",
-        "console.debug",
-        "console.assert",
-        "console.trace",
-        "Math.abs",
-        "Math.floor",
-        "Math.ceil",
-        "Math.round",
-        "Math.random",
-        "Math.max",
-        "Math.min",
-        "Math.pow",
-        "Math.sqrt",
-        "Array.from",
-        "Array.isArray",
-        "Array.of",
-        "Object.keys",
-        "Object.values",
-        "Object.entries",
-        "Object.assign",
-        "JSON.parse",
-        "JSON.stringify",
-        "setTimeout",
-        "setInterval",
-        "clearTimeout",
-        "clearInterval",
-        "parseInt",
-        "parseFloat",
-        "isNaN",
-        "isFinite",
-        "String.prototype.trim",
-        "String.prototype.split",
-        "String.prototype.slice",
-        "toString",
-        "valueOf",
-        "hasOwnProperty",
-        "require",
-        "module.exports",
-        "exports",
-        "process.exit",
-        "process.nextTick",
-        "Buffer.from",
-        "Buffer.alloc",
-        "Buffer.allocUnsafe",
-        "Date.now",
-        "Date.parse",
-    ];
-    SKIP.contains(&name)
+    matches!(
+        name,
+        "console.log"
+            | "console.error"
+            | "console.warn"
+            | "console.info"
+            | "console.debug"
+            | "console.assert"
+            | "console.trace"
+            | "Math.abs"
+            | "Math.floor"
+            | "Math.ceil"
+            | "Math.round"
+            | "Math.random"
+            | "Math.max"
+            | "Math.min"
+            | "Math.pow"
+            | "Math.sqrt"
+            | "Array.from"
+            | "Array.isArray"
+            | "Array.of"
+            | "Object.keys"
+            | "Object.values"
+            | "Object.entries"
+            | "Object.assign"
+            | "JSON.parse"
+            | "JSON.stringify"
+            | "setTimeout"
+            | "setInterval"
+            | "clearTimeout"
+            | "clearInterval"
+            | "parseInt"
+            | "parseFloat"
+            | "isNaN"
+            | "isFinite"
+            | "String.prototype.trim"
+            | "String.prototype.split"
+            | "String.prototype.slice"
+            | "toString"
+            | "valueOf"
+            | "hasOwnProperty"
+            | "require"
+            | "module.exports"
+            | "exports"
+            | "process.exit"
+            | "process.nextTick"
+            | "Buffer.from"
+            | "Buffer.alloc"
+            | "Buffer.allocUnsafe"
+            | "Date.now"
+            | "Date.parse"
+    )
 }
 
 fn node_text<'a>(node: tree_sitter::Node<'a>, source: &'a str) -> &'a str {

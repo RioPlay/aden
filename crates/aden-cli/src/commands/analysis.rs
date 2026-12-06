@@ -81,6 +81,16 @@ pub(crate) fn augment(path: &std::path::Path, mut value: Value) -> Value {
     super::augment_read_json(path, value)
 }
 
+pub(crate) fn augment_observed(
+    mut value: Value,
+    observation: &super::generate::ReadObservation,
+) -> Value {
+    if let Some(object) = value.as_object_mut() {
+        object.entry("analysis").or_insert_with(|| scope(None));
+    }
+    super::generate::augment_read_json_observed(value, observation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

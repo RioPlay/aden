@@ -136,10 +136,31 @@ impl StableFnv {
         Self(0xcbf29ce484222325)
     }
 
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
+    fn write(&mut self, mut bytes: &[u8]) {
+        const FNV_PRIME: u64 = 0x100000001b3;
+        while bytes.len() >= 8 {
+            let chunk = &bytes[..8];
+            self.0 ^= u64::from(chunk[0]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[1]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[2]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[3]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[4]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[5]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[6]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            self.0 ^= u64::from(chunk[7]);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+            bytes = &bytes[8..];
+        }
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
         }
     }
 
@@ -171,7 +192,7 @@ const FINGERPRINT_INLINE_MAX_BYTES: u64 = 1024 * 1024;
 const FINGERPRINT_BATCH_SIZE: usize = 32;
 
 enum FingerprintedBody {
-    Loaded { meta_len: u64, bytes: Vec<u8> },
+    Loaded { meta_len: u64 },
     Stream { meta_len: u64, file: std::fs::File },
 }
 
@@ -183,8 +204,8 @@ struct FingerprintedEntry<'a> {
 
 /// Content-addressed tree fingerprint. Paths and bytes are both included, so
 /// same-second edits, rename/delete, and equal-sized rewrites cannot look fresh.
-/// Files are read in bounded parallel batches, and files larger than 1 MiB
-/// stream on the main thread so peak RAM stays bounded.
+/// Files are read in bounded parallel batches using recycled per-slot buffers,
+/// and files larger than 1 MiB stream on the main thread so peak RAM stays bounded.
 pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
     let mut sources = discover_source_files_with_relative(root)
@@ -192,11 +213,14 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
+    let mut pool: Vec<Vec<u8>> = (0..FINGERPRINT_BATCH_SIZE).map(|_| Vec::new()).collect();
     for chunk in sources.chunks(FINGERPRINT_BATCH_SIZE) {
         let batch: Vec<FingerprintedEntry<'_>> = chunk
             .par_iter()
+            .zip(pool[..chunk.len()].par_iter_mut())
             .map(
-                |(source, relative)| -> std::io::Result<FingerprintedEntry<'_>> {
+                |((source, relative), slot_buf)| -> std::io::Result<FingerprintedEntry<'_>> {
+                    slot_buf.clear();
                     let c_config =
                         if matches!(source.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
                             Some(
@@ -217,9 +241,11 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
                     let mut reader = std::fs::File::open(source)?;
                     let meta_len = reader.metadata()?.len();
                     let body = if meta_len <= FINGERPRINT_INLINE_MAX_BYTES {
-                        let mut bytes = Vec::with_capacity(meta_len as usize);
-                        reader.read_to_end(&mut bytes)?;
-                        FingerprintedBody::Loaded { meta_len, bytes }
+                        // Reserve meta_len + 1 so read_to_end's final EOF probe never
+                        // triggers a 2 * meta_len geometric reallocation.
+                        slot_buf.reserve((meta_len as usize).saturating_add(1));
+                        reader.read_to_end(slot_buf)?;
+                        FingerprintedBody::Loaded { meta_len }
                     } else {
                         FingerprintedBody::Stream {
                             meta_len,
@@ -235,7 +261,7 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
             )
             .collect::<std::io::Result<Vec<_>>>()?;
 
-        for entry in batch {
+        for (entry, slot_buf) in batch.into_iter().zip(pool[..chunk.len()].iter_mut()) {
             if let Some(config) = entry.c_config {
                 hash.write_len(config.len() as u64);
                 hash.write(config.as_bytes());
@@ -244,10 +270,14 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
             hash.write(entry.relative.as_bytes());
             trace.scanned_file();
             match entry.body {
-                FingerprintedBody::Loaded { meta_len, bytes } => {
+                FingerprintedBody::Loaded { meta_len } => {
                     hash.write_len(meta_len);
-                    hash.write(&bytes);
-                    trace.scanned_bytes(bytes.len());
+                    hash.write(slot_buf);
+                    trace.scanned_bytes(slot_buf.len());
+                    if slot_buf.capacity() > 128 * 1024 {
+                        slot_buf.clear();
+                        slot_buf.shrink_to(64 * 1024);
+                    }
                 }
                 FingerprintedBody::Stream { meta_len, mut file } => {
                     hash.write_len(meta_len);
@@ -267,6 +297,7 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
 }
 
 /// Hash a snapshot file in bounded chunks for the freshness manifest.
+#[cfg(test)]
 pub(crate) fn snapshot_revision(path: &Path) -> std::io::Result<String> {
     let mut reader = std::fs::File::open(path)?;
     let mut hash = StableFnv::new();
@@ -322,6 +353,12 @@ impl FreshnessPaths {
 fn load_manifest(paths: &FreshnessPaths) -> Option<FreshnessManifest> {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::ManifestLoad);
     serde_json::from_slice(&std::fs::read(paths.project_dir.join("freshness.json")).ok()?).ok()
+}
+
+pub(crate) fn current_manifest_if_valid(root: &Path) -> Option<FreshnessManifest> {
+    let manifest: FreshnessManifest =
+        serde_json::from_slice(&std::fs::read(manifest_path(root)).ok()?).ok()?;
+    manifest_policy_is_current(&manifest).then_some(manifest)
 }
 
 pub(crate) fn published_revision(path: &Path) -> Option<String> {
@@ -522,14 +559,112 @@ fn observe_freshness(path: &Path) -> (Freshness, ContextReceipt) {
     } else {
         Freshness::Current
     };
+    let cause =
+        if !current && store.exists() && refresh_cause() == "none" && skip_auto_gen_on_read() {
+            "frozen"
+        } else {
+            refresh_cause()
+        };
     let receipt = ContextReceipt::new()
         .with_freshness(freshness.into())
-        .with_revision(
-            manifest.map(|m| m.graph_revision),
-            observed,
-            refresh_cause(),
-        );
+        .with_revision(manifest.map(|m| m.graph_revision), observed, cause);
     (freshness, receipt)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReadObservation {
+    pub freshness: Freshness,
+    pub receipt: ContextReceipt,
+}
+
+pub(crate) fn observe_read_freshness(path: &Path) -> ReadObservation {
+    let (freshness, receipt) = observe_freshness(path);
+    ReadObservation { freshness, receipt }
+}
+
+pub(crate) fn augment_read_json_observed(
+    value: serde_json::Value,
+    observation: &ReadObservation,
+) -> serde_json::Value {
+    let stale = observation.freshness != Freshness::Current;
+    augment_read_json_for_root(
+        Some(observation.receipt.clone()),
+        stale,
+        observation.freshness,
+        value,
+    )
+}
+
+/// Fast pre-check (no source tree walk) for whether an optimistic JSON read
+/// may defer `ensure_fresh` until post-query freshness observation. Returns the
+/// manifest's expected `graph_revision` so mid-read concurrent regeneration is
+/// detected when post-read observation reports a different revision.
+fn can_attempt_optimistic_read(path: &Path) -> Option<String> {
+    if require_fresh() {
+        return None;
+    }
+    let paths = FreshnessPaths::new(path);
+    let (store, _) = read_store(&paths);
+    if !store.exists() || !Storage::has_current_format_marker(&store) {
+        return None;
+    }
+    let manifest = load_manifest(&paths)?;
+    manifest_policy_is_current(&manifest).then_some(manifest.graph_revision)
+}
+
+/// Avoid scanning the source tree twice on warm JSON reads (`ensure_fresh` +
+/// `augment_read_json`): when a valid store + manifest already exist, run the
+/// read closure first and validate staleness once inside its receipt
+/// observation, falling back to `ensure_fresh_with_policy` + one retry if the
+/// tree is dirty or the read failed before observation.
+pub(crate) fn run_with_optimistic_freshness<T, E, F>(
+    path: &Path,
+    policy: FreshPolicy,
+    use_optimistic: bool,
+    op: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<(T, Option<ReadObservation>), E>,
+{
+    run_with_optimistic_freshness_with(path, use_optimistic, op, |target| {
+        ensure_fresh_with_policy(target, policy);
+    })
+}
+
+fn run_with_optimistic_freshness_with<T, E, F, R>(
+    path: &Path,
+    use_optimistic: bool,
+    mut op: F,
+    mut refresh: R,
+) -> Result<T, E>
+where
+    F: FnMut() -> Result<(T, Option<ReadObservation>), E>,
+    R: FnMut(&Path),
+{
+    if use_optimistic && let Some(expected_rev) = can_attempt_optimistic_read(path) {
+        set_refresh_cause(0);
+        match op() {
+            Ok((value, Some(obs)))
+                if (obs.freshness == Freshness::Current
+                    && obs.receipt.graph_revision.as_deref() == Some(expected_rev.as_str()))
+                    || skip_auto_gen_on_read() =>
+            {
+                return Ok(value);
+            }
+            Ok((value, None)) if skip_auto_gen_on_read() => {
+                return Ok(value);
+            }
+            Err(err) if skip_auto_gen_on_read() => return Err(err),
+            _ => {
+                refresh(path);
+                let (value, _) = op()?;
+                return Ok(value);
+            }
+        }
+    }
+    refresh(path);
+    let (value, _) = op()?;
+    Ok(value)
 }
 
 /// Add legacy freshness fields and the versioned Context Receipt to read JSON.
@@ -973,5 +1108,107 @@ mod skip_auto_gen_tests {
         assert_eq!(Freshness::Current.as_str(), "current");
         assert_eq!(Freshness::Lagging.as_str(), "lagging");
         assert_eq!(Freshness::Snapshot.as_str(), "snapshot");
+    }
+
+    #[test]
+    fn optimistic_read_runs_single_pass_when_current_or_frozen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='opt-read-test'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let src = root.join("lib.rs");
+        std::fs::write(&src, "pub fn one() {}\n").unwrap();
+
+        crate::indexer::r#gen::cmd_gen_silent(root).unwrap();
+        let refresh = |p: &Path| {
+            crate::indexer::r#gen::cmd_gen_silent(p).unwrap();
+        };
+
+        with_env("ADEN_SKIP_AUTO_GEN", None, || {
+            let mut calls = 0usize;
+            let value = run_with_optimistic_freshness_with(
+                root,
+                true,
+                || -> Result<(serde_json::Value, Option<ReadObservation>), ()> {
+                    calls += 1;
+                    let obs = observe_read_freshness(root);
+                    let json = augment_read_json_observed(serde_json::json!({ "ok": true }), &obs);
+                    Ok((json, Some(obs)))
+                },
+                refresh,
+            )
+            .unwrap();
+            assert_eq!(calls, 1, "clean optimistic read must run in one pass");
+            assert_eq!(value["freshness"], "current");
+
+            std::fs::write(&src, "pub fn one() {}\npub fn two() {}\n").unwrap();
+            let mut dirty_calls = 0usize;
+            let refreshed = run_with_optimistic_freshness_with(
+                root,
+                true,
+                || -> Result<(serde_json::Value, Option<ReadObservation>), ()> {
+                    dirty_calls += 1;
+                    let obs = observe_read_freshness(root);
+                    let json = augment_read_json_observed(serde_json::json!({ "ok": true }), &obs);
+                    Ok((json, Some(obs)))
+                },
+                refresh,
+            )
+            .unwrap();
+            assert_eq!(
+                dirty_calls, 2,
+                "dirty optimistic read must refresh and retry once"
+            );
+            assert_eq!(refreshed["freshness"], "current");
+
+            // Concurrent revision bump mid-read on a clean tree must also trigger retry.
+            let mut raced_calls = 0usize;
+            let raced = run_with_optimistic_freshness_with(
+                root,
+                true,
+                || -> Result<(serde_json::Value, Option<ReadObservation>), ()> {
+                    raced_calls += 1;
+                    let mut obs = observe_read_freshness(root);
+                    if raced_calls == 1 {
+                        obs.receipt.graph_revision = Some("0000000000000000".to_string());
+                    }
+                    let json = augment_read_json_observed(serde_json::json!({ "ok": true }), &obs);
+                    Ok((json, Some(obs)))
+                },
+                refresh,
+            )
+            .unwrap();
+            assert_eq!(
+                raced_calls, 2,
+                "revision mismatch mid-read must refresh and retry once"
+            );
+            assert_eq!(raced["freshness"], "current");
+        });
+
+        std::fs::write(
+            &src,
+            "pub fn one() {}\npub fn two() {}\npub fn three() {}\n",
+        )
+        .unwrap();
+        with_env("ADEN_SKIP_AUTO_GEN", Some("1"), || {
+            let mut frozen_calls = 0usize;
+            let frozen = run_with_optimistic_freshness_with(
+                root,
+                true,
+                || -> Result<(serde_json::Value, Option<ReadObservation>), ()> {
+                    frozen_calls += 1;
+                    let obs = observe_read_freshness(root);
+                    let json = augment_read_json_observed(serde_json::json!({ "ok": true }), &obs);
+                    Ok((json, Some(obs)))
+                },
+                refresh,
+            )
+            .unwrap();
+            assert_eq!(frozen_calls, 1, "frozen optimistic read must run once");
+            assert_eq!(frozen["context_receipt"]["refresh_cause"], "frozen");
+        });
     }
 }
