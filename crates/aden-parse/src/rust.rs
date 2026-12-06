@@ -57,6 +57,7 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
     let mut docs = Vec::new();
     let mut doc_scopes = std::collections::HashMap::new();
     let mut scope_imports = std::collections::HashMap::new();
+    let mut scope_aliases = std::collections::HashMap::new();
     let mut has_inline_modules = false;
 
     // Only descend into module item lists, never arbitrary function bodies.
@@ -68,6 +69,7 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
         let mut buffered_comments: Vec<String> = Vec::new();
         let mut import_paths: Vec<String> = Vec::new();
         let mut lexical_imports: Vec<String> = Vec::new();
+        let mut lexical_aliases: Vec<(String, String)> = Vec::new();
 
         for child in children {
             if !child.is_named() {
@@ -94,6 +96,7 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
                     // Self and crate paths are kept as-is.
                     if let Some(arg) = child.child_by_field_name("argument") {
                         collect_use_paths(arg, source, "", &mut import_paths);
+                        collect_use_aliases(arg, source, "", &mut lexical_aliases);
                         // The graph's import format drops aliases. Do not treat
                         // an aliased import as a binding of its original name.
                         if !node_text(arg, source).contains(" as ") {
@@ -247,6 +250,9 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
         }
 
         scope_imports.insert(module_path.clone(), lexical_imports);
+        if !lexical_aliases.is_empty() {
+            scope_aliases.insert(module_path.clone(), lexical_aliases);
+        }
         // Emit a file-level Module document carrying edge::imports for each
         // module-level `use` declaration found.  Prepend so graph traversal sees
         // the file node before its contained symbols.
@@ -283,6 +289,10 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
         }
     }
 
+    if !scope_aliases.is_empty() {
+        expand_use_aliases(&mut docs, &doc_scopes, &scope_aliases);
+    }
+
     if has_inline_modules {
         qualify_local_edge_targets(
             &mut docs,
@@ -297,6 +307,109 @@ pub fn extract_documents_inner(path: &Path, source: &str) -> Result<Vec<Document
         );
     }
     Ok(docs)
+}
+
+/// Expand module-scoped `use path as Alias` bindings in emitted edge targets
+/// before cross-file linking so aliased calls (e.g. `use aden_store::SqliteStorage
+/// as Storage; Storage::open(...)`) resolve to their canonical path unless
+/// shadowed by a same-scope local symbol.
+fn expand_use_aliases(
+    docs: &mut [Document],
+    doc_scopes: &std::collections::HashMap<String, String>,
+    scope_aliases: &std::collections::HashMap<String, Vec<(String, String)>>,
+) {
+    // Track top-level local names per scope so a local definition shadows an
+    // imported alias of the same name.
+    let mut local_names: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for doc in docs.iter() {
+        let Some(scope) = doc_scopes.get(&doc.anchor) else {
+            continue;
+        };
+        if let Some(sym) = doc.anchor.rsplit('#').next() {
+            let rel = if scope.is_empty() {
+                sym
+            } else {
+                sym.strip_prefix(scope)
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    .unwrap_or(sym)
+            };
+            if let Some(head) = rel.split("::").next()
+                && !head.is_empty()
+            {
+                local_names.entry(scope.as_str()).or_default().insert(head);
+            }
+        }
+    }
+    let local_owned: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        local_names
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(str::to_string).collect()))
+            .collect();
+
+    for doc in docs.iter_mut() {
+        let Some(scope) = doc_scopes.get(&doc.anchor) else {
+            continue;
+        };
+        let Some(aliases) = scope_aliases.get(scope) else {
+            continue;
+        };
+        if aliases.is_empty() {
+            continue;
+        }
+        let shadowed = local_owned.get(scope);
+        for block in &mut doc.blocks {
+            let Block::Listing { code, .. } = block else {
+                continue;
+            };
+            *code = code
+                .lines()
+                .map(|line| {
+                    let Some((edge, rest)) = line.split_once('[') else {
+                        return line.to_string();
+                    };
+                    if !matches!(
+                        edge,
+                        "edge::calls"
+                            | "edge::uses"
+                            | "edge::mutates"
+                            | "edge::member_of"
+                            | "edge::implements"
+                    ) {
+                        return line.to_string();
+                    }
+                    let Some(target) = rest.strip_suffix(']') else {
+                        return line.to_string();
+                    };
+                    if target.starts_with("aden://")
+                        || target.starts_with("self.")
+                        || target.starts_with("Self::")
+                        || target.starts_with("crate::")
+                        || target.starts_with("super::")
+                        || target.starts_with("::")
+                    {
+                        return line.to_string();
+                    }
+                    for (alias, canonical) in aliases {
+                        if shadowed.is_some_and(|set| set.contains(alias.as_str())) {
+                            continue;
+                        }
+                        if target == alias {
+                            return format!("{edge}[{canonical}]");
+                        }
+                        if let Some(tail) = target
+                            .strip_prefix(alias.as_str())
+                            .and_then(|s| s.strip_prefix("::"))
+                        {
+                            return format!("{edge}[{canonical}::{tail}]");
+                        }
+                    }
+                    line.to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
 }
 
 /// Resolve only bindings proven within this source file. Keeping unresolved
@@ -1350,6 +1463,69 @@ fn collect_use_paths(node: tree_sitter::Node, source: &str, prefix: &str, out: &
     }
 }
 
+/// Collect `(alias, canonical_path)` pairs from `use path as alias` clauses
+/// (including inside grouped `use foo::{Bar as Baz}` lists). Anonymous `_`
+/// re-exports (`use Trait as _`) are ignored.
+fn collect_use_aliases(
+    node: tree_sitter::Node,
+    source: &str,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match node.kind() {
+        "use_as_clause" => {
+            if let (Some(p), Some(a)) = (
+                node.child_by_field_name("path"),
+                node.child_by_field_name("alias"),
+            ) {
+                let alias = node_text(a, source).trim();
+                if alias.is_empty() || alias == "_" {
+                    return;
+                }
+                let path_text = node_text(p, source).trim();
+                let canonical = if path_text == "self" {
+                    prefix.to_string()
+                } else if prefix.is_empty() {
+                    path_text.to_string()
+                } else {
+                    format!("{prefix}::{path_text}")
+                };
+                if !canonical.is_empty() {
+                    let pair = (alias.to_string(), canonical);
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+        }
+        "scoped_use_list" => {
+            let path_part = node
+                .child_by_field_name("path")
+                .map(|p| node_text(p, source).to_string())
+                .unwrap_or_default();
+            let new_prefix = if prefix.is_empty() {
+                path_part
+            } else if path_part.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}::{path_part}")
+            };
+            if let Some(list) = node.child_by_field_name("list") {
+                collect_use_aliases(list, source, &new_prefix, out);
+            }
+        }
+        "use_list" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.is_named() {
+                    collect_use_aliases(child, source, prefix, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Collect real call expressions, including expressions inside common assertion
 /// macros. Unknown macros remain opaque; this is not arbitrary macro expansion.
 fn extract_call_sites(node: tree_sitter::Node, source: &str) -> Vec<(String, usize)> {
@@ -2345,5 +2521,27 @@ fn caller() {
         let calls = extract_call_sites(tree.root_node(), &source);
         assert!(calls.iter().any(|(name, _)| name == "outside"));
         assert!(!calls.iter().any(|(name, _)| name == "inside"));
+    }
+
+    #[test]
+    fn use_as_alias_expands_edge_call_targets() {
+        let source = r#"
+use store_pkg::SqliteStorage as Storage;
+
+pub fn open_store(path: &str, rev: &str) -> Storage {
+    Storage::open_read_only_pinned_revision(path, rev)
+}
+"#;
+        let (_tmp, docs) = inline_fixture(source);
+        let caller = docs
+            .iter()
+            .find(|d| d.anchor.ends_with("#open_store"))
+            .expect("open_store doc");
+        let listing = listing_text(caller);
+        assert!(
+            listing
+                .contains("edge::calls[store_pkg::SqliteStorage::open_read_only_pinned_revision]"),
+            "expected expanded alias call; got:\n{listing}"
+        );
     }
 }
