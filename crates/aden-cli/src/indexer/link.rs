@@ -530,6 +530,138 @@ fn pick_imported_symbol<'a>(
     Ok(None)
 }
 
+/// Extract a simple Rust type-path target from a `NodeType::Type` alias
+/// document (`Kind = TypeAlias`, `Aliases = <rhs>`). Strips balanced `<...>`
+/// generics and rejects non-path type expressions (tuples, references, `dyn`,
+/// `fn(...)`, slices) so only deterministic type-path rewrites are attempted.
+fn extract_simple_type_alias_target(doc: &aden_core::Document) -> Option<String> {
+    if doc.node_type != aden_core::NodeType::Type {
+        return None;
+    }
+    let mut is_type_alias = false;
+    let mut alias_rhs: Option<&str> = None;
+    for block in &doc.blocks {
+        let aden_core::Block::Table(table) = block else {
+            continue;
+        };
+        for row in &table.rows {
+            if row.len() < 2 {
+                continue;
+            }
+            if row[0] == "Kind" && row[1] == "TypeAlias" {
+                is_type_alias = true;
+            } else if row[0] == "Aliases" {
+                alias_rhs = Some(row[1].as_str());
+            }
+        }
+    }
+    if !is_type_alias {
+        return None;
+    }
+    let rhs = alias_rhs?;
+    let stripped = strip_balanced_generics(rhs.trim());
+    let trimmed = stripped.trim().trim_start_matches("::");
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        || trimmed.split("::").any(str::is_empty)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve a `::`-qualified static/associated call whose receiver is a Rust
+/// `type Alias = Target;` (e.g. `Storage::open_read_only_pinned_revision` or
+/// `aden_store::Storage::open_read_only_pinned_revision` where
+/// `pub type Storage = SqliteStorage;`).
+///
+/// Follows up to `MAX_TYPE_ALIAS_HOPS` chained aliases, resolving each RHS in
+/// the defining alias's own crate/file context so cross-crate decoys cannot
+/// hijack resolution. Returns `Ok(None)` immediately (zero store reads) when
+/// the receiver type is not an indexed symbol.
+fn resolve_type_alias_callee<'a, I: NameLookup<'a> + ?Sized>(
+    callee: &str,
+    caller: &str,
+    name_index: &I,
+    lookup_alias: &mut impl FnMut(&'a str) -> Result<Option<String>, StoreError>,
+) -> Result<Option<&'a str>, StoreError> {
+    const MAX_TYPE_ALIAS_HOPS: usize = 3;
+    if callee.starts_with("aden://module/") || !callee.contains("::") {
+        return Ok(None);
+    }
+    let norm = strip_balanced_generics(callee);
+    let Some((initial_type_path, method)) = norm.rsplit_once("::") else {
+        return Ok(None);
+    };
+    if initial_type_path.is_empty() || !is_plain_ident(method) {
+        return Ok(None);
+    }
+
+    let mut current_type_path = initial_type_path.to_string();
+    let mut current_caller = caller;
+    let mut visited: Vec<&'a str> = Vec::with_capacity(MAX_TYPE_ALIAS_HOPS);
+
+    for _ in 0..MAX_TYPE_ALIAS_HOPS {
+        let caller_file = anchor_file(current_caller);
+        let caller_crate = module_from_anchor(current_caller);
+        let alias_anchor = if let Some((head, _)) = current_type_path.split_once("::") {
+            let type_name = current_type_path
+                .rsplit("::")
+                .next()
+                .unwrap_or(current_type_path.as_str());
+            let expected_crate = match head {
+                "crate" | "self" | "super" => caller_crate,
+                "" => None,
+                other => Some(other),
+            };
+            let Some(cands) = name_index.get_cands(type_name) else {
+                return Ok(None);
+            };
+            let Some(expected_crate) = expected_crate else {
+                return Ok(None);
+            };
+            let matched: Vec<&'a str> = cands
+                .iter()
+                .copied()
+                .filter(|c| {
+                    module_from_anchor(c).is_some_and(|m| crate_names_match(m, expected_crate))
+                })
+                .collect();
+            if matched.len() == 1 {
+                Some(matched[0])
+            } else {
+                pick_local(&matched, caller_file, caller_crate)
+            }
+        } else {
+            name_index
+                .get_cands(current_type_path.as_str())
+                .and_then(|cands| pick_local(cands, caller_file, caller_crate))
+        };
+
+        let Some(alias_anchor) = alias_anchor else {
+            return Ok(None);
+        };
+        if visited.contains(&alias_anchor) {
+            return Ok(None);
+        }
+        visited.push(alias_anchor);
+
+        let Some(target_type) = lookup_alias(alias_anchor)? else {
+            return Ok(None);
+        };
+        let rewritten = format!("{target_type}::{method}");
+        if let Some(hit) = resolve_callee(&rewritten, alias_anchor, name_index) {
+            return Ok(Some(hit));
+        }
+        current_type_path = target_type;
+        current_caller = alias_anchor;
+    }
+
+    Ok(None)
+}
+
 fn resolve_callee_with_files<'a, I: NameLookup<'a> + ?Sized>(
     callee: &str,
     caller: &str,
@@ -1216,16 +1348,33 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         callable_anchors.insert(anchor, callable);
         Ok(callable)
     };
+    let mut type_alias_cache: HashMap<&str, Option<String>> = HashMap::new();
+    let mut lookup_type_alias = |anchor| -> Result<Option<String>, StoreError> {
+        if let Some(cached) = type_alias_cache.get(anchor) {
+            return Ok(cached.clone());
+        }
+        let target = storage
+            .get_document(anchor)?
+            .as_ref()
+            .and_then(extract_simple_type_alias_target);
+        type_alias_cache.insert(anchor, target.clone());
+        Ok(target)
+    };
     let mut callee_stats = CalleeStats::default();
     for (anchor, callees) in link_records {
         for callee in callees {
-            match resolve_callee_with_files(
+            let mut resolved = resolve_callee_with_files(
                 callee,
                 anchor,
                 &name_index,
                 &ts_files,
                 &mut is_callable,
-            )? {
+            )?;
+            if resolved.is_none() {
+                resolved =
+                    resolve_type_alias_callee(callee, anchor, &name_index, &mut lookup_type_alias)?;
+            }
+            match resolved {
                 Some(target) if target != anchor.as_str() => {
                     callee_stats.resolved += 1;
                     edges.push((anchor.clone(), target.to_string(), EdgeType::Calls));
