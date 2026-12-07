@@ -73,7 +73,7 @@ pub use output_profile::OutputProfile;
 #[cfg(feature = "watch")]
 pub use query::cmd_watch;
 pub use query::{QueryOptions, cmd_ask, cmd_asm, cmd_check, cmd_query, cmd_query_adq};
-pub use read::cmd_read;
+pub use read::{cmd_read, cmd_read_batch};
 pub use ready::cmd_ready;
 pub use review::{cmd_review, cmd_review_since};
 pub use scope::{cmd_scope, cmd_scope_agents};
