@@ -142,3 +142,77 @@ fn generation_error_stderr_is_unchanged() {
     assert!(traces(&failed, "aden_gen_trace").is_empty());
     assert_eq!(failed.stderr, plain.stderr);
 }
+
+#[test]
+fn warm_noop_gen_hits_fast_path_for_quiet_and_normal_even_after_mtime_touch() {
+    let root = project();
+    // Initialize a git repo so cochange_git_head matches on warm runs.
+    let git_ok = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(root.path())
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&status.stderr)
+        );
+    };
+    git_ok(&["init", "-q"]);
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-q", "-m", "init"]);
+
+    let data = tempfile::tempdir().unwrap();
+    let cold = run(root.path(), data.path(), &["gen", "."], true, false);
+    assert!(
+        cold.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+
+    // Touch lib.rs mtime forward by 60s without changing its bytes.
+    let lib = root.path().join("lib.rs");
+    let touched = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&lib)
+        .unwrap()
+        .set_modified(touched)
+        .unwrap();
+
+    // Both `--quiet` and normal `gen .` must take the early no-op fast path.
+    for (label, args) in [
+        ("quiet", &["gen", ".", "--quiet"][..]),
+        ("normal", &["gen", "."][..]),
+    ] {
+        let out = run(root.path(), data.path(), args, true, false);
+        assert!(
+            out.status.success(),
+            "{label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reports = traces(&out, "aden_gen_trace");
+        assert_eq!(reports.len(), 1, "{label}: expected 1 gen trace");
+        assert_eq!(
+            reports[0]["counts"]["parse_batches"], 0,
+            "{label}: warm no-op should skip parsing even after mtime-only touch"
+        );
+        assert_eq!(
+            reports[0]["counts"]["snapshot_prepared"], 0,
+            "{label}: warm no-op should skip snapshot rewrite"
+        );
+        if label == "normal" {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("All files were skipped"),
+                "normal warm no-op should preserve skip summary; got: {stdout}"
+            );
+        }
+    }
+}

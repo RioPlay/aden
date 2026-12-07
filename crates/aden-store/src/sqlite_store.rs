@@ -1649,6 +1649,45 @@ impl SqliteStorage {
         spans.retain(|(_, span)| matches_file(&span.file));
         Ok(spans)
     }
+
+    /// Count isolated document nodes (no incoming or outgoing edge to another
+    /// document node) and return up to `max_examples` anchors in ascending
+    /// anchor order. Uses the `nodes` and `edges` indexes directly without
+    /// loading document blobs or full edge lists.
+    pub fn summarize_orphans(
+        &self,
+        max_examples: usize,
+    ) -> Result<(usize, Vec<String>), StoreError> {
+        let conn = self.lock_read_conn();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT n.anchor \
+                 FROM nodes n \
+                 WHERE n.has_doc = 1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM edges e \
+                       JOIN nodes other ON other.id = e.dst_id AND other.has_doc = 1 \
+                       WHERE e.src_id = n.id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM edges e \
+                       JOIN nodes other ON other.id = e.src_id AND other.has_doc = 1 \
+                       WHERE e.dst_id = n.id \
+                   ) \
+                 ORDER BY n.anchor ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+        let mut total = 0usize;
+        let mut examples = Vec::with_capacity(max_examples);
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            if examples.len() < max_examples {
+                examples.push(row.get::<_, String>(0).map_err(map_sqlite_err)?);
+            }
+            total += 1;
+        }
+        Ok((total, examples))
+    }
 }
 
 impl GraphStorage for SqliteStorage {

@@ -468,8 +468,7 @@ fn cmd_gen_inner(
         let store_str = store_path
             .to_str()
             .expect("Store path should be valid UTF-8");
-        if quiet
-            && !force
+        if !force
             && !propose
             && !path.is_file()
             && store_path.exists()
@@ -491,16 +490,21 @@ fn cmd_gen_inner(
                     .map(|d| d.as_secs())
                     .unwrap_or(0)
             };
+            // Indexed source bytes and C/H macro configs are already proven
+            // identical by `prior_manifest.source_fingerprint == indexed_fp`;
+            // requiring mtime equality here would permanently defeat the fast
+            // path after `git checkout` or `touch` without content changes.
             let cache_matches_tree = cache.entries.len() == sources.len()
                 && cache.dispositions.len() == discovered.len().saturating_sub(sources.len())
                 && discovered.iter().all(|file| {
                     let key = crate::util::project_relative_key(&root, &file.path);
-                    let mtime_secs = mtime_of(&file.path);
                     if file.disposition.is_indexed() {
-                        cache.entries.get(&key).is_some_and(|entry| {
-                            !entry.source_digest.is_empty() && entry.source_mtime == mtime_secs
-                        })
+                        cache
+                            .entries
+                            .get(&key)
+                            .is_some_and(|entry| !entry.source_digest.is_empty())
                     } else {
+                        let mtime_secs = mtime_of(&file.path);
                         let source_path = file.path.to_string_lossy();
                         !cache.entries.contains_key(&key)
                             && cache.dispositions.get(&key).is_some_and(|existing| {
@@ -523,6 +527,11 @@ fn cmd_gen_inner(
                     .as_deref()
                     == Some(aden_store::SYMBOL_LEXICON_VERSION)
             {
+                let orphans = if quiet {
+                    None
+                } else {
+                    ro.summarize_orphans(5).ok()
+                };
                 drop(ro);
                 trace.count("parse_batches", 0);
                 trace.count("peak_parse_batch_files", 0);
@@ -543,6 +552,15 @@ fn cmd_gen_inner(
                     0,
                     sources.len()
                 );
+                if !quiet && !sources.is_empty() {
+                    progress!(
+                        silent,
+                        "(All files were skipped — nothing changed since last run)"
+                    );
+                }
+                if let Some((total, examples)) = orphans {
+                    emit_orphan_warnings(total, &examples);
+                }
                 journal.clear_recovery()?;
                 drop(writer_lease);
                 trace.finish();
@@ -1512,7 +1530,6 @@ fn cmd_gen_inner(
         let snapshot_path = aden_paths::graph_snapshot_file(&root);
         let is_verified_noop = !full_rebuild
             && !propose
-            && quiet
             && existing_store
             && std::env::var_os("ADEN_STORE").is_none()
             && !pending_recovery
@@ -1570,8 +1587,17 @@ fn cmd_gen_inner(
                 generated,
                 skipped
             );
+            if !quiet && skipped > 0 && skipped == sources.len() && generated == 0 {
+                progress!(
+                    silent,
+                    "(All files were skipped — nothing changed since last run)"
+                );
+            }
             super::generation_job::checkpoint("orphan_diagnostics", None, None)?;
             trace.stage("orphan_diagnostics");
+            if !quiet && let Ok((total, examples)) = storage.summarize_orphans(5) {
+                emit_orphan_warnings(total, &examples);
+            }
             super::generation_job::checkpoint("store_close", None, None)?;
             trace.stage("store_close");
             drop(storage);
@@ -1782,16 +1808,7 @@ fn cmd_gen_inner(
 
             super::generation_job::checkpoint("orphan_diagnostics", None, None)?;
             trace.stage("orphan_diagnostics");
-            if orphans.total > 0 {
-                eprintln!("\nWARNING: {} orphan symbol(s) detected:", orphans.total);
-                for orphan in &orphans.examples {
-                    eprintln!("  - {}", orphan);
-                }
-                if orphans.total > orphans.examples.len() {
-                    eprintln!("  ... and {} more", orphans.total - orphans.examples.len());
-                }
-                eprintln!("  Run 'aden heal . --gc' to auto-link or remove orphans");
-            }
+            emit_orphan_warnings(orphans.total, &orphans.examples);
             // Keep the writer lock through DB close, as before, and publish only
             // after the final engine flush performed by the storage destructor.
             super::generation_job::checkpoint("store_close", None, None)?;
@@ -1849,6 +1866,20 @@ fn cmd_gen_inner(
         );
     }
     Ok(())
+}
+
+fn emit_orphan_warnings(total: usize, examples: &[String]) {
+    if total == 0 {
+        return;
+    }
+    eprintln!("\nWARNING: {} orphan symbol(s) detected:", total);
+    for orphan in examples {
+        eprintln!("  - {}", orphan);
+    }
+    if total > examples.len() {
+        eprintln!("  ... and {} more", total - examples.len());
+    }
+    eprintln!("  Run 'aden heal . --gc' to auto-link or remove orphans");
 }
 
 #[cfg(test)]
