@@ -7,10 +7,13 @@ use super::AgentCliError;
 use aden_core::source::{SourceError, StoredSourceReader, read_direct_source};
 use memchr::memchr_iter;
 use serde_json::json;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 // Even JSON's worst-case escaping fits comfortably inside MCP's 64 KiB ceiling.
 const MAX_TEXT_BYTES: usize = 8192;
+const MAX_BATCH_RANGES: usize = 16;
+const MAX_BATCH_TEXT_BYTES: usize = 16384;
 
 fn read_error(code: &'static str, message: &str) -> AgentCliError {
     AgentCliError::new(
@@ -188,6 +191,230 @@ pub fn cmd_read(
     Ok(())
 }
 
+/// Parse a batch range spec `file[:start[-end]]`.
+///
+/// Splits from the right on `:` only when the trailing segment looks like a
+/// line or line-range (`N` or `N-M`, ASCII digits and `-`). That keeps files
+/// without a range working (`src/lib.rs`) while surfacing malformed ranges
+/// (`src/lib.rs:0-5` or `src/lib.rs:20-10`) as `invalid_read_range`.
+fn parse_range_spec(spec: &str) -> Result<(&str, usize, Option<usize>), AgentCliError> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(read_error(
+            "invalid_read_range",
+            "Empty range specification",
+        ));
+    }
+    if let Some((file_part, range_part)) = trimmed.rsplit_once(':')
+        && !file_part.is_empty()
+        && !range_part.is_empty()
+        && range_part.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        if let Some((start_s, end_s)) = range_part.split_once('-') {
+            let start = start_s.parse::<usize>().map_err(|_| {
+                read_error("invalid_read_range", &format!("Invalid range in '{spec}'"))
+            })?;
+            let end = end_s.parse::<usize>().map_err(|_| {
+                read_error("invalid_read_range", &format!("Invalid range in '{spec}'"))
+            })?;
+            if start == 0 || end < start {
+                return Err(read_error(
+                    "invalid_read_range",
+                    &format!("Invalid 1-based line range in '{spec}'"),
+                ));
+            }
+            return Ok((file_part, start, Some(end)));
+        }
+        let start = range_part.parse::<usize>().map_err(|_| {
+            read_error(
+                "invalid_read_range",
+                &format!("Invalid start line in '{spec}'"),
+            )
+        })?;
+        if start == 0 {
+            return Err(read_error(
+                "invalid_read_range",
+                &format!("Start line must be >= 1 in '{spec}'"),
+            ));
+        }
+        return Ok((file_part, start, None));
+    }
+    Ok((trimmed, 1, None))
+}
+
+/// Read up to 16 `file[:start[-end]]` ranges in a single call, deduplicating
+/// file reads and enforcing a shared byte budget across the batch.
+pub fn cmd_read_batch(
+    ranges: &[String],
+    path: &Path,
+    max_bytes: usize,
+    json_output: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if ranges.is_empty() || ranges.len() > MAX_BATCH_RANGES {
+        return Err(read_error(
+            "invalid_read_range",
+            "Batch read requires between 1 and 16 ranges",
+        )
+        .into());
+    }
+    if !(1..=MAX_BATCH_TEXT_BYTES).contains(&max_bytes) {
+        return Err(read_error(
+            "invalid_read_range",
+            "Batch max_bytes must be between 1 and 16384",
+        )
+        .into());
+    }
+
+    // Deduplicate file I/O and hashing when multiple ranges reference the same file.
+    let mut file_cache: HashMap<String, (PathBuf, PathBuf, String, String, usize)> = HashMap::new();
+    let mut root_display: Option<String> = None;
+    let mut remaining_bytes = max_bytes;
+    let mut batch_truncated = false;
+    let mut items: Vec<serde_json::Value> = Vec::with_capacity(ranges.len());
+
+    for spec in ranges {
+        if remaining_bytes == 0 {
+            batch_truncated = true;
+            break;
+        }
+        let (file_str, start_line, end_line_opt) = parse_range_spec(spec)?;
+        if !file_cache.contains_key(file_str) {
+            let (root, real_path, content) =
+                read_direct_source(path, Path::new(file_str)).map_err(source_error)?;
+            let bytes = content.as_bytes();
+            let source_hash = aden_core::stable_hash(bytes);
+            let line_breaks = memchr_iter(b'\n', bytes).count();
+            let total_lines =
+                line_breaks + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+            if root_display.is_none() {
+                root_display = Some(
+                    aden_paths::strip_verbatim(&root)
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            file_cache.insert(
+                file_str.to_string(),
+                (root, real_path, content, source_hash, total_lines),
+            );
+        }
+        let (root, real_path, content, source_hash, total_lines) = &file_cache[file_str];
+        let bytes = content.as_bytes();
+        let total_lines = *total_lines;
+        if start_line > total_lines && !(total_lines == 0 && start_line == 1) {
+            return Err(read_error(
+                "source_range_unavailable",
+                &format!("Start line is beyond the end of '{file_str}'"),
+            )
+            .into());
+        }
+        let end_line = end_line_opt.unwrap_or_else(|| start_line.saturating_add(199));
+        let selected_end = end_line.min(total_lines);
+        let start_byte = if total_lines == 0 {
+            0
+        } else {
+            line_start(bytes, start_line)
+        };
+        let mut end_byte = start_byte;
+        let mut actual_end: Option<usize> = None;
+        let mut truncated = false;
+        let mut last_line_complete = true;
+        for (index, line) in content[start_byte..].split_inclusive('\n').enumerate() {
+            let number = start_line + index;
+            if number > selected_end {
+                break;
+            }
+            let available = remaining_bytes - (end_byte - start_byte);
+            if line.len() > available {
+                let mut cut = available;
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                if cut > 0 {
+                    end_byte += cut;
+                    actual_end = Some(number);
+                    last_line_complete = false;
+                }
+                truncated = true;
+                break;
+            }
+            end_byte += line.len();
+            actual_end = Some(number);
+        }
+        let text = &content[start_byte..end_byte];
+        remaining_bytes = remaining_bytes.saturating_sub(text.len());
+        if truncated {
+            batch_truncated = true;
+        }
+        let file_key = crate::util::project_relative_key(root, real_path);
+        if !json_output {
+            let range_label = match actual_end {
+                Some(end) => format!("{file_key}:{start_line}-{end}"),
+                None => format!("{file_key}:{start_line}"),
+            };
+            println!("=== {range_label} ===");
+            print!("{text}");
+            if !text.ends_with('\n') && !text.is_empty() {
+                println!();
+            }
+            continue;
+        }
+        let root_str = root_display.as_deref().unwrap_or(".");
+        items.push(json!({
+            "spec": spec,
+            "truncated": truncated,
+            "next_byte": truncated.then_some(end_byte),
+            "continuation": truncated.then(|| json!({
+                "file": file_str,
+                "path": root_str,
+                "start_byte": end_byte,
+                "end_line": end_line,
+                "expected_hash": source_hash,
+                "max_bytes": MAX_TEXT_BYTES,
+            })),
+            "source": {
+                "state": if truncated { "clipped" } else { "complete" },
+                "file": file_key,
+                "source_hash": source_hash,
+                "hash_algorithm": "aden-core-stable-v1",
+                "file_bytes": content.len(),
+                "total_lines": total_lines,
+                "requested_start_line": start_line,
+                "requested_end_line": end_line,
+                "start_line": actual_end.map(|_| start_line),
+                "end_line": actual_end,
+                "start_byte": start_byte,
+                "end_byte": end_byte,
+                "returned_bytes": text.len(),
+                "last_line_complete": last_line_complete,
+                "text": text,
+            },
+        }));
+    }
+
+    if !json_output {
+        if batch_truncated {
+            eprintln!(
+                "Batch source excerpt clipped by max_bytes ({max_bytes}); use --json for continuation details."
+            );
+        }
+        return Ok(());
+    }
+
+    let report = json!({
+        "schema_version": 1,
+        "result_state": if batch_truncated { "truncated" } else { "complete" },
+        "root": root_display.unwrap_or_else(|| path.to_string_lossy().into_owned()),
+        "observation": "file_bytes_read",
+        "truncated": batch_truncated,
+        "returned": items.len(),
+        "total": ranges.len(),
+        "items": items,
+    });
+    crate::read_worker::emit_machine_body(serde_json::to_string(&report)?);
+    Ok(())
+}
+
 fn line_start(bytes: &[u8], line: usize) -> usize {
     let mut remaining = line - 1;
     if remaining == 0 {
@@ -287,5 +514,48 @@ mod tests {
             );
             assert!(read_stored_source(&root, Path::new("outside.adoc")).is_err());
         }
+    }
+
+    #[test]
+    fn parse_range_spec_handles_valid_and_invalid_specs() {
+        assert_eq!(
+            parse_range_spec("src/lib.rs").unwrap(),
+            ("src/lib.rs", 1, None)
+        );
+        assert_eq!(
+            parse_range_spec("src/lib.rs:15").unwrap(),
+            ("src/lib.rs", 15, None)
+        );
+        assert_eq!(
+            parse_range_spec("src/lib.rs:10-25").unwrap(),
+            ("src/lib.rs", 10, Some(25))
+        );
+        assert!(parse_range_spec("").is_err());
+        assert!(parse_range_spec("src/lib.rs:0").is_err());
+        assert!(parse_range_spec("src/lib.rs:0-5").is_err());
+        assert!(parse_range_spec("src/lib.rs:20-10").is_err());
+    }
+
+    #[test]
+    fn batch_read_handles_multi_file_budget_and_rejects_secrets() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(root.join("b.rs"), "beta1\nbeta2\n").unwrap();
+        std::fs::write(fixture.path().join("outside.rs"), "SECRET=1\n").unwrap();
+
+        let ranges = vec![
+            "a.rs:1-2".to_string(),
+            "a.rs:4-4".to_string(),
+            "b.rs:1-2".to_string(),
+        ];
+        // Normal batch succeeds.
+        cmd_read_batch(&ranges, &root, 4096, true).unwrap();
+        // Tight byte budget clips cleanly without error.
+        cmd_read_batch(&ranges, &root, 10, true).unwrap();
+        // Project boundary still enforced in batch mode.
+        assert!(cmd_read_batch(&["../outside.rs:1-1".to_string()], &root, 4096, true).is_err());
+        assert!(cmd_read_batch(&[], &root, 4096, true).is_err());
     }
 }

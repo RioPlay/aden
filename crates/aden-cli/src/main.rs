@@ -534,11 +534,17 @@ enum Commands {
     Read {
         #[arg(
             value_name = "FILE",
-            help = "File relative to DIR, the exact read boundary"
+            help = "File relative to DIR, the exact read boundary (omit when using --ranges)"
         )]
-        file: PathBuf,
+        file: Option<PathBuf>,
         #[arg(value_name = "DIR", default_value = ".", value_hint = ValueHint::DirPath)]
         path: PathBuf,
+        #[arg(
+            long,
+            value_name = "SPEC",
+            help = "Read multiple file[:start[-end]] ranges in one call (repeatable, up to 16)"
+        )]
+        ranges: Vec<String>,
         #[arg(long, default_value = "1", help = "First line, 1-based and inclusive")]
         start_line: usize,
         #[arg(
@@ -549,7 +555,7 @@ enum Commands {
         #[arg(
             long,
             default_value = "8192",
-            help = "Maximum excerpt bytes, 1 through 8192"
+            help = "Maximum excerpt bytes (1..=8192 single, 1..=16384 batch)"
         )]
         max_bytes: usize,
         #[arg(
@@ -1982,24 +1988,50 @@ fn execute_cli(
         Commands::Read {
             file,
             path,
+            ranges,
             start_line,
             end_line,
             max_bytes,
             expected_hash,
             start_byte,
-        } => commands::cmd_read(
-            &file,
-            &path,
-            commands::read::ReadOptions {
-                start_line,
-                end_line,
-                all_lines: cli.unlimited,
-                max_bytes,
-                expected_hash,
-                start_byte,
-            },
-            machine_json,
-        ),
+        } => {
+            if !ranges.is_empty() {
+                let dir = match file {
+                    Some(pos) if path == std::path::Path::new(".") && pos.is_dir() => pos,
+                    None => path,
+                    Some(_) => {
+                        return Err(commands::AgentCliError::new(
+                            "invalid_read_range",
+                            "Pass either FILE or --ranges, not both",
+                            "Omit FILE when using --ranges, or pass a single FILE without --ranges.",
+                        )
+                        .into());
+                    }
+                };
+                commands::cmd_read_batch(&ranges, &dir, max_bytes, machine_json)
+            } else if let Some(file) = file {
+                commands::cmd_read(
+                    &file,
+                    &path,
+                    commands::read::ReadOptions {
+                        start_line,
+                        end_line,
+                        all_lines: cli.unlimited,
+                        max_bytes,
+                        expected_hash,
+                        start_byte,
+                    },
+                    machine_json,
+                )
+            } else {
+                Err(commands::AgentCliError::new(
+                    "invalid_read_range",
+                    "read requires FILE or --ranges",
+                    "Provide a project-relative FILE or one or more --ranges file[:start[-end]] specs.",
+                )
+                .into())
+            }
+        }
         Commands::Findings {
             path,
             file,
