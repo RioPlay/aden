@@ -63,7 +63,7 @@ use std::path::PathBuf;
 /// 21: Metadata hashes describe the supplied complete parser input. Reparse
 ///     legacy documents that could have captured different physical file bytes.
 /// 22: Rebuild graphs that can retain removed Calls and Tests edges.
-pub const GEN_LOGIC_VERSION: u32 = 22;
+pub const GEN_LOGIC_VERSION: u32 = 23;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]
