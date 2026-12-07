@@ -276,6 +276,7 @@ fn essential_arg_visible(tool: &str, arg: &str) -> bool {
         "read" => matches!(
             arg,
             "file"
+                | "ranges"
                 | "path"
                 | "start_line"
                 | "end_line"
@@ -408,7 +409,6 @@ struct ToolSpec {
 /// defaults to the current project directory, so it is never required.
 fn required_args(tool: &str) -> &'static [&'static str] {
     match tool {
-        "read" => &["file"],
         "ask" => &["question"],
         "search" => &["query"],
         "grep" => &["pattern"],
@@ -527,6 +527,12 @@ fn validate_args(
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
     let present = |k: &str| args.get(k).map(|v| !v.is_null()).unwrap_or(false);
+    if tool == "read" && !present("file") && !present("ranges") {
+        return Err("read requires at least one of `file` or `ranges`".to_string());
+    }
+    if tool == "read" && present("file") && present("ranges") {
+        return Err("read accepts either `file` or `ranges`, not both".to_string());
+    }
     if tool == "locate" && !present("symbol") && !present("caller_of") {
         return Err("locate requires at least one of `symbol` or `caller_of`".to_string());
     }
@@ -583,6 +589,9 @@ fn validate_args(
                 "boolean" => value.is_boolean(),
                 "integer" => value.as_u64().is_some(),
                 "string" => value.is_string(),
+                "array" => value
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty() && items.iter().all(|v| v.is_string())),
                 _ => false,
             };
             if !valid {
@@ -819,6 +828,16 @@ fn build_cli_args(
                     }
                 }
             }
+            "array" => {
+                if let Some(items) = val.as_array() {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            cmd_args.push(flag.clone());
+                            cmd_args.push(s.to_string());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1009,6 +1028,7 @@ fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str>
     if compact {
         return match (tool, arg) {
             ("read", "file") => Some("File"),
+            ("read", "ranges") => Some("Batch file[:start[-end]] ranges"),
             ("read", "path") => Some("Root"),
             ("grep", "limit") => Some("Max"),
             _ => None,
@@ -1016,6 +1036,9 @@ fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str>
     }
     match (tool, arg) {
         ("read", "file") => Some("Source file path relative to project root"),
+        ("read", "ranges") => {
+            Some("Batch of file[:start[-end]] ranges (max 16) to read in one call")
+        }
         (_, "path") => Some("Project directory (defaults to workspace root)"),
         ("locate" | "understand", "symbol") => Some("Symbol name or canonical aden:// anchor"),
         ("asm" | "query", "from") => Some("Starting symbol name or aden:// anchor"),
@@ -1042,6 +1065,9 @@ fn tool_from_spec_for_surface(spec: &ToolSpec, surface: Tier) -> Tool {
         }
         let mut p = serde_json::Map::new();
         p.insert("type".to_string(), serde_json::json!(ty));
+        if ty == "array" {
+            p.insert("items".to_string(), serde_json::json!({ "type": "string" }));
+        }
         if matches!(
             (spec.name, arg_name),
             ("query", "depth" | "max_results") | ("asm", "depth")
@@ -1194,6 +1220,7 @@ static TOOLS: &[ToolSpec] = &[
         description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (workspace root default); exclusions apply. Inclusive 1-based lines; defaults 200 lines, 8192 bytes; 16 MiB cap. Returns text, ranges, change hash, continuation args. No graph-freshness claim.",
         args: &[
             ("file", "string"),
+            ("ranges", "array"),
             ("path", "string"),
             ("start_line", "integer"),
             ("end_line", "integer"),
@@ -2534,7 +2561,7 @@ pub fn agent_response_for_mcp(tool: &str, raw: &str) -> String {
             || (tool == "read"
                 && value["schema_version"] == 1
                 && value["observation"] == "file_bytes_read"
-                && value["source"]["source_hash"].is_string())
+                && (value["source"]["source_hash"].is_string() || value["items"].is_array()))
             || (matches!(tool, "ask" | "asm")
                 && value
                     .get("schema_version")
@@ -5848,6 +5875,33 @@ mod tests {
     fn read_description_and_essential_grep_limit_and_recovery_stub() {
         let server = AdenMcpServer::new(PathBuf::from("."));
         let read_tool = server.get_tool("read").unwrap();
+        let mut args = serde_json::Map::new();
+        assert!(validate_args("read", &args).is_err());
+        args.insert("file".into(), serde_json::json!("a.rs"));
+        args.insert("ranges".into(), serde_json::json!(["a.rs:1-5"]));
+        assert!(validate_args("read", &args).is_err());
+        args.remove("file");
+        args.insert("ranges".into(), serde_json::json!([]));
+        assert!(validate_args("read", &args).is_err());
+        args.insert(
+            "ranges".into(),
+            serde_json::json!(["a.rs:1-5", "b.rs:10-20"]),
+        );
+        assert!(validate_args("read", &args).is_ok());
+        let read_spec = TOOLS.iter().find(|t| t.name == "read").unwrap();
+        let cli = build_cli_args(read_spec, &args, &["--json"]);
+        assert_eq!(
+            cli,
+            vec![
+                "read",
+                "--ranges",
+                "a.rs:1-5",
+                "--ranges",
+                "b.rs:10-20",
+                "--json"
+            ]
+        );
+        let _ = read_tool;
         let desc = read_tool.description.as_deref().unwrap_or("");
         assert!(desc.contains("`file` is the source file"));
         assert!(desc.contains("`path` is the project directory"));
