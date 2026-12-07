@@ -250,3 +250,166 @@ pub fn open_store_with_revision(path: &str, rev: &str) -> Storage {
         "decoy must stay unlinked after incremental gen; got {decoy_callers_after:?}"
     );
 }
+
+#[test]
+fn rust_pub_type_alias_links_cross_crate_caller_and_rejects_decoy() {
+    let store_toml = "[package]\nname = \"store-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let store_lib = r#"
+pub mod sqlite_store;
+pub use sqlite_store::SqliteStorage;
+
+pub type Storage = SqliteStorage;
+"#;
+    let store_sqlite = r#"
+pub struct SqliteStorage;
+impl SqliteStorage {
+    pub fn open_read_only_pinned_revision(_path: &str, _rev: &str) -> Self {
+        SqliteStorage
+    }
+}
+"#;
+    let decoy_toml = "[package]\nname = \"decoy-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let decoy_rs = r#"
+pub struct SqliteStorage;
+impl SqliteStorage {
+    pub fn open_read_only_pinned_revision(_path: &str, _rev: &str) -> Self {
+        SqliteStorage
+    }
+}
+"#;
+    let graph_toml = "[package]\nname = \"graph-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let graph_rs = r#"
+use store_pkg::Storage;
+
+pub fn open_via_bare_alias(path: &str, rev: &str) -> Storage {
+    Storage::open_read_only_pinned_revision(path, rev)
+}
+
+pub fn open_via_qualified_alias(path: &str, rev: &str) -> store_pkg::Storage {
+    store_pkg::Storage::open_read_only_pinned_revision(path, rev)
+}
+"#;
+    let (project, data) = scaffold_files(
+        "rust-pub-type-alias",
+        &[
+            ("crates/store-pkg/Cargo.toml", store_toml),
+            ("crates/store-pkg/src/lib.rs", store_lib),
+            ("crates/store-pkg/src/sqlite_store.rs", store_sqlite),
+            ("crates/decoy-pkg/Cargo.toml", decoy_toml),
+            ("crates/decoy-pkg/src/lib.rs", decoy_rs),
+            ("crates/graph-pkg/Cargo.toml", graph_toml),
+            ("crates/graph-pkg/src/lib.rs", graph_rs),
+        ],
+    );
+
+    // 1. Fresh index
+    run_gen(&project, &data);
+    let real_anchor =
+        "aden://module/store-pkg/src/sqlite_store.rs#SqliteStorage::open_read_only_pinned_revision";
+    let decoy_anchor = "aden://module/decoy-pkg/src#SqliteStorage::open_read_only_pinned_revision";
+
+    let real_callers = direct_call_backlinks(&project, &data, real_anchor);
+    assert!(
+        real_callers
+            .iter()
+            .any(|a| a.ends_with("#open_via_bare_alias"))
+            && real_callers
+                .iter()
+                .any(|a| a.ends_with("#open_via_qualified_alias")),
+        "expected both pub-type alias callers to link to store-pkg; got {real_callers:?}"
+    );
+    let decoy_callers = direct_call_backlinks(&project, &data, decoy_anchor);
+    assert!(
+        decoy_callers.is_empty(),
+        "decoy SqliteStorage must stay unlinked; got {decoy_callers:?}"
+    );
+
+    // 2. Incremental refresh: edit only graph-pkg (store-pkg stays skipped in cache)
+    let updated_graph_rs = format!(
+        "{graph_rs}\npub fn third_caller(p: &str, r: &str) -> Storage {{\n    Storage::open_read_only_pinned_revision(p, r)\n}}\n"
+    );
+    std::fs::write(
+        project.join("crates/graph-pkg/src/lib.rs"),
+        updated_graph_rs,
+    )
+    .unwrap();
+    run_gen(&project, &data);
+
+    let real_callers_after = direct_call_backlinks(&project, &data, real_anchor);
+    assert!(
+        real_callers_after
+            .iter()
+            .any(|a| a.ends_with("#open_via_bare_alias"))
+            && real_callers_after
+                .iter()
+                .any(|a| a.ends_with("#open_via_qualified_alias"))
+            && real_callers_after
+                .iter()
+                .any(|a| a.ends_with("#third_caller")),
+        "expected all three pub-type alias callers after incremental gen; got {real_callers_after:?}"
+    );
+    let decoy_callers_after = direct_call_backlinks(&project, &data, decoy_anchor);
+    assert!(
+        decoy_callers_after.is_empty(),
+        "decoy must stay unlinked after incremental gen; got {decoy_callers_after:?}"
+    );
+}
+
+#[test]
+fn rust_chained_type_alias_resolves_and_ambiguous_bare_alias_stays_unlinked() {
+    let a_toml = "[package]\nname = \"crate-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let a_rs = r#"
+pub struct Real;
+impl Real {
+    pub fn run() {}
+}
+pub type Middle = Real;
+pub type Outer = Middle;
+pub type SharedAlias = Real;
+"#;
+    let b_toml = "[package]\nname = \"crate-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let b_rs = r#"
+pub struct Other;
+impl Other {
+    pub fn run() {}
+}
+pub type SharedAlias = Other;
+"#;
+    let c_toml = "[package]\nname = \"crate-c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let c_rs = r#"
+pub fn call_chained() {
+    Outer::run();
+}
+pub fn call_ambiguous() {
+    SharedAlias::run();
+}
+"#;
+    let (project, data) = scaffold_files(
+        "rust-chained-ambiguous-type-alias",
+        &[
+            ("crates/crate-a/Cargo.toml", a_toml),
+            ("crates/crate-a/src/lib.rs", a_rs),
+            ("crates/crate-b/Cargo.toml", b_toml),
+            ("crates/crate-b/src/lib.rs", b_rs),
+            ("crates/crate-c/Cargo.toml", c_toml),
+            ("crates/crate-c/src/lib.rs", c_rs),
+        ],
+    );
+    run_gen(&project, &data);
+
+    let real_callers = direct_call_backlinks(&project, &data, "aden://module/crate-a/src#Real::run");
+    assert!(
+        real_callers.iter().any(|a| a.ends_with("#call_chained")),
+        "chained Outer -> Middle -> Real must resolve; got {real_callers:?}"
+    );
+    assert!(
+        !real_callers.iter().any(|a| a.ends_with("#call_ambiguous")),
+        "ambiguous bare SharedAlias must NOT guess crate-a; got {real_callers:?}"
+    );
+    let other_callers =
+        direct_call_backlinks(&project, &data, "aden://module/crate-b/src#Other::run");
+    assert!(
+        !other_callers.iter().any(|a| a.ends_with("#call_ambiguous")),
+        "ambiguous bare SharedAlias must NOT guess crate-b; got {other_callers:?}"
+    );
+}
