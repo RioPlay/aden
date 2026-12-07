@@ -1371,12 +1371,8 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
                 &mut is_callable,
             )?;
             if resolved.is_none() {
-                resolved = resolve_type_alias_callee(
-                    callee,
-                    anchor,
-                    &name_index,
-                    &mut lookup_type_alias,
-                )?;
+                resolved =
+                    resolve_type_alias_callee(callee, anchor, &name_index, &mut lookup_type_alias)?;
             }
             match resolved {
                 Some(target) if target != anchor.as_str() => {

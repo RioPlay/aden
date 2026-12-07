@@ -397,7 +397,8 @@ pub fn call_ambiguous() {
     );
     run_gen(&project, &data);
 
-    let real_callers = direct_call_backlinks(&project, &data, "aden://module/crate-a/src#Real::run");
+    let real_callers =
+        direct_call_backlinks(&project, &data, "aden://module/crate-a/src#Real::run");
     assert!(
         real_callers.iter().any(|a| a.ends_with("#call_chained")),
         "chained Outer -> Middle -> Real must resolve; got {real_callers:?}"
