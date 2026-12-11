@@ -41,7 +41,7 @@ pub fn try_load(path: &Path) -> Option<AdenGraph<DocumentNode, AdenEdge>> {
     None
 }
 
-fn build_graph_from_docs_and_edges(
+pub fn build_graph_from_docs_and_edges(
     docs: HashMap<String, Document>,
     edges: Vec<(String, String, EdgeType)>,
     root: &Path,
