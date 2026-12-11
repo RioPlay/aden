@@ -1048,7 +1048,7 @@ fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str>
     if compact {
         return match (tool, arg) {
             ("read", "file") => Some("File"),
-            ("read", "ranges") => Some("Batch file[:start[-end]] ranges"),
+            ("read", "ranges") => Some("Ranges"),
             ("read", "path") => Some("Root"),
             ("grep", "limit") => Some("Max"),
             _ => None,
@@ -1238,7 +1238,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "read",
         title: "Read an explicit source range",
-        description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (workspace root default); exclusions apply. Inclusive 1-based lines; defaults 200 lines, 8192 bytes; 16 MiB cap. Returns text, ranges, change hash, continuation args. No graph-freshness claim.",
+        description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (default root). 1-based inclusive lines; 200 lines / 8192 bytes default, 16 MiB cap. No graph-freshness claim.",
         args: &[
             ("file", "string"),
             ("ranges", "array"),
