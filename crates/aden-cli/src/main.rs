@@ -611,6 +611,11 @@ enum Commands {
         )]
         symbol_only: bool,
         #[arg(
+            long,
+            help = "Exclude test/spec files and inline test modules from results"
+        )]
+        exclude_tests: bool,
+        #[arg(
             short = 'n',
             long,
             value_name = "N",
@@ -2043,6 +2048,7 @@ fn execute_cli(
             regex,
             ignore_case,
             symbol_only,
+            exclude_tests,
             limit,
             path,
         } => {
@@ -2050,11 +2056,14 @@ fn execute_cli(
             commands::cmd_grep(
                 &pattern,
                 &path,
-                regex,
-                ignore_case,
-                symbol_only,
-                effective_limit,
-                machine_json,
+                commands::grep::GrepOptions {
+                    regex,
+                    ignore_case,
+                    symbol_only,
+                    exclude_tests,
+                    limit: effective_limit,
+                    json: machine_json,
+                },
             )
         }
         Commands::Communities {

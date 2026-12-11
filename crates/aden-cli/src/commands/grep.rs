@@ -53,15 +53,37 @@ pub(crate) struct Span {
     pub(crate) end: usize,
 }
 
+fn is_test_path(rel_path: &str) -> bool {
+    let prefixed = if rel_path.starts_with('/') {
+        rel_path.to_string()
+    } else {
+        format!("/{rel_path}")
+    };
+    super::query::is_test_anchor(&prefixed)
+}
+
+pub struct GrepOptions {
+    pub regex: bool,
+    pub ignore_case: bool,
+    pub symbol_only: bool,
+    pub exclude_tests: bool,
+    pub limit: usize,
+    pub json: bool,
+}
+
 pub fn cmd_grep(
     pattern: &str,
     path: &Path,
-    regex: bool,
-    ignore_case: bool,
-    symbol_only: bool,
-    limit: usize,
-    json: bool,
+    options: GrepOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let GrepOptions {
+        regex,
+        ignore_case,
+        symbol_only,
+        exclude_tests,
+        limit,
+        json,
+    } = options;
     // Fail before walking the repo. A literal search for `foo|bar` returns
     // zero hits and an agent treats that as "absent". Alternation/wildcard/
     // escapes must opt into `--regex`.
@@ -174,6 +196,9 @@ pub fn cmd_grep(
                                     let rel = file.strip_prefix(&root).unwrap_or(file);
                                     normalize_sep(rel)
                                 });
+                            if exclude_tests && is_test_path(&rel_str) {
+                                return (0, Vec::new());
+                            }
                             let last_eligible_line = match cutoff {
                                 Some((file, _)) if rel_str.as_str() > file => 0,
                                 Some((file, line)) if rel_str == file => line - 1,
@@ -197,13 +222,20 @@ pub fn cmd_grep(
                                     };
                                     let keep = line_no <= last_eligible_line
                                         && hits.len() < retained_limit;
-                                    let enclosing = if symbol_only {
-                                        let Some(span) = spans_for_file
-                                            .and_then(|spans| enclosing_symbol(spans, line_no))
-                                        else {
+                                    let enclosing = if symbol_only || exclude_tests {
+                                        let span = spans_for_file
+                                            .and_then(|spans| enclosing_symbol(spans, line_no));
+                                        if symbol_only && span.is_none() {
                                             return;
-                                        };
-                                        Some(span)
+                                        }
+                                        if exclude_tests
+                                            && span.is_some_and(|sp| {
+                                                super::query::is_test_anchor(&sp.anchor)
+                                            })
+                                        {
+                                            return;
+                                        }
+                                        span
                                     } else {
                                         None
                                     };
@@ -248,7 +280,7 @@ pub fn cmd_grep(
                 // Ordinary hits need attribution only after file validation and global top-K.
                 // Symbol-only mode already resolved spans while scanning. A normal search
                 // normalizes spans only for files that produced a retained hit.
-                if !symbol_only {
+                if !symbol_only && !exclude_tests {
                     let mut files = BTreeSet::new();
                     for hit in &matches {
                         files.insert(hit.file.clone());
