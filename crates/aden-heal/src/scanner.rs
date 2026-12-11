@@ -110,7 +110,7 @@ impl Scanner {
                 if let Some(cached_jsons) = self.cache.as_ref().and_then(|c| {
                     let (mt, jsons) = c.entries.get(&rel_str)?;
                     if *mt == current_mtime {
-                        Some(jsons.clone())
+                        Some(jsons)
                     } else {
                         None
                     }
@@ -125,7 +125,8 @@ impl Scanner {
                             .map(|doc| (path.clone(), doc))
                             .collect::<Vec<_>>();
                         return Some((
-                            vec![(rel_str.clone(), (current_mtime, cached_jsons))],
+                            false,
+                            Some((rel_str, (current_mtime, cached_jsons.clone()))),
                             entries,
                         ));
                     }
@@ -144,18 +145,27 @@ impl Scanner {
                         }
                         entries.push((path.clone(), doc));
                     }
-                    return Some((vec![(rel_str.clone(), (current_mtime, jsons))], entries));
+                    return Some((true, Some((rel_str, (current_mtime, jsons))), entries));
                 }
-                None::<(Vec<(String, (u64, Vec<String>))>, Vec<(PathBuf, Document)>)>
+                None
             })
             .collect();
 
         // Merge parallel results
-        for (cache_updates, entries) in source_work.into_iter().flatten() {
-            for (rel_str, entry) in cache_updates {
+        let mut cache_dirty = self.cache.is_none();
+        for (was_miss, cache_update, entries) in source_work.into_iter().flatten() {
+            if was_miss {
+                cache_dirty = true;
+            }
+            if let Some((rel_str, entry)) = cache_update {
                 new_cache.entries.insert(rel_str, entry);
             }
             source_entries.extend(entries);
+        }
+        if let Some(prev) = &self.cache
+            && prev.entries.len() != new_cache.entries.len()
+        {
+            cache_dirty = true;
         }
 
         let mut anchor_to_source_idx: HashMap<String, usize> = HashMap::new();
@@ -169,8 +179,11 @@ impl Scanner {
         let mut contract_docs: Vec<(String, Document)> = Vec::new();
 
         // ADR-011: prefer fresh graph.snapshot (lock-free) when doing drift
-        // scanning that produces MergeReconcile proposals.
-        if let Some((docs, _)) = aden_graph::snapshot::try_read_fresh(&self.repo_root) {
+        // scanning that produces MergeReconcile proposals. Retain `edges` so
+        // BrokenReference below does not decode the entire snapshot a second time.
+        let mut snapshot_edges: Option<Vec<(String, String, aden_core::EdgeType)>> = None;
+        if let Some((docs, edges)) = aden_graph::snapshot::try_read_fresh(&self.repo_root) {
+            snapshot_edges = Some(edges);
             for (anchor, doc) in docs {
                 aden_anchors.insert(anchor.clone());
                 contract_docs.push((anchor, doc));
@@ -211,24 +224,58 @@ impl Scanner {
             }
         }
 
-        // c. StaleHash - check source_hash against original source
+        // c. StaleHash - check source_hash against original source.
+        // Deduplicate source file resolution and hashing across symbols so a
+        // 7,000-symbol repo reads and hashes ~400 files once in parallel instead
+        // of re-reading each file once per symbol.
+        let mut path_resolve_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut docs_with_expected_hash: Vec<(&str, &str, PathBuf)> = Vec::new();
+        let mut unique_source_paths: HashSet<PathBuf> = HashSet::new();
         for (anchor, doc) in &contract_docs {
             if let Some(expected_hash) = doc.attributes.get("source_hash") {
-                let source_path = self.find_source_for_doc(doc);
-                if let Some(source_path) = source_path
-                    && let Ok(content) = std::fs::read_to_string(&source_path)
-                {
-                    // Normalize line endings so a CRLF checkout on Windows does
-                    // not falsely drift against an LF-generated contract hash.
-                    let actual_hash = aden_core::hash_source(&content);
-                    if actual_hash != *expected_hash {
-                        events.push(DriftEvent::StaleHash {
-                            target_path: format!(".aden/store:{}", anchor),
-                            expected_hash: expected_hash.clone(),
-                            actual_hash,
-                        });
-                    }
+                let cache_key = doc
+                    .attributes
+                    .get("source_file")
+                    .map(|sf| format!("sf:{sf}"))
+                    .unwrap_or_else(|| {
+                        doc.anchor
+                            .rfind('#')
+                            .map(|pos| doc.anchor[..pos].to_string())
+                            .unwrap_or_else(|| doc.anchor.clone())
+                    });
+                let resolved = path_resolve_cache
+                    .entry(cache_key)
+                    .or_insert_with(|| self.find_source_for_doc(doc))
+                    .clone();
+                if let Some(source_path) = resolved {
+                    unique_source_paths.insert(source_path.clone());
+                    docs_with_expected_hash.push((
+                        anchor.as_str(),
+                        expected_hash.as_str(),
+                        source_path,
+                    ));
                 }
+            }
+        }
+        let source_hashes: HashMap<PathBuf, String> = unique_source_paths
+            .into_par_iter()
+            .filter_map(|source_path| {
+                // Normalize line endings so a CRLF checkout on Windows does
+                // not falsely drift against an LF-generated contract hash.
+                let content = std::fs::read_to_string(&source_path).ok()?;
+                let hash = aden_core::hash_source(&content);
+                Some((source_path, hash))
+            })
+            .collect();
+        for (anchor, expected_hash, source_path) in docs_with_expected_hash {
+            if let Some(actual_hash) = source_hashes.get(&source_path)
+                && actual_hash != expected_hash
+            {
+                events.push(DriftEvent::StaleHash {
+                    target_path: format!(".aden/store:{}", anchor),
+                    expected_hash: expected_hash.to_string(),
+                    actual_hash: actual_hash.clone(),
+                });
             }
         }
 
@@ -291,17 +338,20 @@ impl Scanner {
         }
 
         // g. BrokenReference (best-effort; skip if graph has structural issues)
-        // Use store-first graph loading for broken reference detection
-        if let Some(graph) = try_load(&self.repo_root) {
-            for (contract_path, ref_anchor) in graph.unresolved_refs() {
-                let line = find_ref_line(&self.repo_root, &contract_path, &ref_anchor);
-                events.push(DriftEvent::BrokenReference {
-                    contract_path,
-                    ref_anchor,
-                    line,
-                });
-            }
-        } else if let Ok(graph) = AdenGraph::build_from_directory(&self.repo_root) {
+        // Reuse the already-decoded snapshot docs + edges when available so we
+        // don't decode graph.snapshot a second time.
+        let loaded_graph = if let Some(edges) = snapshot_edges {
+            let docs_map: HashMap<String, Document> = contract_docs.iter().cloned().collect();
+            Some(aden_graph::cache::build_graph_from_docs_and_edges(
+                docs_map,
+                edges,
+                &self.repo_root,
+            ))
+        } else {
+            try_load(&self.repo_root)
+                .or_else(|| AdenGraph::build_from_directory(&self.repo_root).ok())
+        };
+        if let Some(graph) = loaded_graph {
             for (contract_path, ref_anchor) in graph.unresolved_refs() {
                 let line = find_ref_line(&self.repo_root, &contract_path, &ref_anchor);
                 events.push(DriftEvent::BrokenReference {
@@ -338,8 +388,8 @@ impl Scanner {
         // function whose parameter arity no longer matches the real symbol.
         events.extend(self.scan_doc_signature_divergence(&source_entries));
 
-        // Persist cache for next incremental scan
-        if let Ok(json) = serde_json::to_string_pretty(&new_cache) {
+        // Persist cache for next incremental scan only when entries changed.
+        if cache_dirty && let Ok(json) = serde_json::to_string(&new_cache) {
             let _ = std::fs::create_dir_all(self.cache_path.parent().unwrap_or(Path::new(".")));
             let _ = std::fs::write(&self.cache_path, json);
         }
