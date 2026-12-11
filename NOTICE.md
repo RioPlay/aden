@@ -1184,7 +1184,7 @@ platform-specific dependencies; not every entry ships in every binary.
 - **License**: Apache-2.0 OR MIT
 - **Repository**: https://github.com/taiki-e/pin-project
 
-### pin-project-lite v0.2.18
+### pin-project-lite v0.2.19
 
 - **License**: Apache-2.0 OR MIT
 - **Repository**: https://github.com/taiki-e/pin-project-lite
@@ -1489,7 +1489,7 @@ platform-specific dependencies; not every entry ships in every binary.
 - **License**: MIT OR Apache-2.0
 - **Repository**: https://github.com/serde-rs/serde
 
-### serde_json v1.0.154
+### serde_json v1.0.157
 
 - **License**: MIT OR Apache-2.0
 - **Repository**: https://github.com/serde-rs/json
