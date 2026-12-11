@@ -285,12 +285,22 @@ fn essential_arg_visible(tool: &str, arg: &str) -> bool {
                 | "start_byte"
         ),
         "tree" => matches!(arg, "path" | "symbols"),
-        "grep" => matches!(arg, "pattern" | "path" | "regex" | "limit"),
+        "grep" => matches!(
+            arg,
+            "pattern" | "path" | "regex" | "exclude_tests" | "limit"
+        ),
         "locate" => matches!(arg, "symbol" | "caller_of" | "path"),
         "understand" => matches!(arg, "symbol" | "path"),
         "query" => matches!(
             arg,
-            "from" | "backlinks" | "impact" | "path" | "edge_type" | "depth" | "max_results"
+            "from"
+                | "backlinks"
+                | "impact"
+                | "path"
+                | "edge_type"
+                | "depth"
+                | "max_results"
+                | "exclude_tests"
         ),
         "asm" => matches!(arg, "from" | "path" | "depth" | "edge_types" | "budget"),
         _ => true,
@@ -895,6 +905,16 @@ fn apply_mcp_output_profile_default(
             ["--profile".to_string(), "compact-v2".to_string()],
         );
     }
+    if tool == "understand" && !args.contains_key("budget") && !verbose {
+        let insert_at = cmd_args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(cmd_args.len());
+        cmd_args.splice(
+            insert_at..insert_at,
+            ["--budget".to_string(), "2000".to_string()],
+        );
+    }
 }
 
 /// Agent-facing orientation should be bounded without requiring every model to
@@ -1028,7 +1048,7 @@ fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str>
     if compact {
         return match (tool, arg) {
             ("read", "file") => Some("File"),
-            ("read", "ranges") => Some("Batch file[:start[-end]] ranges"),
+            ("read", "ranges") => Some("Ranges"),
             ("read", "path") => Some("Root"),
             ("grep", "limit") => Some("Max"),
             _ => None,
@@ -1045,6 +1065,7 @@ fn arg_description(tool: &str, arg: &str, compact: bool) -> Option<&'static str>
         ("query", "backlinks") => Some("Target symbol or anchor for incoming references"),
         ("query", "impact") => Some("Target symbol or anchor for outgoing dependencies"),
         ("query", "exclude_tests") => Some("Exclude test/spec nodes from traversal results"),
+        ("grep", "exclude_tests") => Some("Exclude test/spec files and inline test modules"),
         (_, "limit") => Some("Maximum matches to return"),
         ("read", "start_line") => Some("1-based inclusive start line"),
         ("read", "end_line") => Some("1-based inclusive end line"),
@@ -1217,7 +1238,7 @@ static TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "read",
         title: "Read an explicit source range",
-        description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (workspace root default); exclusions apply. Inclusive 1-based lines; defaults 200 lines, 8192 bytes; 16 MiB cap. Returns text, ranges, change hash, continuation args. No graph-freshness claim.",
+        description: "Read scoped UTF-8 source without indexing: `file` is the source file, `path` is the project directory (default root). 1-based inclusive lines; 200 lines / 8192 bytes default, 16 MiB cap. No graph-freshness claim.",
         args: &[
             ("file", "string"),
             ("ranges", "array"),
@@ -1252,6 +1273,7 @@ static TOOLS: &[ToolSpec] = &[
             ("regex", "boolean"),
             ("ignore_case", "boolean"),
             ("symbol_only", "boolean"),
+            ("exclude_tests", "boolean"),
             ("limit", "integer"),
         ],
         effect: Effect::Read,
@@ -3276,6 +3298,97 @@ const MCP_RESPONSE_MAX_BYTES: usize = 64 * 1024;
 /// Apply one final serialized ceiling to every MCP response after execution
 /// metadata has been attached. Preserve trust receipts and result counts while
 /// removing tail payloads and marking the response as truncated.
+/// Trim redundant CLI-only and unclipped default bookkeeping from MCP JSON
+/// responses so agents get leaner payloads that stay within inline tool caps.
+/// Preserves every field needed for clipped/truncated recovery and verification.
+fn compact_mcp_response(tool: &str, value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    // MCP clients invoke tools by `{tool, arguments}`, never shell strings.
+    if let Some(actions) = obj.get_mut("next_actions").and_then(|v| v.as_array_mut()) {
+        for action in actions {
+            if let Some(a) = action.as_object_mut() {
+                a.remove("cli");
+                a.remove("command");
+                a.remove("shell");
+            }
+        }
+    }
+    match tool {
+        "grep" => {
+            if let Some(matches) = obj.get_mut("matches").and_then(|v| v.as_array_mut()) {
+                for m in matches {
+                    if let Some(m_obj) = m.as_object_mut()
+                        && m_obj.get("text_truncated") == Some(&serde_json::Value::Bool(false))
+                    {
+                        m_obj.remove("text_truncated");
+                        m_obj.remove("text_start_byte");
+                        m_obj.remove("text_end_byte");
+                        m_obj.remove("line_bytes");
+                    }
+                }
+            }
+            if obj.get("text_truncated") == Some(&serde_json::Value::Bool(false)) {
+                obj.remove("offset_encoding");
+                obj.remove("max_preview_bytes");
+                obj.remove("max_response_bytes");
+            }
+            if obj.get("limit_truncated") == Some(&serde_json::Value::Bool(false)) {
+                obj.remove("limit_truncated");
+            }
+            if obj.get("response_bytes_truncated") == Some(&serde_json::Value::Bool(false)) {
+                obj.remove("response_bytes_truncated");
+            }
+        }
+        "read" => {
+            let compact_read_entry = |entry: &mut serde_json::Map<String, serde_json::Value>| {
+                if entry.get("truncated") == Some(&serde_json::Value::Bool(false)) {
+                    if entry
+                        .get("continuation")
+                        .is_some_and(serde_json::Value::is_null)
+                    {
+                        entry.remove("continuation");
+                    }
+                    if entry
+                        .get("next_byte")
+                        .is_some_and(serde_json::Value::is_null)
+                    {
+                        entry.remove("next_byte");
+                    }
+                    if let Some(src) = entry.get_mut("source").and_then(|v| v.as_object_mut()) {
+                        if src
+                            .get("expected_hash_matched")
+                            .is_some_and(serde_json::Value::is_null)
+                        {
+                            src.remove("expected_hash_matched");
+                        }
+                        if src.get("last_line_complete") == Some(&serde_json::Value::Bool(true)) {
+                            src.remove("last_line_complete");
+                        }
+                        src.remove("hash_algorithm");
+                        if src.get("requested_start_line") == src.get("start_line") {
+                            src.remove("requested_start_line");
+                        }
+                        if src.get("requested_end_line") == src.get("end_line") {
+                            src.remove("requested_end_line");
+                        }
+                    }
+                }
+            };
+            compact_read_entry(obj);
+            if let Some(items) = obj.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for item in items {
+                    if let Some(item_obj) = item.as_object_mut() {
+                        compact_read_entry(item_obj);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn enforce_mcp_hard_cap(
     tool: &str,
     args: &serde_json::Map<String, serde_json::Value>,
@@ -3288,6 +3401,7 @@ fn enforce_mcp_hard_cap(
             over_budget_recovery_receipt(tool, args, MCP_RESPONSE_MAX_BYTES, &["response"])
         };
     };
+    compact_mcp_response(tool, &mut value);
     let mut serialized = value.to_string();
     if serialized.len() <= MCP_RESPONSE_MAX_BYTES {
         return serialized;

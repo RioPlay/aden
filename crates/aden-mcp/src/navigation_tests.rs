@@ -166,7 +166,15 @@ fn grep_backlinks_action_survives_the_normal_mcp_receipt_and_budget() {
     );
     let bounded = enforce_mcp_response_budget("grep", &serde_json::Map::new(), &received);
     let response: Value = serde_json::from_str(&bounded).unwrap();
-    assert_eq!(response["next_actions"], json!([action]));
+    let mut expected_action = action.clone();
+    if let Some(obj) = expected_action.as_object_mut() {
+        obj.remove("cli");
+        obj.remove("command");
+        obj.remove("shell");
+    }
+    assert_eq!(response["next_actions"], json!([expected_action]));
+    assert!(response["next_actions"][0].get("cli").is_none());
+    assert!(response["next_actions"][0].get("command").is_none());
     assert_eq!(response["execution"]["selected_root"], "trusted workspace");
 }
 
