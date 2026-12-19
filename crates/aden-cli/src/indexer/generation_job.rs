@@ -568,10 +568,14 @@ struct Context {
     status: JobStatus,
 }
 static CONTEXT: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
-pub(super) fn is_worker() -> bool {
-    CONTEXT
-        .get()
-        .is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+pub(super) fn is_worker_for_store(store: &Path) -> bool {
+    let generation_dir = store.with_extension("generation");
+    CONTEXT.get().is_some_and(|c| {
+        c.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|context| context.paths.dir == generation_dir)
+    })
 }
 /// Generation calls this at safe stage boundaries. Never interrupts an atomic batch.
 pub(super) fn checkpoint(
