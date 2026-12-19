@@ -83,25 +83,20 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
 
     // Machine-readable for the global `-j/--json` flag (MCP Phase 2B envelope).
     if json {
-        let ok = indexed && health >= 0.8 && actionable.is_empty();
+        let ok = health >= 0.8 && actionable.is_empty();
         let top_issues: Vec<String> = actionable
             .iter()
             .take(20)
             .map(|a| format!("orphan: {a}"))
             .collect();
         let policy = aden_policy::audit_policy(&root);
-        let mut outcome = crate::commands::outcome::OutcomeEnvelope::evaluated(
+        let outcome = crate::commands::outcome::OutcomeEnvelope::evaluated(
             if health < 0.8 { 1 } else { 0 },
             actionable.len() + policy.violations.len(),
             if health < 0.8 { "unhealthy" } else { "healthy" },
             crate::commands::outcome::policy_label(policy.violations.len(), policy.unwired),
             "not_evaluated",
         );
-        if !indexed {
-            outcome.graph_health = "not_evaluated";
-            outcome.complete = false;
-            outcome.outcome = crate::commands::outcome::Outcome::Incomplete;
-        }
         let env = serde_json::json!({
             "ok": ok,
             "counts": {
@@ -121,8 +116,9 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
             "read_snapshot": snapshot_path
                 .is_file()
                 .then(|| snapshot_path.display().to_string()),
-            "health_score": indexed.then_some(health),
-            "health": indexed.then_some(health_pct),
+            "indexed": indexed,
+            "health_score": health,
+            "health": health_pct,
             "orphans": {
                 "expected": expected_n,
                 "actionable_count": actionable.len(),

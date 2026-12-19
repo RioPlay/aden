@@ -233,13 +233,13 @@ fn delete_source_makes_index_stale_then_grep_prunes() {
 }
 
 #[test]
-fn status_reports_health_only_after_indexing() {
+fn status_identifies_unindexed_projects_without_changing_the_json_contract() {
     let (project, data) = scaffold();
     let cold = json(&project, &data, &["status", "."]);
-    assert!(cold["health"].is_null());
-    assert!(cold["health_score"].is_null());
-    assert_eq!(cold["result"]["graph_health"], "not_evaluated");
-    assert_eq!(cold["result"]["complete"], false);
+    assert_eq!(cold["indexed"], false);
+    assert!(cold["health"].is_number());
+    assert!(cold["health_score"].is_number());
+    assert_eq!(cold["result"]["complete"], true);
     let human = run(&project, &data, &["status", "--human", "--require-fresh"]);
     assert!(human.status.success());
     let output = String::from_utf8(human.stdout).unwrap();
@@ -252,6 +252,7 @@ fn status_reports_health_only_after_indexing() {
     let st = run(&project, &data, &["status", ".", "-j"]);
     assert!(st.status.success());
     let out: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(out["indexed"], true);
     assert!(out["health"].is_number());
     assert!(out["health_score"].is_number());
     assert_eq!(out["store_writer_state"], "none");
