@@ -63,6 +63,7 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
         | aden_core::lock::LockState::Unreadable(_) => None,
     };
     let coverage = coverage_summary(&root);
+    let indexed = snapshot_path.is_file() || aden_paths::gen_cache_file(&root).is_file();
 
     // Load once for both the shared health formula and orphan breakdown. On a
     // failed graph load, preserve the existing health and orphan fallbacks.
@@ -82,20 +83,25 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
 
     // Machine-readable for the global `-j/--json` flag (MCP Phase 2B envelope).
     if json {
-        let ok = health >= 0.8 && actionable.is_empty();
+        let ok = indexed && health >= 0.8 && actionable.is_empty();
         let top_issues: Vec<String> = actionable
             .iter()
             .take(20)
             .map(|a| format!("orphan: {a}"))
             .collect();
         let policy = aden_policy::audit_policy(&root);
-        let outcome = crate::commands::outcome::OutcomeEnvelope::evaluated(
+        let mut outcome = crate::commands::outcome::OutcomeEnvelope::evaluated(
             if health < 0.8 { 1 } else { 0 },
             actionable.len() + policy.violations.len(),
             if health < 0.8 { "unhealthy" } else { "healthy" },
             crate::commands::outcome::policy_label(policy.violations.len(), policy.unwired),
             "not_evaluated",
         );
+        if !indexed {
+            outcome.graph_health = "not_evaluated";
+            outcome.complete = false;
+            outcome.outcome = crate::commands::outcome::Outcome::Incomplete;
+        }
         let env = serde_json::json!({
             "ok": ok,
             "counts": {
@@ -115,8 +121,8 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
             "read_snapshot": snapshot_path
                 .is_file()
                 .then(|| snapshot_path.display().to_string()),
-            "health_score": health,
-            "health": health_pct,
+            "health_score": indexed.then_some(health),
+            "health": indexed.then_some(health_pct),
             "orphans": {
                 "expected": expected_n,
                 "actionable_count": actionable.len(),
@@ -131,6 +137,11 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
     }
 
     println!("Aden Status: {}", path.display());
+    if !indexed {
+        println!(
+            "No graph indexed yet. Run `aden tree --human --symbols` in the project to build it."
+        );
+    }
     if aden_path.is_dir() {
         println!("Optional project state: {}", aden_path.display());
     } else {
@@ -157,6 +168,9 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
     }
     if snapshot_path.is_file() {
         println!("Read snapshot: {}", snapshot_path.display());
+    }
+    if !indexed {
+        return Ok(());
     }
     let emoji = if health >= 0.95 {
         "✅"

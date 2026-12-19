@@ -131,6 +131,75 @@ fn anchors_of(value: &serde_json::Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn impact_diff_human_preview_prioritizes_production_callers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path().join("project");
+    let data = fixture.path().join("data");
+    std::fs::create_dir_all(project.join("tests")).unwrap();
+    std::fs::create_dir_all(project.join("z_src")).unwrap();
+    let source = "pub fn leaf() -> u32 { 1 }\n\
+                  pub fn z_direct_call() -> u32 { leaf() }\n\
+                  pub fn y_direct_call() -> u32 { leaf() }\n\
+                  pub fn a_transitive_call() -> u32 { z_direct_call() }\n";
+    let callers = project.join("z_src/library.rs");
+    std::fs::write(&callers, source).unwrap();
+    let tests: String = (0..22)
+        .map(|i| format!("#[test]\nfn test_leaf_{i:02}() {{ leaf(); }}\n"))
+        .collect();
+    std::fs::write(project.join("tests/test_library.rs"), tests).unwrap();
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "-A"]);
+    std::fs::write(&callers, source.replace("{ 1 }", "{ 2 }")).unwrap();
+
+    let json = impact_diff_json(&project, &data);
+    let impacted = anchors_of(&json, "impacted");
+    assert_eq!(json["blast_radius"], 25);
+    assert_eq!(json["touched"][0]["dependent_count"], 25);
+    assert_eq!(impacted.len(), 25);
+    assert!(impacted.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        impacted[..20]
+            .iter()
+            .all(|anchor| anchor.contains("test_leaf_")),
+        "{impacted:?}"
+    );
+    assert_eq!(anchors_of(&json, "affected_tests").len(), 22);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args(["impact-diff", "--human"])
+        .arg(&project)
+        .env("ADEN_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let human = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = human
+        .split_once("Potentially affected symbols:\n")
+        .unwrap()
+        .1
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .map(str::trim)
+        .collect();
+    assert_eq!(rows.len(), 21, "{human}");
+    assert_eq!(
+        &rows[..3],
+        &[
+            "y_direct_call (z_src/library.rs:3)",
+            "z_direct_call (z_src/library.rs:2)",
+            "a_transitive_call (z_src/library.rs:4)"
+        ],
+        "{human}"
+    );
+    assert_eq!(rows[3], "test_leaf_00 (tests/test_library.rs:2)");
+    assert_eq!(rows[20], "... and 5 more (see --json impacted)");
+    assert!(
+        human.contains("Affected tests (22 — run these):"),
+        "{human}"
+    );
+}
+
 /// Eval (Tests edges): changing a symbol with a known covering test must list
 /// that test in the always-on `affected_tests` output.
 #[test]

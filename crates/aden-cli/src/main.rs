@@ -369,6 +369,7 @@ enum Commands {
         #[arg(
             short = 'i',
             long,
+            visible_alias = "dependencies",
             value_name = "ANCHOR",
             help = "Outgoing dependencies: what this symbol depends on"
         )]
@@ -1663,7 +1664,7 @@ fn execute_cli(
     crate::util::quiet::set_quiet(quiet);
     let _unlimited = cli.unlimited;
     let machine_json = cli.json || !cli.human;
-    indexer::fresh::set_require_fresh(cli.require_fresh);
+    indexer::fresh::set_require_fresh(cli.require_fresh, !machine_json);
     if !matches!(
         cli.command,
         Commands::Mcp {
@@ -2305,7 +2306,29 @@ fn execute_cli(
         Commands::New { name, lang, path } => commands::cmd_new(&name, &lang, &path),
         Commands::Catalog => {
             println!(
-                "Core navigation:\n  tree --symbols, grep, locate, understand, ask, query, asm, impact-diff\n\nProject integration:\n  init, new, gen, check, status, view, doctor, mcp, store\n\nOptional Aden methodology (hidden from normal help):\n  agents-md, overlay, kickoff, workflow, complete, heal, review, session, federation, emergency\n\nAdvanced graph/visualization compatibility:\n  regen, query-adq, search, list, communities, viz, scope, config, sync, watch, suggest, diagnose, timeline\n\nPrefer native project tools over Aden wrappers:\n  lint, test, audit, ready, ci-check, licenses\n\nAll remain callable. Run `aden help <command>` for details."
+                "Core navigation:
+  read, tree --symbols, grep, locate, understand, ask, query, asm, impact-diff, findings
+
+Project integration:
+  init, new, gen, jobs, check, status, doctor, mcp, store
+
+Optional Aden methodology (hidden from normal help):
+  agents-md, overlay, kickoff, workflow, complete, heal, review, session, federation, emergency
+
+Advanced graph/visualization compatibility:
+  regen, query-adq, search, list, communities, viz, scope, config, sync, watch, suggest, diagnose"
+            );
+            if cfg!(feature = "view") {
+                println!("  view, timeline");
+            } else {
+                println!("  view and timeline require a build with --features view");
+            }
+            println!(
+                "
+Prefer native project tools over Aden wrappers:
+  lint, test, audit, ready, ci-check, licenses
+
+Run `aden help <command>` for details."
             );
             Ok(())
         }

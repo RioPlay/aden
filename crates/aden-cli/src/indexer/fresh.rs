@@ -5,7 +5,8 @@ use aden_core::receipt::{ContextReceipt, ReceiptFreshness};
 use aden_store::Storage;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::indexer::generation_job;
@@ -15,7 +16,7 @@ use rayon::prelude::*;
 /// How aggressively a read path waits for an in-flight refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FreshPolicy {
-    /// Never block on a writer. Trigger silent gen only if the write lock is free.
+    /// Use the last published snapshot when a refresh is already running.
     /// Explore tools (`grep`, `ask`, `asm`, …).
     #[default]
     Explore,
@@ -30,15 +31,89 @@ pub const DECISION_WAIT: Duration = Duration::from_secs(5);
 
 static REQUIRE_FRESH: AtomicBool = AtomicBool::new(false);
 static REFRESH_CAUSE: AtomicU8 = AtomicU8::new(0);
-static NEXT_AUTHORITATIVE_DEADLINE: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_AUTHORITATIVE_DEADLINE: AtomicU64 = AtomicU64::new(0);
+static HUMAN_OUTPUT: AtomicBool = AtomicBool::new(false);
 
-pub fn set_require_fresh(value: bool) {
+pub fn set_require_fresh(value: bool, human: bool) {
     REQUIRE_FRESH.store(value, Ordering::Relaxed);
+    HUMAN_OUTPUT.store(human, Ordering::Relaxed);
 }
 
 fn require_fresh() -> bool {
     REQUIRE_FRESH.load(Ordering::Relaxed)
+}
+
+struct AuthoritativeDeadline {
+    started: Instant,
+    human: bool,
+    frozen: bool,
+    progress: Mutex<Option<String>>,
+}
+
+impl AuthoritativeDeadline {
+    fn observe(&self, status: &generation_job::JobStatus) {
+        if !self.human {
+            return;
+        }
+        // The job ID is validated on load. Never print arbitrary sidecar text
+        // (including worker errors or terminal control sequences) here.
+        let mut detail = format!("Generation job {}", status.job_id);
+        if status.active() {
+            detail.push_str(" is still in progress");
+        }
+        if !status.phase.is_empty()
+            && status.phase.len() <= 48
+            && status
+                .phase
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            detail.push_str(&format!(" (phase {})", status.phase));
+        }
+        if status.total_files > 0 {
+            detail.push_str(&format!(
+                ", {}/{} files",
+                status.completed_files, status.total_files
+            ));
+        }
+        if let Ok(mut progress) = self.progress.lock() {
+            *progress = Some(detail);
+        }
+    }
+
+    fn reject(&self) -> ! {
+        // The polling loop can expire just before the watchdog is scheduled.
+        // Report the same elapsed budget once, whichever thread gets here first.
+        let _stderr = std::io::stderr().lock();
+        if !self.human {
+            eprintln!(
+                "aden: authoritative freshness required, but refresh did not complete within {}s; retry after the active writer finishes or unset ADEN_SKIP_AUTO_GEN",
+                DECISION_WAIT.as_secs()
+            );
+        } else if self.frozen {
+            eprintln!(
+                "aden: authoritative freshness required. Unset ADEN_SKIP_AUTO_GEN and retry this command."
+            );
+        } else {
+            // The watchdog must never wait for a metadata read or writer lock.
+            let progress = self.progress.try_lock().ok().and_then(|p| p.clone());
+            let reason = if self.started.elapsed() >= DECISION_WAIT {
+                format!(
+                    "refresh did not complete within {}s",
+                    DECISION_WAIT.as_secs()
+                )
+            } else {
+                "could not verify a current index".to_owned()
+            };
+            eprintln!("aden: authoritative freshness required, but {reason}.");
+            if let Some(progress) = progress {
+                eprintln!("{progress}.");
+            }
+            eprintln!(
+                "Run `aden jobs status` in the project and retry this command after generation completes."
+            );
+        }
+        std::process::exit(2);
+    }
 }
 
 /// Start the one wall-clock budget for an authoritative read.  It deliberately
@@ -46,34 +121,27 @@ fn require_fresh() -> bool {
 /// checking a deadline only between those operations would still let a blocked
 /// generation exceed the contract. The generation worker has an independent
 /// lifetime and continues when this read process reaches its deadline.
-fn begin_authoritative_deadline() -> Option<u64> {
+fn begin_authoritative_deadline() -> Option<Arc<AuthoritativeDeadline>> {
     if !require_fresh() {
         return None;
     }
-    let token = NEXT_AUTHORITATIVE_DEADLINE.fetch_add(1, Ordering::Relaxed);
-    ACTIVE_AUTHORITATIVE_DEADLINE.store(token, Ordering::Release);
+    let started = Instant::now();
+    let deadline = Arc::new(AuthoritativeDeadline {
+        started,
+        human: HUMAN_OUTPUT.load(Ordering::Relaxed),
+        frozen: skip_auto_gen_on_read(),
+        progress: Mutex::new(None),
+    });
+    // Returning from the read drops its sole strong reference, disarming
+    // this watchdog without affecting subsequent reads in the same process.
+    let watch = Arc::downgrade(&deadline);
     std::thread::spawn(move || {
-        std::thread::sleep(DECISION_WAIT);
-        if ACTIVE_AUTHORITATIVE_DEADLINE.load(Ordering::Acquire) == token {
-            eprintln!(
-                "aden: authoritative freshness required, but refresh did not complete within {}s; retry after the active writer finishes or unset ADEN_SKIP_AUTO_GEN",
-                DECISION_WAIT.as_secs()
-            );
-            std::process::exit(2);
+        std::thread::sleep(DECISION_WAIT.saturating_sub(started.elapsed()));
+        if let Some(deadline) = watch.upgrade() {
+            deadline.reject();
         }
     });
-    Some(token)
-}
-
-fn complete_authoritative_deadline(token: Option<u64>) {
-    if let Some(token) = token {
-        let _ = ACTIVE_AUTHORITATIVE_DEADLINE.compare_exchange(
-            token,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
+    Some(deadline)
 }
 
 fn set_refresh_cause(cause: u8) {
@@ -208,8 +276,16 @@ struct FingerprintedEntry<'a> {
 /// and files larger than 1 MiB stream on the main thread so peak RAM stays bounded.
 pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
-    let mut sources = discover_source_files_with_relative(root)
+    let sources = discover_source_files_with_relative(root)
         .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?;
+    fingerprint_sources(sources, |_, _, _| {}, &mut trace)
+}
+
+fn fingerprint_sources(
+    mut sources: Vec<(PathBuf, String)>,
+    visit: impl Fn(&Path, &str, Option<&[u8]>) + Sync,
+    trace: &mut crate::read_trace::Span,
+) -> std::io::Result<String> {
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -245,8 +321,10 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
                         // triggers a 2 * meta_len geometric reallocation.
                         slot_buf.reserve((meta_len as usize).saturating_add(1));
                         reader.read_to_end(slot_buf)?;
+                        visit(source, relative, Some(slot_buf));
                         FingerprintedBody::Loaded { meta_len }
                     } else {
+                        visit(source, relative, None);
                         FingerprintedBody::Stream {
                             meta_len,
                             file: reader,
@@ -443,10 +521,13 @@ impl From<Freshness> for ReceiptFreshness {
 /// does NOT regenerate on mere mtime staleness — it fires solely on the
 /// format-mismatch signal.
 pub(crate) fn recover_if_incompatible_store(path: &Path) -> bool {
-    recover_incompatible_store(&FreshnessPaths::new(path))
+    recover_incompatible_store(&FreshnessPaths::new(path), None)
 }
 
-fn recover_incompatible_store(paths: &FreshnessPaths) -> bool {
+fn recover_incompatible_store(
+    paths: &FreshnessPaths,
+    deadline: Option<&AuthoritativeDeadline>,
+) -> bool {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::StoreCompatibility);
     let (store, _) = read_store(paths);
     // A recognized current engine header answers this format-only question
@@ -464,8 +545,8 @@ fn recover_incompatible_store(paths: &FreshnessPaths) -> bool {
         Storage::open_existing(store_str),
         Err(aden_store::StoreError::IncompatibleVersion(_))
     ) {
-        return match traced_refresh(&paths.root) {
-            Ok(()) => true,
+        return match traced_refresh(&paths.root, deadline) {
+            Ok(_) => true,
             Err(e) => {
                 eprintln!("aden: could not rebuild the incompatible store: {e}");
                 false
@@ -544,6 +625,15 @@ fn observe_freshness(path: &Path) -> (Freshness, ContextReceipt) {
     let (store, _) = read_store(&paths);
     let manifest = load_manifest(&paths);
     let observed = source_fingerprint(&paths.root).ok();
+    classify_freshness(&paths, store, manifest, observed)
+}
+
+fn classify_freshness(
+    paths: &FreshnessPaths,
+    store: PathBuf,
+    manifest: Option<FreshnessManifest>,
+    observed: Option<String>,
+) -> (Freshness, ContextReceipt) {
     let current = manifest.as_ref().is_some_and(|manifest| {
         manifest_policy_is_current(manifest)
             && observed.as_ref() == Some(&manifest.source_fingerprint)
@@ -575,6 +665,48 @@ fn observe_freshness(path: &Path) -> (Freshness, ContextReceipt) {
 pub(crate) struct ReadObservation {
     pub freshness: Freshness,
     pub receipt: ContextReceipt,
+}
+
+/// Visit already-buffered source bytes only during Explore's active-worker path.
+/// Large files are streamed by the fingerprint reader and are left to the caller.
+pub(crate) fn can_scan_lagging_sources(path: &Path) -> bool {
+    refresh_cause() == "refresh_in_flight"
+        && FreshnessPaths::new(path)
+            .project_dir
+            .join("freshness.json")
+            .try_exists()
+            .ok()
+            == Some(false)
+}
+
+pub(crate) fn scan_lagging_sources(
+    path: &Path,
+    visit: impl Fn(&Path, &str, Option<&[u8]>) + Sync,
+) -> Option<(String, Vec<PathBuf>)> {
+    let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
+    let (sources, grep_only) = crate::util::discover_grep_fingerprint_sources(path).ok()?;
+    let fingerprint = fingerprint_sources(sources, visit, &mut trace).ok()?;
+    Some((fingerprint, grep_only))
+}
+
+pub(crate) fn observe_read_freshness_after_scan(
+    path: &Path,
+    fingerprint: Option<String>,
+) -> ReadObservation {
+    if let Some(fingerprint) = fingerprint {
+        let paths = FreshnessPaths::new(path);
+        let (store, _) = read_store(&paths);
+        // Recheck at the end. A worker that has published a manifest can make
+        // this an authoritative comparison, which needs the ordinary observation.
+        if paths.project_dir.join("freshness.json").try_exists().ok() == Some(false)
+            && store.exists()
+            && paths.project_dir.join("graph.snapshot").is_file()
+        {
+            let (freshness, receipt) = classify_freshness(&paths, store, None, Some(fingerprint));
+            return ReadObservation { freshness, receipt };
+        }
+    }
+    observe_read_freshness(path)
 }
 
 pub(crate) fn observe_read_freshness(path: &Path) -> ReadObservation {
@@ -791,38 +923,52 @@ fn ensure_fresh_with_policy_known_stale(
     let _trace = crate::read_trace::span(crate::read_trace::Stage::EnsureFresh);
     set_refresh_cause(0);
     let authoritative_deadline = begin_authoritative_deadline();
+    let authoritative = authoritative_deadline.as_deref();
     let paths = FreshnessPaths::new(path);
     let root = &paths.root;
     let skip_auto = skip_auto_gen_on_read();
-    let (existing_store, _) = read_store(&paths);
+    let (existing_store, legacy) = read_store(&paths);
     if !existing_store.exists() {
         set_refresh_cause(2);
-        if !skip_auto {
-            let _ = traced_refresh(root);
+        if !skip_auto && matches!(traced_refresh(root, authoritative), Ok(true)) {
+            set_refresh_cause(4);
         }
-        enforce_authoritative(&paths);
-        complete_authoritative_deadline(authoritative_deadline);
+        enforce_authoritative(&paths, authoritative);
         return;
     }
 
-    if !skip_auto && recover_incompatible_store(&paths) {
+    if !skip_auto && recover_incompatible_store(&paths, authoritative) {
         set_refresh_cause(3);
-        enforce_authoritative(&paths);
-        complete_authoritative_deadline(authoritative_deadline);
+        enforce_authoritative(&paths, authoritative);
         return;
     }
 
     if skip_auto {
         if already_observed_stale || index_is_stale_for_project(&paths) {
             set_refresh_cause(5);
-            enforce_authoritative(&paths);
+            enforce_authoritative(&paths, authoritative);
         }
-        complete_authoritative_deadline(authoritative_deadline);
         return;
     }
     if !already_observed_stale && !index_is_stale_for_project(&paths) {
-        complete_authoritative_deadline(authoritative_deadline);
         return;
+    }
+    // A live worker invalidates the manifest while updating the store. Probe
+    // the published snapshot directly; the normal reader still validates its
+    // payload and any available revision. Never wait on the job's launch gate.
+    if policy == FreshPolicy::Explore
+        && authoritative.is_none()
+        && !legacy
+        && std::env::var_os("ADEN_STORE").is_none()
+        && generation_job::Paths::for_store(root.clone(), &existing_store).has_running_worker()
+    {
+        let snapshot = paths.project_dir.join("graph.snapshot");
+        if std::fs::symlink_metadata(&snapshot).is_ok_and(|m| m.is_file())
+            && aden_graph::snapshot::has_valid_header(&snapshot)
+        {
+            set_refresh_cause(4);
+            return;
+        }
     }
     set_refresh_cause(1);
     let decision_deadline = (policy == FreshPolicy::Decision || require_fresh())
@@ -832,9 +978,15 @@ fn ensure_fresh_with_policy_known_stale(
     // Dirty re-arm: up to two more silent gens when we successfully refreshed but
     // the tree changed again under us.
     for _ in 0..3 {
-        let _ = traced_refresh(root);
+        let pending = matches!(traced_refresh(root, authoritative), Ok(true));
         if !index_is_stale_for_project(&paths) {
-            complete_authoritative_deadline(authoritative_deadline);
+            return;
+        }
+        // Waiting for this job already used the refresh budget. A stale read
+        // can report the pending job without starting or waiting on it again.
+        if pending {
+            set_refresh_cause(4);
+            enforce_authoritative(&paths, authoritative);
             return;
         }
         // Still stale: either lock was contended or more edits landed mid-gen.
@@ -846,7 +998,6 @@ fn ensure_fresh_with_policy_known_stale(
             }
             wait_for_refresh_or_timeout(root, remaining);
             if !index_is_stale_for_project(&paths) {
-                complete_authoritative_deadline(authoritative_deadline);
                 return;
             }
             if Instant::now() >= deadline {
@@ -855,24 +1006,32 @@ fn ensure_fresh_with_policy_known_stale(
             // Continue loop for another silent attempt after the wait.
         } else {
             // Explore: fail-open immediately (serve last snapshot).
-            enforce_authoritative(&paths);
-            complete_authoritative_deadline(authoritative_deadline);
+            enforce_authoritative(&paths, authoritative);
             return;
         }
     }
     set_refresh_cause(6);
-    enforce_authoritative(&paths);
-    complete_authoritative_deadline(authoritative_deadline);
+    enforce_authoritative(&paths, authoritative);
 }
 
-fn traced_refresh(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Return whether the generation job was still active when the wait ended.
+fn traced_refresh(
+    root: &Path,
+    deadline: Option<&AuthoritativeDeadline>,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::Refresh);
     let job = generation_job::start(root)?;
     // Preserve immediate freshness for ordinary small refreshes, with the same
     // bounded wait for large builds. Only this caller waits, never the worker.
-    let status = generation_job::wait(root, &job.job_id, DECISION_WAIT)?;
+    let observe = |status: &generation_job::JobStatus| {
+        if let Some(deadline) = deadline {
+            deadline.observe(status);
+        }
+    };
+    observe(&job);
+    let status = generation_job::wait(root, &job.job_id, DECISION_WAIT, observe)?;
     if status.active() || status.state == "completed" {
-        Ok(())
+        Ok(status.active())
     } else {
         Err(status
             .error
@@ -881,13 +1040,11 @@ fn traced_refresh(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn enforce_authoritative(paths: &FreshnessPaths) {
-    if require_fresh() && (!read_store(paths).0.exists() || index_is_stale_for_project(paths)) {
-        eprintln!(
-            "aden: authoritative freshness required, but refresh did not complete within {}s; retry after the active writer finishes or unset ADEN_SKIP_AUTO_GEN",
-            DECISION_WAIT.as_secs()
-        );
-        std::process::exit(2);
+fn enforce_authoritative(paths: &FreshnessPaths, deadline: Option<&AuthoritativeDeadline>) {
+    if let Some(deadline) = deadline
+        && (!read_store(paths).0.exists() || index_is_stale_for_project(paths))
+    {
+        deadline.reject();
     }
 }
 

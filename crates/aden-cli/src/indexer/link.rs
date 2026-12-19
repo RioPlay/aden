@@ -1176,7 +1176,7 @@ fn build_symbol_name_index(anchors: &HashSet<String>) -> HashMap<Cow<'_, str>, V
 /// 2. takes call-site data as compact `(anchor, callees)` records collected
 ///    during the parse phase.
 ///
-/// All edges are then written with a single `put_edges_bulk` pass (O(E), not the
+/// All edges are then written with a single `put_edges_bulk_iter` pass (O(E), not the
 /// O(N^2) that per-edge writes incur on high-degree module nodes).
 ///
 /// Edges built:
@@ -1261,7 +1261,15 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
     let mut doc_slug_index: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut doc_file_index: HashMap<&str, Vec<&str>> = HashMap::new();
     let needs_doc_refs = !ref_records.is_empty() || !supersede_records.is_empty();
+    // Intern each synthesized hub once. Finish inserting before edges borrow
+    // the hub strings so no edge needs its own copy of either endpoint.
+    let mut modules = HashMap::new();
     for anchor in &anchors {
+        if let Some(module) = module_from_anchor(anchor) {
+            modules
+                .entry(module)
+                .or_insert_with(|| format!("mod-{module}"));
+        }
         let Some(rest) = anchor.strip_prefix("aden://doc/") else {
             continue;
         };
@@ -1320,16 +1328,14 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         cands.dedup();
     }
 
-    let mut edges: Vec<(String, String, EdgeType)> = Vec::new();
-    let mut modules = HashSet::new();
+    let mut edges: Vec<(&str, &str, EdgeType)> = Vec::new();
 
     // Containment for every anchor.
     for anchor in &anchors {
         if let Some(module) = module_from_anchor(anchor) {
-            let module_anchor = format!("mod-{}", module);
-            modules.insert(module);
-            edges.push((module_anchor.clone(), anchor.clone(), EdgeType::Contains));
-            edges.push((anchor.clone(), module_anchor, EdgeType::PartOf));
+            let module_anchor = modules[module].as_str();
+            edges.push((module_anchor, anchor, EdgeType::Contains));
+            edges.push((anchor, module_anchor, EdgeType::PartOf));
         }
     }
 
@@ -1377,12 +1383,12 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             match resolved {
                 Some(target) if target != anchor.as_str() => {
                     callee_stats.resolved += 1;
-                    edges.push((anchor.clone(), target.to_string(), EdgeType::Calls));
+                    edges.push((anchor, target, EdgeType::Calls));
                     // Wave 1: a resolved call FROM a test symbol is also a
                     // `Tests` edge (test → tested symbol). Emitted in addition
                     // to — never instead of — the `Calls` edge.
                     if test_anchors.contains(anchor.as_str()) {
-                        edges.push((anchor.clone(), target.to_string(), EdgeType::Tests));
+                        edges.push((anchor, target, EdgeType::Tests));
                     }
                 }
                 // A self-call resolves but builds no edge (we skip self-loops);
@@ -1404,7 +1410,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_callee(used, anchor, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::Uses));
+                edges.push((anchor, target, EdgeType::Uses));
             }
         }
     }
@@ -1419,7 +1425,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_implements(t, anchor, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::Implements));
+                edges.push((anchor, target, EdgeType::Implements));
             }
         }
     }
@@ -1432,7 +1438,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_exact(t, anchor, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::Mutates));
+                edges.push((anchor, target, EdgeType::Mutates));
             }
         }
     }
@@ -1446,7 +1452,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_exact(t, anchor, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((target.to_string(), anchor.clone(), EdgeType::Contains));
+                edges.push((target, anchor, EdgeType::Contains));
             }
         }
     }
@@ -1469,8 +1475,8 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = target
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::RelatesTo));
-                edges.push((target.to_string(), anchor.clone(), EdgeType::RelatesTo));
+                edges.push((anchor, target, EdgeType::RelatesTo));
+                edges.push((target, anchor, EdgeType::RelatesTo));
             }
         }
     }
@@ -1491,9 +1497,9 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_unambiguous_code(name, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::Mentions));
+                edges.push((anchor, target, EdgeType::Mentions));
                 if from_adr {
-                    edges.push((anchor.clone(), target.to_string(), EdgeType::Justifies));
+                    edges.push((anchor, target, EdgeType::Justifies));
                 }
             }
         }
@@ -1518,9 +1524,9 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
                 && target != anchor.as_str()
             {
                 if dir == "by" {
-                    edges.push((target.to_string(), anchor.clone(), EdgeType::Supersedes));
+                    edges.push((target, anchor, EdgeType::Supersedes));
                 } else {
-                    edges.push((anchor.clone(), target.to_string(), EdgeType::Supersedes));
+                    edges.push((anchor, target, EdgeType::Supersedes));
                 }
             }
         }
@@ -1537,7 +1543,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
             if let Some(target) = resolve_unambiguous_code(name, &name_index)
                 && target != anchor.as_str()
             {
-                edges.push((anchor.clone(), target.to_string(), EdgeType::Demonstrates));
+                edges.push((anchor, target, EdgeType::Demonstrates));
             }
         }
     }
@@ -1562,8 +1568,8 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         if code_anchor.is_empty() || !anchors.contains(code_anchor) {
             continue;
         }
-        edges.push((anchor.clone(), code_anchor.to_string(), EdgeType::Documents));
-        edges.push((code_anchor.to_string(), anchor.clone(), EdgeType::PartOf));
+        edges.push((anchor, code_anchor, EdgeType::Documents));
+        edges.push((code_anchor, anchor, EdgeType::PartOf));
     }
 
     // Doc-heading containment: section nodes (`h<level>slug`, `_slug`) gain
@@ -1591,8 +1597,8 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         if rep == anchor.as_str() {
             continue;
         }
-        edges.push((rep.to_string(), anchor.clone(), EdgeType::Contains));
-        edges.push((anchor.clone(), rep.to_string(), EdgeType::PartOf));
+        edges.push((rep, anchor, EdgeType::Contains));
+        edges.push((anchor, rep, EdgeType::PartOf));
     }
 
     // DefinesTerm edges (Wave 2 remainder): glossary section —DefinesTerm→
@@ -1602,7 +1608,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
     for (anchor, targets) in term_records {
         for t in targets {
             if anchors.contains(t.as_str()) && t != anchor {
-                edges.push((anchor.clone(), t.clone(), EdgeType::DefinesTerm));
+                edges.push((anchor, t, EdgeType::DefinesTerm));
             }
         }
     }
@@ -1646,8 +1652,8 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
                 synthesized_files.insert(anchor.clone());
             }
         }
-        edges.push((a.clone(), b.clone(), EdgeType::AssociatedWith));
-        edges.push((b.clone(), a.clone(), EdgeType::AssociatedWith));
+        edges.push((a, b, EdgeType::AssociatedWith));
+        edges.push((b, a, EdgeType::AssociatedWith));
     }
 
     // Synthesize module nodes + project root, and connect the project to each.
@@ -1668,23 +1674,18 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
                 "Project root. Links to every crate/module in the project.",
             ));
         }
-        for module in &modules {
-            let module_anchor = format!("mod-{}", module);
-            if !anchors.contains(&module_anchor) {
+        for (module, module_anchor) in &modules {
+            if !anchors.contains(module_anchor) {
                 synthesized_docs.push(make_module_doc(
-                    &module_anchor,
+                    module_anchor,
                     &format!(
                         "Module {}. Contains the symbols extracted from its source.",
                         module
                     ),
                 ));
             }
-            edges.push((
-                project.to_string(),
-                module_anchor.clone(),
-                EdgeType::Contains,
-            ));
-            edges.push((module_anchor, project.to_string(), EdgeType::PartOf));
+            edges.push((project, module_anchor, EdgeType::Contains));
+            edges.push((module_anchor, project, EdgeType::PartOf));
         }
     }
 
@@ -1692,7 +1693,20 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         let _ = storage.put_documents_bulk_canonical(&synthesized_docs);
     }
 
-    storage.put_edges_bulk(&edges)?;
+    // Resolution is complete. Only the anchor strings and input records
+    // back the edge list; release lookup tables before SQLite builds its ID map.
+    drop((
+        name_index,
+        ts_files,
+        callable_anchors,
+        type_alias_cache,
+        doc_frag_index,
+        doc_slug_index,
+        doc_file_index,
+        synthesized_docs,
+        synthesized_files,
+    ));
+    storage.put_edges_bulk_iter(&mut edges.into_iter())?;
     storage.flush()?;
     Ok(callee_stats)
 }

@@ -178,6 +178,45 @@ pub(crate) fn discover_source_files_with_relative(
     Ok(files)
 }
 
+/// Discover both root grep and fingerprint inputs in the same tree walk.
+pub(crate) fn discover_grep_fingerprint_sources(
+    root: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Vec<PathBuf>), Box<dyn std::error::Error>> {
+    use aden_core::filter::{AdenFilter, FileDisposition};
+
+    let supported: std::collections::HashSet<_> =
+        aden_parse::supported_extensions().into_iter().collect();
+    let filter = AdenFilter::from_directory(root);
+    let mut indexed = Vec::new();
+    let mut grep_only = Vec::new();
+    let mut outside_root = false;
+    walk_files_with_dispositions(
+        root,
+        root,
+        &supported,
+        &filter,
+        &mut |path, relative, disposition| {
+            let Some(relative) = relative else {
+                outside_root = true;
+                return;
+            };
+            match disposition {
+                FileDisposition::Indexed => indexed.push((path, normalize_sep(&relative))),
+                FileDisposition::SecretPath
+                    if is_supported_source_file(&path, |ext| supported.contains(ext)) =>
+                {
+                    grep_only.push(path);
+                }
+                _ => {}
+            }
+        },
+    )?;
+    if outside_root {
+        return Err(std::io::Error::other("source path outside grep root").into());
+    }
+    Ok((indexed, grep_only))
+}
+
 /// A discovered file plus the reason it will or will not be emitted. Unlike
 /// [`discover_source_files`], this deliberately retains ignored and unsupported
 /// files so generation can persist a complete coverage manifest.
@@ -2641,6 +2680,50 @@ mod tests {
         // Neither present -> native (fresh writes land at the native location).
         let r = prefer_native(native.clone(), legacy.clone(), |_| false);
         assert_eq!(r, native);
+    }
+
+    #[test]
+    fn shared_root_discovery_preserves_each_readers_file_policy() {
+        use std::collections::BTreeSet;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".adenignore"), "hidden.rs\n").unwrap();
+        std::fs::create_dir_all(root.join("nested/.git")).unwrap();
+        for (path, content) in [
+            ("normal.rs", "fn test() {}"),
+            ("hidden.rs", "fn ignored() {}"),
+            ("nested/foreign.rs", "fn external() {}"),
+            ("credentials.json", "{}"),
+            ("unsupported.zip", ""),
+        ] {
+            std::fs::write(root.join(path), content).unwrap();
+        }
+
+        let (index, grep_only) = discover_grep_fingerprint_sources(root).unwrap();
+        let expected_index: BTreeSet<_> = discover_source_files_with_relative(root)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            index.iter().cloned().collect::<BTreeSet<_>>(),
+            expected_index
+        );
+        assert!(
+            grep_only
+                .iter()
+                .any(|path| path.ends_with("credentials.json"))
+        );
+        let shared_grep: BTreeSet<_> = index
+            .into_iter()
+            .map(|(path, _)| path)
+            .chain(grep_only)
+            .collect();
+        let expected_grep: BTreeSet<_> = discover_source_files_scoped(root, root)
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(shared_grep, expected_grep);
     }
 
     #[test]

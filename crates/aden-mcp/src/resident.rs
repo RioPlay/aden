@@ -1246,6 +1246,11 @@ mod tests {
             envelope["error"]["code"], "freshness_required",
             "{envelope}"
         );
+        assert_eq!(envelope["next_actions"][0]["tool"], "generation_status");
+        assert_eq!(
+            envelope["next_actions"][0]["arguments"]["path"],
+            root.path().to_string_lossy().as_ref()
+        );
         assert!(reads.state.lock().await.worker.is_none());
     }
 

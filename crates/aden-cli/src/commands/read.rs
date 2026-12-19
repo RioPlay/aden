@@ -16,11 +16,24 @@ const MAX_BATCH_RANGES: usize = 16;
 const MAX_BATCH_TEXT_BYTES: usize = 16384;
 
 fn read_error(code: &'static str, message: &str) -> AgentCliError {
-    AgentCliError::new(
-        code,
-        message,
-        "Use an allowed project-relative UTF-8 file, a valid 1-based line range, and max_bytes between 1 and 8192.",
-    )
+    let recovery = match code {
+        "invalid_read_root" => "Choose an existing project directory.",
+        "invalid_read_range" => "Check the 1-based line range and the byte limit for this read.",
+        "invalid_source_cursor" => {
+            "Use the byte offset, hash, and end line from the previous continuation, or start a new line-based read."
+        }
+        "source_boundary" => "Use a relative path to a file inside the selected project directory.",
+        "source_changed" => "Start a fresh read without a saved hash or byte offset.",
+        "source_encoding" => "Choose a UTF-8 text file.",
+        "source_excluded" => "Choose a file allowed by the project's read policy.",
+        "source_range_unavailable" => "Choose a start line within the file.",
+        "source_size_limit" => "Choose a regular file of at most 16 MiB.",
+        "source_unavailable" => {
+            "Check the file path relative to the selected project directory and verify that the file is accessible."
+        }
+        _ => "Check the project directory, file path, and requested source range.",
+    };
+    AgentCliError::new(code, message, recovery)
 }
 
 pub struct ReadOptions {

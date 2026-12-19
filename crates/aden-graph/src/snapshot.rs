@@ -23,6 +23,8 @@ const MAGIC: &[u8; 8] = b"ADENSNAP";
 pub type SnapshotData = (HashMap<String, Document>, Vec<(String, String, EdgeType)>);
 
 mod session;
+mod span_index;
+mod spans;
 mod storage;
 pub(crate) use session::{SharedSnapshot, try_read_session, try_read_session_for_revision};
 pub use session::{session_cache_enabled, set_session_cache_enabled};
@@ -120,11 +122,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotData, SnapshotError> {
     Ok((payload.docs, payload.edges))
 }
 
-fn decode_snapshot_reader<R: Read + Seek>(
+fn decode_payload_reader<T: serde::de::DeserializeOwned, R: Read + Seek>(
     mut reader: R,
     file_len: u64,
     initial_scratch: usize,
-) -> Result<SnapshotData, SnapshotError> {
+) -> Result<T, SnapshotError> {
     let mut header = [0_u8; HEADER_LEN];
     match reader.read_exact(&mut header) {
         Ok(()) => validate_header(&header)?,
@@ -143,8 +145,8 @@ fn decode_snapshot_reader<R: Read + Seek>(
     loop {
         reader.seek(SeekFrom::Start(HEADER_LEN as u64))?;
         let mut scratch = vec![0_u8; scratch_len];
-        match postcard::from_io::<SnapshotPayload, _>((&mut reader, &mut scratch)) {
-            Ok((payload, _)) => return Ok((payload.docs, payload.edges)),
+        match postcard::from_io::<T, _>((&mut reader, &mut scratch)) {
+            Ok((payload, _)) => return Ok(payload),
             Err(postcard::Error::DeserializeUnexpectedEnd) if scratch_len < payload_len => {
                 // Postcard's IO flavor uses caller scratch for temporary string/
                 // byte borrows. Owned fields reuse it, so normal snapshots stay
@@ -342,6 +344,53 @@ pub fn read_snapshot_file(path: &Path) -> Result<SnapshotData, SnapshotError> {
     let file = std::fs::File::open(path)?;
     let file_len = file.metadata()?.len();
     decode_snapshot_reader(BufReader::new(file), file_len, INITIAL_DECODE_SCRATCH)
+}
+
+fn decode_snapshot_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    initial_scratch: usize,
+) -> Result<SnapshotData, SnapshotError> {
+    let payload: SnapshotPayload = decode_payload_reader(reader, file_len, initial_scratch)?;
+    Ok((payload.docs, payload.edges))
+}
+
+/// Append the optional span index to the prepared graph before publishing.
+pub fn index_prepared_source_spans(
+    storage: &aden_store::Storage,
+    dest: &Path,
+    revision: String,
+) -> Result<String, SnapshotError> {
+    span_index::append(
+        storage,
+        &temporary_path(dest),
+        revision,
+        session::MAX_ENCODED_BYTES,
+    )
+}
+
+/// Read spans from the same open graph file, selecting only matching paths.
+pub fn read_indexed_source_spans(
+    root: &Path,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<Vec<(String, aden_core::SourceSpan)>>, SnapshotError> {
+    span_index::read(&aden_paths::graph_snapshot_file(root), matches)
+}
+
+/// Read the last published snapshot's source spans without retaining documents or edges.
+/// As with `try_read_fresh`, this may be older than the live store.
+pub fn read_published_source_spans(
+    root: &Path,
+) -> Result<HashMap<String, aden_core::SourceSpan>, SnapshotError> {
+    let path = aden_paths::graph_snapshot_file(root);
+    if !path.is_file() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "missing graph snapshot").into());
+    }
+    let file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let payload: spans::SpanPayload =
+        decode_payload_reader(BufReader::new(file), file_len, INITIAL_DECODE_SCRATCH)?;
+    Ok(payload.docs)
 }
 
 /// Verify and decode the same bounded buffer, even across concurrent replacement.
