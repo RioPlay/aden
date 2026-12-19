@@ -178,10 +178,12 @@ pub(crate) fn discover_source_files_with_relative(
     Ok(files)
 }
 
+type GrepFingerprintSources = (Vec<(PathBuf, String)>, Vec<PathBuf>);
+
 /// Discover both root grep and fingerprint inputs in the same tree walk.
 pub(crate) fn discover_grep_fingerprint_sources(
     root: &Path,
-) -> Result<(Vec<(PathBuf, String)>, Vec<PathBuf>), Box<dyn std::error::Error>> {
+) -> Result<GrepFingerprintSources, Box<dyn std::error::Error>> {
     use aden_core::filter::{AdenFilter, FileDisposition};
 
     let supported: std::collections::HashSet<_> =
