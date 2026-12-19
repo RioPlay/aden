@@ -2364,7 +2364,8 @@ impl GraphStorage for SqliteStorage {
         &self,
         edges: &mut dyn ExactSizeIterator<Item = (&'a str, &'a str, EdgeType)>,
     ) -> Result<(), StoreError> {
-        if edges.len() == 0 {
+        let edge_count = edges.len();
+        if edge_count == 0 {
             return Ok(());
         }
         let mut conn = self.lock_conn();
@@ -2372,7 +2373,7 @@ impl GraphStorage for SqliteStorage {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let mut id_cache = if cold && edges.len() >= 1024 {
+        let mut id_cache = if cold && edge_count >= 1024 {
             let mut map = HashMap::new();
             {
                 let mut load_stmt = tx
@@ -2395,7 +2396,7 @@ impl GraphStorage for SqliteStorage {
                     "INSERT OR IGNORE INTO edges (src_id, dst_id, edge_type) VALUES (?1, ?2, ?3)",
                 )
                 .map_err(map_sqlite_err)?;
-            let mut sorted = Vec::with_capacity(if cold { edges.len() } else { 0 });
+            let mut sorted = Vec::with_capacity(if cold { edge_count } else { 0 });
             for (src, dst, edge_type) in edges {
                 let src_id = intern_node_cached(&tx, src, &mut id_cache)?;
                 let dst_id = intern_node_cached(&tx, dst, &mut id_cache)?;
