@@ -2026,17 +2026,30 @@ impl AdenMcpServer {
                     )
                 };
                 let bounded = enforce_mcp_response_budget(spec.name, &args, &received);
+                let bounded = if spec.effect == Effect::Read && !strict_context {
+                    append_active_generation_action(
+                        &bounded,
+                        &project_dir,
+                        args.get("path").and_then(serde_json::Value::as_str),
+                    )
+                    .unwrap_or(bounded)
+                } else {
+                    bounded
+                };
                 Ok(CallToolResult::success(vec![ContentBlock::text(bounded)]))
             }
             Err(e) => {
                 let scope = args
                     .get("path")
                     .and_then(serde_json::Value::as_str)
-                    .map(Path::new)
-                    .filter(|path| path.is_dir())
-                    .unwrap_or(&project_dir);
+                    .map(|path| project_dir.join(path))
+                    .filter(|path| path.exists());
                 Ok(CallToolResult::error(vec![ContentBlock::text(
-                    agent_error_for_mcp_in_scope(spec.name, &e, scope),
+                    agent_error_for_mcp_in_scope(
+                        spec.name,
+                        &e,
+                        scope.as_deref().unwrap_or(&project_dir),
+                    ),
                 )]))
             }
         }
@@ -2657,38 +2670,39 @@ fn boundary_error_for_mcp(
     .to_string()
 }
 
-fn machine_resolution_error(raw: &str) -> Option<serde_json::Value> {
+fn machine_cli_error(raw: &str) -> Option<serde_json::Value> {
     let value = raw
         .lines()
         .rev()
         .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())?;
     let error = value.get("error")?;
     let code = error.get("code")?.as_str()?;
-    if !matches!(
-        code,
-        "ambiguous_symbol"
-            | "anchor_not_found"
-            | "director_stale"
-            | "needs_regex"
-            | "invalid_args"
-            | "invalid_scope"
-            | "index_generation_pending"
-    ) {
-        return None;
-    }
+    let collection_field = match code {
+        "ambiguous_symbol" => Some("candidates"),
+        "anchor_not_found" => Some("suggestions"),
+        "director_stale"
+        | "needs_regex"
+        | "invalid_args"
+        | "invalid_scope"
+        | "index_generation_pending"
+        | "invalid_read_root"
+        | "invalid_read_range"
+        | "invalid_source_cursor"
+        | "source_boundary"
+        | "source_changed"
+        | "source_encoding"
+        | "source_excluded"
+        | "source_range_unavailable"
+        | "source_size_limit"
+        | "source_unavailable" => None,
+        _ => return None,
+    };
     let message = sanitize_error(error.get("message")?.as_str()?);
     let recovery = error
         .get("recovery")
         .and_then(|v| v.as_str())
         .map(sanitize_error);
-    if matches!(
-        code,
-        "director_stale"
-            | "needs_regex"
-            | "invalid_args"
-            | "invalid_scope"
-            | "index_generation_pending"
-    ) {
+    let Some(collection_field) = collection_field else {
         let mut err = serde_json::json!({
             "code": code,
             "message": message,
@@ -2700,11 +2714,6 @@ fn machine_resolution_error(raw: &str) -> Option<serde_json::Value> {
             "schema_version": 1,
             "error": err,
         }));
-    }
-    let collection_field = if code == "ambiguous_symbol" {
-        "candidates"
-    } else {
-        "suggestions"
     };
     let values: Vec<String> = error
         .get(collection_field)
@@ -2949,7 +2958,7 @@ fn agent_error_for_mcp_in_scope(tool: &str, raw: &str, scope: &Path) -> String {
     if let Some(response) = ready_failure_for_mcp(tool, raw) {
         return response;
     }
-    if let Some(machine) = machine_resolution_error(raw) {
+    if let Some(machine) = machine_cli_error(raw) {
         let error = &machine["error"];
         let code = error["code"].as_str().unwrap_or("command_failed");
         let message = error["message"].as_str().unwrap_or("aden command failed");
@@ -3023,8 +3032,8 @@ fn agent_error_for_mcp_in_scope(tool: &str, raw: &str, scope: &Path) -> String {
         .iter()
         .find(|spec| spec.name == tool)
         .is_some_and(|spec| spec.effect == Effect::Read);
-    let recovery = if message.contains("authoritative freshness required") {
-        "wait for the active writer to finish, then retry; or unset ADEN_SKIP_AUTO_GEN for a refreshable read"
+    let recovery = if is_read && message.contains("authoritative freshness required") {
+        "check indexing progress and retry after any active writer finishes; if automatic indexing was disabled, unset ADEN_SKIP_AUTO_GEN before retrying"
     } else if message.contains("timed out") {
         "retry with a narrower request or run the long-running workflow from a terminal"
     } else if message.contains("Ambiguous symbol") {
@@ -3060,6 +3069,19 @@ fn agent_error_for_mcp_in_scope(tool: &str, raw: &str, scope: &Path) -> String {
         is_read && code != "director_stale",
         recovery,
     );
+    if code == "freshness_required"
+        && is_read
+        && let Some(action) = navigation::generation_status(
+            scope,
+            "Check indexing progress before retrying this read",
+        )
+    {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&response) else {
+            return response;
+        };
+        value["next_actions"] = serde_json::json!([action]);
+        return value.to_string();
+    }
     let collection_field = match code {
         "ambiguous_symbol" => "candidates",
         "anchor_not_found" => "suggestions",
@@ -3294,6 +3316,50 @@ pub fn enforce_mcp_response_budget(
 }
 
 const MCP_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+
+/// Add advisory recovery only if it fits after the evidence has been bounded.
+fn append_active_generation_action(
+    response: &str,
+    execution_dir: &Path,
+    requested_path: Option<&str>,
+) -> Option<String> {
+    if !response.contains("\"refresh_in_flight\"") {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(response).ok()?;
+    let receipt = &value["context_receipt"];
+    if receipt["refresh_cause"] != "refresh_in_flight"
+        || !matches!(
+            receipt["freshness"].as_str(),
+            Some("snapshot" | "lagging" | "building")
+        )
+    {
+        return None;
+    }
+    let requested_scope = requested_path.map(|path| execution_dir.join(path));
+    let mut action = navigation::generation_status(
+        requested_scope.as_deref().unwrap_or(execution_dir),
+        "Check indexing progress before relying on this snapshot",
+    )?;
+    let fields = action.as_object_mut()?;
+    for field in ["cli", "command", "shell"] {
+        fields.remove(field);
+    }
+    let actions = value
+        .as_object_mut()?
+        .entry("next_actions")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()?;
+    if actions
+        .iter()
+        .any(|action| action["tool"] == "generation_status")
+    {
+        return None;
+    }
+    actions.push(action);
+    let serialized = value.to_string();
+    (serialized.len() <= MCP_RESPONSE_MAX_BYTES).then_some(serialized)
+}
 
 /// Apply one final serialized ceiling to every MCP response after execution
 /// metadata has been attached. Preserve trust receipts and result counts while
@@ -3781,7 +3847,7 @@ fn sanitize_error(raw: &str) -> String {
 /// suite from drifting away from what an MCP caller actually receives.
 #[doc(hidden)]
 pub fn preserve_cli_error_for_mcp(raw: &str) -> String {
-    machine_resolution_error(raw)
+    machine_cli_error(raw)
         .map(|value| value.to_string())
         .unwrap_or_else(|| sanitize_error(raw))
 }
@@ -4646,6 +4712,79 @@ mod tests {
             serde_json::from_str(&agent_error_for_mcp("locate", "not machine JSON")).unwrap();
         assert_eq!(invalid["error"]["code"], "command_failed");
         assert!(invalid.get("next_actions").is_none());
+    }
+
+    #[test]
+    fn strict_freshness_errors_offer_scoped_index_status_only_for_reads() {
+        let raw = "aden: authoritative freshness required, but refresh did not complete within 5s; \
+                   retry after the active writer finishes or unset ADEN_SKIP_AUTO_GEN";
+        let scope = Path::new("trusted project");
+        let error = |tool, message| {
+            serde_json::from_str::<serde_json::Value>(&agent_error_for_mcp_in_scope(
+                tool, message, scope,
+            ))
+            .unwrap()
+        };
+        let strict = error("tree", raw);
+        assert_eq!(strict["error"]["code"], "freshness_required");
+        assert_eq!(strict["error"]["message"], raw);
+        assert_eq!(strict["error"]["safe_to_retry"], true);
+        assert_eq!(strict["next_actions"].as_array().unwrap().len(), 1);
+        let action = &strict["next_actions"][0];
+        assert_eq!(action["tool"], "generation_status");
+        assert_eq!(action["arguments"]["path"], "trusted project");
+        assert_eq!(
+            action["cli"]["args"],
+            serde_json::json!(["jobs", "status", "--json", "--", "trusted project"])
+        );
+
+        let mutation = error("heal", raw);
+        assert_eq!(mutation["error"]["safe_to_retry"], false);
+        assert!(mutation.get("next_actions").is_none());
+        let unrelated = error("tree", "command timed out");
+        assert_eq!(unrelated["error"]["code"], "timeout");
+        assert!(unrelated.get("next_actions").is_none());
+    }
+
+    #[test]
+    fn stale_snapshot_adds_scoped_status_action_without_replacing_evidence() {
+        let root = Path::new("workspace");
+        let mut response = serde_json::json!({
+            "context_receipt": {
+                "freshness": "lagging",
+                "refresh_cause": "refresh_in_flight"
+            },
+            "matches": [{"text": "previous result"}],
+            "next_actions": [{"tool": "locate", "arguments": {"symbol": "previous"}}]
+        });
+        let augmented =
+            append_active_generation_action(&response.to_string(), root, Some("nested repo"))
+                .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&augmented).unwrap();
+        assert_eq!(parsed["matches"], response["matches"]);
+        assert_eq!(parsed["context_receipt"], response["context_receipt"]);
+        assert_eq!(parsed["next_actions"][0], response["next_actions"][0]);
+        let action = &parsed["next_actions"][1];
+        assert_eq!(action["tool"], "generation_status");
+        assert_eq!(
+            action["arguments"]["path"],
+            root.join("nested repo").to_string_lossy().as_ref()
+        );
+        assert!(action.get("cli").is_none());
+        assert!(action.get("command").is_none());
+        assert!(append_active_generation_action(&augmented, root, None).is_none());
+
+        response["matches"][0]["text"] = "x".repeat(MCP_RESPONSE_MAX_BYTES - 220).into();
+        let near_cap = response.to_string();
+        assert!(near_cap.len() <= MCP_RESPONSE_MAX_BYTES);
+        assert!(append_active_generation_action(&near_cap, root, None).is_none());
+        response["matches"] = serde_json::json!([]);
+
+        response["context_receipt"]["freshness"] = "current".into();
+        assert!(append_active_generation_action(&response.to_string(), root, None).is_none());
+        response["context_receipt"]["freshness"] = "lagging".into();
+        response["context_receipt"]["refresh_cause"] = "frozen".into();
+        assert!(append_active_generation_action(&response.to_string(), root, None).is_none());
     }
 
     #[test]

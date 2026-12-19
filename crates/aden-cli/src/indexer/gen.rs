@@ -1727,6 +1727,14 @@ fn cmd_gen_inner(
                 )
             }
             .map_err(|e| format!("Failed to prepare read snapshot: {e}"))?;
+            trace.stage("span_index");
+            let prepared_revision = aden_graph::snapshot::index_prepared_source_spans(
+                &storage,
+                &snapshot_path,
+                prepared_revision,
+            )
+            .map_err(|e| format!("Failed to index read snapshot spans: {e}"))?;
+            trace.stage("snapshot_finalize");
             if git_log.is_some()
                 && let Some(ref head) = pre_parse_git_head
             {

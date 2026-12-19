@@ -982,9 +982,11 @@ pub fn run_install(
         println!("Dry-run complete. {} platform(s) would be configured.", ok);
     } else {
         println!("Done. Configured {} platform(s). {} failed.", ok, fail);
+        if ok > 0 {
+            println!();
+            println!("Important: Restart your AI agent platform for changes to take effect.");
+        }
     }
-    println!();
-    println!("Important: Restart your AI agent platform for changes to take effect.");
 
     if fail > 0 {
         return Err(std::io::Error::other(format!(

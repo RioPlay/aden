@@ -159,12 +159,6 @@ pub fn cmd_grep(
                 // `grep <pat> some/file.rs` silently scanned the WHOLE repo (and could dump
                 // megabytes when it matched minified asset lines). Symbol attribution still
                 // keys off the project root, so hits keep their enclosing-symbol tags.
-                let files: Vec<std::path::PathBuf> = if scope.is_file() {
-                    vec![scope.clone()]
-                } else {
-                    let directory = normalized_search_scope(&scope, &root)?;
-                    discover_source_files_scoped(&directory, &root)?
-                };
                 // Load the span projection only if an eligible match needs attribution.
                 // Workers share the first lookup. Symbol-only counts still need spans.
                 let spans_by_file = LazyLock::new(|| load_symbol_spans(&root));
@@ -177,6 +171,81 @@ pub fn cmd_grep(
                 let batch_size = rayon::current_num_threads().max(1);
                 let mut total = 0usize;
                 let mut matches: Vec<Match> = Vec::new();
+                let scan_file = |rel_str: &str, reader: &mut dyn BufRead, last_eligible_line| {
+                    let mut hits = Vec::new();
+                    let mut count = 0usize;
+                    let spans_for_file = LazyCell::new(|| spans_by_file.get(rel_str));
+                    let literal_skip =
+                        (!regex && !ignore_case && !pattern.is_empty()).then_some(pattern);
+                    let result = scan_utf8_lines(reader, literal_skip, |line, line_no| {
+                        let Some(found) = find_match(line) else {
+                            return;
+                        };
+                        let keep = line_no <= last_eligible_line && hits.len() < retained_limit;
+                        let enclosing = if symbol_only || exclude_tests {
+                            let span =
+                                spans_for_file.and_then(|spans| enclosing_symbol(spans, line_no));
+                            if symbol_only && span.is_none() {
+                                return;
+                            }
+                            if exclude_tests
+                                && span.is_some_and(|sp| super::query::is_test_anchor(&sp.anchor))
+                            {
+                                return;
+                            }
+                            span
+                        } else {
+                            None
+                        };
+                        count += 1;
+                        if keep {
+                            let preview = match_preview(line, &found);
+                            hits.push(Match {
+                                file: rel_str.to_string(),
+                                line: line_no,
+                                text: line[preview.clone()].to_string(),
+                                text_truncated: preview.start > 0 || preview.end < line.len(),
+                                text_start_byte: preview.start,
+                                text_end_byte: preview.end,
+                                match_start_byte: found.start,
+                                match_end_byte: found.end,
+                                line_bytes: line.len(),
+                                symbol: enclosing.map(|sp| short_name(&sp.anchor)),
+                                anchor: enclosing.map(|sp| sp.anchor.clone()),
+                            });
+                        }
+                    });
+                    if result.is_err() {
+                        // Match read_to_string: invalid UTF-8 or a read error drops
+                        // all earlier hits and counts for this file.
+                        return (0, Vec::new());
+                    }
+                    (count, hits)
+                };
+                let shared = if !scope.is_file()
+                    && !exclude_tests
+                    && !symbol_only
+                    && !regex
+                    && !ignore_case
+                    && !pattern.is_empty()
+                    && relative_root
+                        .relative_to(&scope)
+                        .is_some_and(|rel| rel.as_os_str().is_empty())
+                {
+                    scan_shared_source_bytes(&root, pattern, &scan_file, retained_limit)
+                } else {
+                    None
+                };
+                let (fingerprint, files) = if let Some((fingerprint, scan)) = shared {
+                    total = scan.total;
+                    matches = scan.matches;
+                    (Some(fingerprint), scan.remaining)
+                } else if scope.is_file() {
+                    (None, vec![scope.clone()])
+                } else {
+                    let directory = normalized_search_scope(&scope, &root)?;
+                    (None, discover_source_files_scoped(&directory, &root)?)
+                };
                 for file_batch in files.chunks(batch_size) {
                     // Once the page is full, its last key is an immutable cutoff for this batch.
                     // Later paths, and same-path lines at/after the cutoff, cannot enter
@@ -204,66 +273,12 @@ pub fn cmd_grep(
                                 Some((file, line)) if rel_str == file => line - 1,
                                 _ => usize::MAX,
                             };
-                            let mut hits = Vec::new();
-                            let mut count = 0usize;
-                            let spans_for_file = LazyCell::new(|| spans_by_file.get(&rel_str));
-                            let file_handle = match std::fs::File::open(file) {
-                                Ok(file) => file,
-                                Err(_) => return (0, Vec::new()),
+                            let Ok(file_handle) = std::fs::File::open(file) else {
+                                return (0, Vec::new());
                             };
                             let mut reader =
                                 BufReader::with_capacity(GREP_SCAN_BUFFER_BYTES, file_handle);
-                            let literal_skip =
-                                (!regex && !ignore_case && !pattern.is_empty()).then_some(pattern);
-                            let result =
-                                scan_utf8_lines(&mut reader, literal_skip, |line, line_no| {
-                                    let Some(found) = find_match(line) else {
-                                        return;
-                                    };
-                                    let keep = line_no <= last_eligible_line
-                                        && hits.len() < retained_limit;
-                                    let enclosing = if symbol_only || exclude_tests {
-                                        let span = spans_for_file
-                                            .and_then(|spans| enclosing_symbol(spans, line_no));
-                                        if symbol_only && span.is_none() {
-                                            return;
-                                        }
-                                        if exclude_tests
-                                            && span.is_some_and(|sp| {
-                                                super::query::is_test_anchor(&sp.anchor)
-                                            })
-                                        {
-                                            return;
-                                        }
-                                        span
-                                    } else {
-                                        None
-                                    };
-                                    count += 1;
-                                    if keep {
-                                        let preview = match_preview(line, &found);
-                                        hits.push(Match {
-                                            file: rel_str.clone(),
-                                            line: line_no,
-                                            text: line[preview.clone()].to_string(),
-                                            text_truncated: preview.start > 0
-                                                || preview.end < line.len(),
-                                            text_start_byte: preview.start,
-                                            text_end_byte: preview.end,
-                                            match_start_byte: found.start,
-                                            match_end_byte: found.end,
-                                            line_bytes: line.len(),
-                                            symbol: enclosing.map(|sp| short_name(&sp.anchor)),
-                                            anchor: enclosing.map(|sp| sp.anchor.clone()),
-                                        });
-                                    }
-                                });
-                            if result.is_err() {
-                                // Match read_to_string: invalid UTF-8 or a read error drops
-                                // all earlier hits and counts for this file.
-                                return (0, Vec::new());
-                            }
-                            (count, hits)
+                            scan_file(&rel_str, &mut reader, last_eligible_line)
                         })
                         .collect();
                     let previous_len = matches.len();
@@ -310,7 +325,7 @@ pub fn cmd_grep(
                 );
 
                 let (mut envelope, obs) =
-                    bounded_json_observed(&root, &matches, total, limit, regex_hint);
+                    bounded_json_observed(&root, &matches, total, limit, regex_hint, fingerprint);
                 let returned = envelope["returned"].as_u64().unwrap_or(0) as usize;
                 let mut actions = Vec::new();
                 // Choose from source evidence already on this page. Never execute a predicted call.
@@ -540,13 +555,7 @@ pub(super) fn load_symbol_spans_for_files(
         return HashMap::new();
     }
     let _trace = crate::read_trace::span(crate::read_trace::Stage::SourceSpans);
-    if let Some(records) = try_read_coherent_store_spans(root, None, Some(files)) {
-        return group_source_spans(root, records);
-    }
-    let records = load_span_records_inner(root, None)
-        .into_iter()
-        .filter(|(_, span)| span_file_matches_hits(&span.file, files));
-    group_source_spans(root, records)
+    group_source_spans(root, load_span_records_inner(root, None, Some(files)))
 }
 
 const SNAPSHOT_SPAN_BYTES: u64 = 16 * 1024 * 1024;
@@ -602,20 +611,21 @@ fn load_span_records(
     anchors: Option<&BTreeSet<String>>,
 ) -> Vec<(String, aden_core::SourceSpan)> {
     let _trace = crate::read_trace::span(crate::read_trace::Stage::SourceSpans);
-    load_span_records_inner(root, anchors)
+    load_span_records_inner(root, anchors, None)
 }
 
 fn load_span_records_inner(
     root: &Path,
     anchors: Option<&BTreeSet<String>>,
+    files: Option<&BTreeSet<String>>,
 ) -> Vec<(String, aden_core::SourceSpan)> {
-    if let Some(records) = try_read_coherent_store_spans(root, anchors, None) {
+    if let Some(records) = try_read_coherent_store_spans(root, anchors, files) {
         return records;
     }
     let snapshot_first =
         std::env::var_os("ADEN_STORE").is_none() && !aden_paths::resolve_read_store(root).1;
     let allow_unchecked_snapshot = if snapshot_first {
-        match read_verified_snapshot_spans(root, anchors) {
+        match read_verified_snapshot_spans(root, anchors, files) {
             VerifiedSnapshot::Records(records) => return records,
             VerifiedSnapshot::FallbackAllowed => true,
             VerifiedSnapshot::RevisionRejected => false,
@@ -623,12 +633,13 @@ fn load_span_records_inner(
     } else {
         true
     };
-    read_store_or_fresh_spans(root, anchors, allow_unchecked_snapshot)
+    read_store_or_fresh_spans(root, anchors, files, allow_unchecked_snapshot)
 }
 
 fn read_verified_snapshot_spans(
     root: &Path,
     anchors: Option<&BTreeSet<String>>,
+    files: Option<&BTreeSet<String>>,
 ) -> VerifiedSnapshot {
     let Some(expected) = crate::indexer::fresh::published_revision(root) else {
         return VerifiedSnapshot::FallbackAllowed;
@@ -647,7 +658,9 @@ fn read_verified_snapshot_spans(
     if docs.is_empty() {
         return VerifiedSnapshot::RevisionRejected;
     }
-    VerifiedSnapshot::Records(sorted_span_records(span_records_from_docs(docs, anchors)))
+    VerifiedSnapshot::Records(sorted_span_records(span_records_from_docs(
+        docs, anchors, files,
+    )))
 }
 
 fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -672,6 +685,7 @@ fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
 fn read_store_or_fresh_spans(
     root: &Path,
     anchors: Option<&BTreeSet<String>>,
+    files: Option<&BTreeSet<String>>,
     allow_unchecked_snapshot: bool,
 ) -> Vec<(String, aden_core::SourceSpan)> {
     use aden_store::{GraphStorage, Storage};
@@ -686,27 +700,55 @@ fn read_store_or_fresh_spans(
             store_path
                 .to_str()
                 .and_then(|path| Storage::open_read_only(path).ok())
-                .and_then(|storage| match anchors {
-                    Some(keys) => storage
+                .and_then(|storage| match (files, anchors) {
+                    (Some(hit_files), _) => storage
+                        .get_source_spans_for_files(hit_files, |rel| {
+                            span_file_matches_hits(rel, hit_files)
+                        })
+                        .ok(),
+                    (None, Some(keys)) => storage
                         .get_source_spans_for(keys.iter().map(String::as_str))
                         .ok(),
-                    None => storage.get_source_spans().ok(),
+                    (None, None) => storage.get_source_spans().ok(),
                 })
         })
         .flatten();
-    projected.unwrap_or_else(|| {
-        if !allow_unchecked_snapshot {
-            return Vec::new();
+    if let Some(mut records) = projected {
+        if let Some(files) = files {
+            records.retain(|(_, span)| span_file_matches_hits(&span.file, files));
         }
-        aden_graph::snapshot::try_read_fresh(root)
-            .map(|(docs, _)| sorted_span_records(span_records_from_docs(docs, anchors)))
-            .unwrap_or_default()
-    })
+        return records;
+    }
+    if !allow_unchecked_snapshot {
+        return Vec::new();
+    }
+    if anchors.is_none()
+        && let Some(files) = files
+        && let Ok(Some(records)) = aden_graph::snapshot::read_indexed_source_spans(root, |file| {
+            span_file_matches_hits(file, files)
+        })
+    {
+        return sorted_span_records(records);
+    }
+    aden_graph::snapshot::read_published_source_spans(root)
+        .map(|records| {
+            sorted_span_records(
+                records
+                    .into_iter()
+                    .filter(|(anchor, span)| {
+                        anchors.is_none_or(|keys| keys.contains(anchor))
+                            && files.is_none_or(|keys| span_file_matches_hits(&span.file, keys))
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default()
 }
 
 fn span_records_from_docs(
     docs: HashMap<String, aden_core::Document>,
     anchors: Option<&BTreeSet<String>>,
+    files: Option<&BTreeSet<String>>,
 ) -> Vec<(String, aden_core::SourceSpan)> {
     docs.into_iter()
         .filter(|(anchor, _)| anchors.is_none_or(|keys| keys.contains(anchor)))
@@ -714,6 +756,7 @@ fn span_records_from_docs(
             document
                 .source_span
                 .or_else(|| aden_core::SourceSpan::from_attributes(&document.attributes))
+                .filter(|span| files.is_none_or(|keys| span_file_matches_hits(&span.file, keys)))
                 .map(|span| (anchor, span))
         })
         .collect()
@@ -836,10 +879,68 @@ fn short_name(anchor: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct SharedSourceScan {
+    matches: Vec<Match>,
+    total: usize,
+    remaining: Vec<std::path::PathBuf>,
+}
+
+fn scan_shared_source_bytes(
+    root: &Path,
+    pattern: &str,
+    scan: &(impl Fn(&str, &mut dyn BufRead, usize) -> (usize, Vec<Match>) + Sync),
+    limit: usize,
+) -> Option<(String, SharedSourceScan)> {
+    use crate::indexer::fresh::{can_scan_lagging_sources, scan_lagging_sources};
+
+    if !can_scan_lagging_sources(root) {
+        return None;
+    }
+    let needle = memchr::memmem::Finder::new(pattern.as_bytes());
+    let scanned = std::sync::Mutex::new(SharedSourceScan::default());
+    let (fingerprint, grep_only) = scan_lagging_sources(root, |path, relative, bytes| {
+        let Some(bytes) = bytes else {
+            scanned.lock().unwrap().remaining.push(path.to_path_buf());
+            return;
+        };
+        // A literal absent from the bytes cannot match a UTF-8 line. Files
+        // with potential hits still use the usual line and UTF-8 validation.
+        if needle.find(bytes).is_none() {
+            return;
+        }
+        let last_eligible_line = {
+            let scanned = scanned.lock().unwrap();
+            match scanned
+                .matches
+                .last()
+                .filter(|_| scanned.matches.len() == limit)
+            {
+                Some(hit) if relative > hit.file.as_str() => 0,
+                Some(hit) if relative == hit.file => hit.line - 1,
+                _ => usize::MAX,
+            }
+        };
+        let (count, matches) = scan(relative, &mut io::Cursor::new(bytes), last_eligible_line);
+        let mut scanned = scanned.lock().unwrap();
+        scanned.total += count;
+        if !matches.is_empty() {
+            scanned.matches.extend(matches);
+            scanned
+                .matches
+                .sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+            scanned.matches.truncate(limit);
+        }
+    })?;
+    let mut scanned = scanned.into_inner().unwrap();
+    scanned.remaining.extend(grep_only);
+    Some((fingerprint, scanned))
+}
+
 /// Visit UTF-8 lines without retaining a complete file. Complete lines in the
 /// reader buffer are validated and scanned in one borrowed chunk; a line that
 /// crosses a buffer boundary is accumulated in one reusable allocation.
-fn scan_utf8_lines<R: BufRead>(
+fn scan_utf8_lines<R: BufRead + ?Sized>(
     reader: &mut R,
     skip_literal: Option<&str>,
     mut visit: impl FnMut(&str, usize),
@@ -948,6 +1049,7 @@ fn bounded_json_observed(
     total: usize,
     limit: usize,
     hint: Option<&str>,
+    fingerprint: Option<String>,
 ) -> (serde_json::Value, super::generate::ReadObservation) {
     let page: Vec<_> = matches
         .iter()
@@ -965,7 +1067,7 @@ fn bounded_json_observed(
     if let Some(h) = hint {
         env["hint"] = serde_json::Value::String(h.to_string());
     }
-    let obs = super::generate::observe_read_freshness(root);
+    let obs = crate::indexer::fresh::observe_read_freshness_after_scan(root, fingerprint);
     let env = super::generate::augment_read_json_observed(env, &obs);
     (cap_serialized_response(env, total, limit), obs)
 }

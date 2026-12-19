@@ -414,6 +414,20 @@ The option is also exposed as `require_fresh: true` on the corresponding MCP
 tools. Aden applies one five-second wall-clock deadline across source checking,
 generation attempts, writer waits, and retries, then exits with status 2 and an
 actionable error if authority cannot be proven.
+For MCP reads, `freshness_required` offers a `generation_status` next action
+scoped to the selected project. Check it before retrying while a job is active.
+
+A lagging or still-building graph receipt can include a
+`refresh_in_flight` cause while generation is active. MCP can offer the
+same status action alongside that receipt when it fits the response budget.
+
+When a generation worker is already running for this project, ordinary Explore
+reads such as `grep` and `locate` can use the previous published snapshot without
+waiting for that worker. The first read that starts a refresh still waits briefly
+so small edits can be visible immediately. During store updates the previous
+snapshot can be labeled `lagging` without a `graph_revision` until the new
+freshness manifest is published.
+
 Frozen mode (`ADEN_SKIP_AUTO_GEN=1`) therefore remains useful for offline
 snapshot exploration, but intentionally fails an authoritative read after an
 edit. Existing qualitative freshness labels remain unchanged during this

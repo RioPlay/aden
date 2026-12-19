@@ -99,11 +99,11 @@ impl Fixture {
         }
     }
 
-    fn hold_after_write(&self) -> Value {
+    fn hold_worker(&self, hook: &str, phase: &str) -> Value {
         std::fs::write(self.root.join(".aden-test-generation-hold"), "").unwrap();
         let output = self
             .command(&["gen", ".", "--background", "--json"])
-            .env("ADEN_TEST_HOLD_AFTER_FILE_WRITE", "1")
+            .env(hook, "1")
             .output()
             .unwrap();
         assert!(
@@ -111,19 +111,22 @@ impl Fixture {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        self.wait_for("phase", "test_hold_after_write")
+        let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let held = self.wait_for("phase", phase);
+        assert_eq!(held["job_id"], started["job_id"]);
+        held
     }
 
-    fn release(&self) {
+    fn release(&self) -> Value {
         std::fs::remove_file(self.root.join(".aden-test-generation-hold")).unwrap();
-        self.wait_for("state", "completed");
+        self.wait_for("state", "completed")
     }
 }
 
 #[test]
 fn initial_graph_reads_report_pending_then_recover_without_hiding_source() {
     let fixture = Fixture::new();
-    let held = fixture.hold_after_write();
+    let held = fixture.hold_worker("ADEN_TEST_HOLD_AFTER_FILE_WRITE", "test_hold_after_write");
     let job_id = held["job_id"].as_str().unwrap();
     let requests: &[&[&str]] = &[
         &["locate", "--symbol", "recovery_symbol", "."],
@@ -194,6 +197,15 @@ fn initial_graph_reads_report_pending_then_recover_without_hiding_source() {
 
 #[test]
 fn published_snapshot_stays_readable_while_refresh_holds_the_store() {
+    check_snapshot_during_refresh("ADEN_TEST_HOLD_AFTER_FILE_WRITE", "test_hold_after_write");
+}
+
+#[test]
+fn explore_does_not_wait_for_a_running_refresh() {
+    check_snapshot_during_refresh("ADEN_TEST_GENERATION_HOLD", "test_held");
+}
+
+fn check_snapshot_during_refresh(hook: &str, phase: &str) {
     let fixture = Fixture::new();
     let generated = fixture.output(&["gen", "."]);
     assert!(
@@ -201,19 +213,66 @@ fn published_snapshot_stays_readable_while_refresh_holds_the_store() {
         "{}",
         String::from_utf8_lossy(&generated.stderr)
     );
+    let lookup = ["locate", "--symbol", "recovery_symbol", "."];
+    let initial = fixture.json(&lookup);
+    let revision = &initial["context_receipt"]["graph_revision"];
+    assert!(revision.is_string());
     std::fs::write(
         fixture.root.join("lib.rs"),
         "pub fn replacement_symbol() {}\n",
     )
     .unwrap();
-    fixture.hold_after_write();
-    let old = fixture.json(&["locate", "--symbol", "recovery_symbol", "."]);
+    let held = fixture.hold_worker(hook, phase);
+    let started = Instant::now();
+    let old = fixture.json(&lookup);
+    let elapsed = started.elapsed();
     assert_eq!(old["match_kind"], "definition");
+    assert_eq!(old["items"], initial["items"]);
     assert_eq!(old["index_stale"], true);
+    assert_eq!(old["freshness"], "lagging");
+    let receipt = &old["context_receipt"];
+    if phase == "test_held" {
+        assert_eq!(receipt["graph_revision"], *revision);
+    } else {
+        // Generation invalidates the binding before mutating the live store.
+        // The prior definition is still readable, but has no manifest receipt.
+        assert!(receipt["graph_revision"].is_null());
+    }
+    assert_eq!(receipt["refresh_cause"], "refresh_in_flight");
+    assert_ne!(
+        receipt["observed_source_fingerprint"],
+        initial["context_receipt"]["observed_source_fingerprint"]
+    );
+    if phase == "test_held" {
+        let started = Instant::now();
+        let decision = fixture.json(&["understand", "recovery_symbol", "."]);
+        assert_eq!(decision["context_receipt"]["freshness"], "lagging");
+        assert!(
+            started.elapsed() >= Duration::from_secs(4),
+            "Decision skipped its refresh wait"
+        );
+    }
+    let pending = fixture.json(&["jobs", "status", ".", "--json"]);
+    assert_eq!(pending["job_id"], held["job_id"]);
+    assert_eq!(pending["worker_pid"], held["worker_pid"]);
+    assert_eq!(pending["phase"], phase);
     let source = fixture.json(&["read", "lib.rs"]);
     assert_eq!(source["source"]["text"], "pub fn replacement_symbol() {}\n");
-    fixture.release();
+    assert_eq!(fixture.release()["job_id"], held["job_id"]);
     let current = fixture.json(&["locate", "--symbol", "replacement_symbol", "."]);
     assert_eq!(current["match_kind"], "definition");
+    assert!(
+        current["items"][0]["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("#replacement_symbol")
+    );
     assert_eq!(current["index_stale"], false);
+    assert_eq!(current["freshness"], "current");
+    assert_ne!(current["context_receipt"]["graph_revision"], *revision);
+    // Allow process startup on busy CI, but reject the five-second job wait.
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "Explore waited {elapsed:?}"
+    );
 }
