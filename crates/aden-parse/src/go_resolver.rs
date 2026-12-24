@@ -13,7 +13,9 @@ use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name, infer_project_root, make_anchor,
     project_relative_file,
 };
+use crate::shadowing::go_shadowed_calls;
 use aden_core::{Block, Document, NodeType, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Deep Go extractor.
@@ -66,16 +68,17 @@ impl LanguageExtractor for GoResolver {
         );
 
         // Emit Documents with call-site resolution.
+        let shadowed = go_shadowed_calls(tree.root_node(), source);
         let mut docs = Vec::new();
         for sym in &symbols {
             if let Some(doc) = emit_go_symbol(
                 file_source,
                 sym,
                 source,
-                &symbols,
                 &imports,
+                &shadowed,
                 &module_path,
-                file_name,
+                make_anchor(&module_path, file_name, &sym.name),
             ) {
                 docs.push(doc);
             }
@@ -438,13 +441,12 @@ fn emit_go_symbol<'a>(
     file_source: &CodeSource<'_>,
     sym: &GoSymbol<'a>,
     source: &str,
-    all_symbols: &[GoSymbol<'a>],
     imports: &[GoImport],
+    shadowed: &HashSet<usize>,
     module: &str,
-    file_name: &str,
+    anchor: String,
 ) -> Option<Document> {
     let path = file_source.path;
-    let anchor = make_anchor(module, file_name, &sym.name);
     let span = node_to_span(sym.node, path);
     let attrs = file_source.attributes(&format!("{:?}", sym.kind).to_lowercase(), &span);
     let mut blocks = Vec::new();
@@ -461,9 +463,7 @@ fn emit_go_symbol<'a>(
 
     // Resolve call sites inside the function body
     if let Some(body) = sym.node.child_by_field_name("body") {
-        let mut bindings = Vec::new();
-        collect_go_signature_bindings(sym.node, source, &mut bindings);
-        let mut calls = resolve_go_call_sites(body, source, all_symbols, imports, &mut bindings);
+        let mut calls = resolve_go_call_sites(body, source, imports, shadowed);
         // Receiver-variable resolution: inside `func (c *Command) M()`, a call
         // `c.Other()` targets a method on the receiver's OWN type. We know both
         // the receiver variable (`c`) and its type (`Command`, the prefix of this
@@ -547,67 +547,22 @@ struct GoCallSite {
     line: usize,
 }
 
-/// Names bound in a Go function body by its signature, including named results.
-fn collect_go_signature_bindings<'a>(
-    node: tree_sitter::Node<'a>,
-    source: &'a str,
-    bindings: &mut Vec<&'a str>,
-) {
-    for field in ["receiver", "parameters", "result"] {
-        let Some(list) = node.child_by_field_name(field) else {
-            continue;
-        };
-        if list.kind() != "parameter_list" {
-            continue;
-        }
-        let mut cursor = list.walk();
-        for declaration in list.named_children(&mut cursor) {
-            let mut names = declaration.walk();
-            bindings.extend(
-                declaration
-                    .children_by_field_name("name", &mut names)
-                    .map(|name| node_text(name, source)),
-            );
-        }
-    }
-}
-
-fn resolve_go_call_sites<'a>(
-    node: tree_sitter::Node<'a>,
-    source: &'a str,
-    all_symbols: &[GoSymbol<'a>],
+fn resolve_go_call_sites(
+    node: tree_sitter::Node<'_>,
+    source: &str,
     imports: &[GoImport],
-    bindings: &mut Vec<&'a str>,
+    shadowed: &HashSet<usize>,
 ) -> Vec<GoCallSite> {
-    if node.kind() == "func_literal"
-        && let Some(body) = node.child_by_field_name("body")
-    {
-        let outer_count = bindings.len();
-        collect_go_signature_bindings(node, source, bindings);
-        let calls = resolve_go_call_sites(body, source, all_symbols, imports, bindings);
-        bindings.truncate(outer_count);
-        return calls;
-    }
-
     let mut calls = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        calls.extend(resolve_go_call_sites(
-            child,
-            source,
-            all_symbols,
-            imports,
-            bindings,
-        ));
+        calls.extend(resolve_go_call_sites(child, source, imports, shadowed));
     }
 
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
     {
-        if func.kind() == "identifier" && bindings.contains(&node_text(func, source)) {
-            return calls;
-        }
-        let callee = resolve_go_callee(func, source, all_symbols, imports);
+        let callee = resolve_go_callee(func, source, imports, shadowed);
         if !callee.is_empty() && callee.len() >= 2 && !is_go_std_noise(&callee) {
             let line = func.start_position().row + 1;
             calls.push(GoCallSite { callee, line });
@@ -619,18 +574,15 @@ fn resolve_go_call_sites<'a>(
 fn resolve_go_callee(
     node: tree_sitter::Node,
     source: &str,
-    all_symbols: &[GoSymbol],
     imports: &[GoImport],
+    shadowed: &HashSet<usize>,
 ) -> String {
     match node.kind() {
         "identifier" => {
-            let name = node_text(node, source).trim().to_string();
-            // Is this a local function?
-            if all_symbols.iter().any(|s| s.name == name) {
-                return name;
+            if shadowed.contains(&node.start_byte()) {
+                return String::new();
             }
-            // Is this a builtin or standard library function?
-            name
+            node_text(node, source).trim().to_string()
         }
         "selector_expression" => {
             // e.g. `fmt.Println`, `http.Get`, `p.Distance`
@@ -659,8 +611,8 @@ fn resolve_go_callee(
         "call_expression" => resolve_go_callee(
             node.child_by_field_name("function").unwrap_or(node),
             source,
-            all_symbols,
             imports,
+            shadowed,
         ),
         _ => node_text(node, source).trim().to_string(),
     }

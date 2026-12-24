@@ -67,7 +67,9 @@ use std::path::PathBuf;
 ///     functions with the same name.
 /// 25: Reparse Go calls whose callee is shadowed by a signature binding.
 /// 26: Reparse JavaScript and TypeScript calls shadowed by parameter bindings.
-pub const GEN_LOGIC_VERSION: u32 = 26;
+/// 27: Reparse Python, Go, JavaScript and TypeScript calls shadowed by local
+///     values, lambda parameters or an enclosing function.
+pub const GEN_LOGIC_VERSION: u32 = 27;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]

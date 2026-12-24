@@ -16,7 +16,9 @@
 use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
+use crate::shadowing::ts_shadowed_calls;
 use aden_core::{Block, Document, NodeType, Parameter, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Deep TypeScript / JavaScript extractor.
@@ -61,6 +63,22 @@ impl LanguageExtractor for TypeScriptResolver {
         let mut imports: Vec<TsImport> = Vec::new();
         walk_program(tree.root_node(), source, &mut symbols, &mut imports);
 
+        let shadowed = ts_shadowed_calls(
+            tree.root_node(),
+            source,
+            |name| {
+                imports
+                    .iter()
+                    .any(|import| import.local_name.as_deref() == Some(name))
+            },
+            |name| {
+                symbols.iter().any(|symbol| {
+                    symbol.name == name
+                        && matches!(symbol.node.kind(), "arrow_function" | "function_expression")
+                })
+            },
+        );
+
         let mut docs = Vec::new();
         let file_source = CodeSource::new(source, path);
         for sym in &symbols {
@@ -70,8 +88,8 @@ impl LanguageExtractor for TypeScriptResolver {
                 &file_source,
                 &symbols,
                 &imports,
-                &proj_name,
-                file_name,
+                &shadowed,
+                make_anchor(&proj_name, file_name, &sym.name),
             ) {
                 docs.push(doc);
             }
@@ -603,10 +621,9 @@ fn emit_ts_symbol<'a>(
     file_source: &CodeSource<'_>,
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
-    proj_name: &str,
-    file_name: &str,
+    shadowed: &HashSet<usize>,
+    anchor: String,
 ) -> Option<Document> {
-    let anchor = make_anchor(proj_name, file_name, &sym.name);
     let span = node_to_span(sym.node, file_source.path);
     let attrs = file_source.attributes(&format!("{:?}", sym.kind).to_lowercase(), &span);
     let mut blocks = Vec::new();
@@ -723,7 +740,14 @@ fn emit_ts_symbol<'a>(
     } else {
         sym.name.rsplit_once('.').map(|(c, _)| c)
     };
-    let calls = resolve_ts_call_sites(sym.node, source, all_symbols, imports, enclosing_class);
+    let calls = resolve_ts_call_sites(
+        sym.node,
+        source,
+        all_symbols,
+        imports,
+        enclosing_class,
+        shadowed,
+    );
     if !calls.is_empty() {
         let call_rows: Vec<Vec<String>> = calls
             .iter()
@@ -789,63 +813,25 @@ struct TsCallSite {
     line: usize,
 }
 
-/// Collect bound names without treating property keys, defaults, or types as bindings.
-fn collect_ts_parameter_bindings<'a>(
-    callable: tree_sitter::Node<'a>,
-    source: &'a str,
-    bindings: &mut Vec<&'a str>,
-) {
-    let mut pending: Vec<_> = callable
-        .child_by_field_name("parameters")
-        .or_else(|| callable.child_by_field_name("parameter"))
-        .into_iter()
-        .collect();
-    while let Some(pattern) = pending.pop() {
-        match pattern.kind() {
-            "identifier" | "shorthand_property_identifier_pattern" => {
-                bindings.push(node_text(pattern, source));
-            }
-            "required_parameter" | "optional_parameter" | "formal_parameter" => {
-                pending.extend(pattern.child_by_field_name("pattern"));
-            }
-            "assignment_pattern" | "object_assignment_pattern" => {
-                pending.extend(pattern.child_by_field_name("left"));
-            }
-            "pair_pattern" => pending.extend(pattern.child_by_field_name("value")),
-            "rest_pattern" => pending.extend(pattern.named_child(0)),
-            "formal_parameters" | "array_pattern" | "object_pattern" => {
-                let mut cursor = pattern.walk();
-                pending.extend(pattern.named_children(&mut cursor));
-            }
-            _ => {}
-        }
-    }
-}
-
 fn resolve_ts_call_sites<'a>(
     node: tree_sitter::Node<'a>,
-    source: &'a str,
+    source: &str,
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
     enclosing_class: Option<&str>,
+    shadowed: &HashSet<usize>,
 ) -> Vec<TsCallSite> {
     let mut calls = Vec::new();
     enum Step<'a> {
         Visit(tree_sitter::Node<'a>),
         Call(tree_sitter::Node<'a>),
-        ExitScope(usize),
     }
-    let mut bindings = Vec::new();
     let mut pending = vec![Step::Visit(node)];
     while let Some(step) = pending.pop() {
         let node = match step {
             Step::Visit(node) => node,
-            Step::ExitScope(count) => {
-                bindings.truncate(count);
-                continue;
-            }
             Step::Call(func) => {
-                let callee = resolve_ts_callee(func, source, imports, enclosing_class, &bindings);
+                let callee = resolve_ts_callee(func, source, imports, enclosing_class, shadowed);
                 if callee.len() >= 2 && !is_ts_std_noise(&callee) {
                     let line = func.start_position().row + 1;
                     calls.push(TsCallSite { callee, line });
@@ -853,27 +839,6 @@ fn resolve_ts_call_sites<'a>(
                 continue;
             }
         };
-        let computed_method_name = (node.kind() == "method_definition")
-            .then(|| node.child_by_field_name("name"))
-            .flatten()
-            .filter(|name| name.kind() == "computed_property_name");
-        if let Some(name) = computed_method_name {
-            pending.push(Step::Visit(name));
-        }
-        if matches!(
-            node.kind(),
-            "method_definition"
-                | "function_declaration"
-                | "generator_function_declaration"
-                | "function"
-                | "function_expression"
-                | "generator_function"
-                | "arrow_function"
-        ) {
-            let count = bindings.len();
-            collect_ts_parameter_bindings(node, source, &mut bindings);
-            pending.push(Step::ExitScope(count));
-        }
         // Preserve postorder: nested calls precede the enclosing call.
         if node.kind() == "call_expression"
             && let Some(func) = node.child_by_field_name("function")
@@ -883,9 +848,6 @@ fn resolve_ts_call_sites<'a>(
         let start = pending.len();
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            if Some(child) == computed_method_name {
-                continue;
-            }
             if matches!(
                 child.kind(),
                 "method_definition"
@@ -920,7 +882,7 @@ fn resolve_ts_callee(
     source: &str,
     imports: &[TsImport],
     enclosing_class: Option<&str>,
-    bindings: &[&str],
+    shadowed: &HashSet<usize>,
 ) -> String {
     while node.kind() == "call_expression" {
         let Some(func) = node.child_by_field_name("function") else {
@@ -931,7 +893,7 @@ fn resolve_ts_callee(
     match node.kind() {
         "identifier" => {
             let name = node_text(node, source);
-            if bindings.contains(&name) {
+            if shadowed.contains(&node.start_byte()) {
                 return String::new();
             }
             // Try import resolution
