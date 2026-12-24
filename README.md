@@ -1,6 +1,11 @@
 # Aden: A Dense Referential Context Compiler
 
-**Aden** transforms codebases into traversable knowledge graphs, making the structure of understanding explicit, machine-readable, and queryable by both humans and AI agents.
+**Make intelligence cheaper. Make understanding reusable. Make reasoning verifiable.**
+
+Aden helps people and AI agents find the code, documentation and decisions that matter to a change. It builds a graph of their relationships so the next person can follow the evidence without repeating the investigation.
+
+Our [engineering philosophy](docs/philosophy.adoc) starts with a question. What work can we safely avoid doing in the first place?
+Protect user data and work first. Keep permissions narrow, dependencies few and expensive capabilities opt-in.
 
 ## The Problem
 
@@ -10,31 +15,36 @@ Large language models are capable of sophisticated reasoning, but they are const
 
 Aden compiles source code, documentation, notes, and plans into a **knowledge graph** where:
 
-- Every function, module, and decision becomes a **node**
-- Every relationship (imports, calls, constraints, justifications) becomes a **typed edge**
+- Extracted symbols and anchored decisions become **nodes**
+- Detected relationships such as calls and explicit references become **typed edges**
 - You can ask questions like "what depends on this function?" or "what is the blast radius of changing this module?"
 
 ```
-Source Code → Aden Pipeline → Knowledge Graph → Context for AI
+Source and documents → Knowledge graph → Evidence for people and agents
 ```
 
 ## Where Aden Fits
 
-Aden **complements** your existing tools — it maps the structure of a codebase,
-it does not find bugs or render HTML.
+Start with the least work that answers the question.
 
-| Instead of / alongside | What Aden adds |
-|------------------------|----------------|
-| Static analysis tools (clippy, Semgrep) | Aden finds *semantic relationships and blast radius*, not bugs — keep clippy/Semgrep for correctness; use Aden to navigate the graph |
-| Documentation generators (Rustdoc, Javadoc) | Aden produces *machine-navigable* context for LLMs, not HTML |
-| grep + manual file hunting | Aden lets you query by intent and relationship, with every hit tagged by its enclosing symbol |
-| Scrolling through READMEs | Aden assembles exactly the connected context you need, within a token budget |
+| Question | Starting point |
+|----------|----------------|
+| What does this line say? | Open the file or use `aden read` without indexing. |
+| Where does this text occur? | Use `rg` for literals or `aden grep` for enclosing symbols where available. |
+| Who might depend on this function? | Resolve the symbol and inspect incoming `Calls` with `query --backlinks`. |
+| What should a collaborator read? | Use `asm` to select connected evidence within a budget. |
+
+A current graph can still miss a caller or confuse two names. Check the binding
+in source and use language tools and tests before a consequential change.
 
 ## Quick Start
 
 Download the prebuilt archive for your platform, verify its checksum, and
 extract it. From the extracted directory, run `./install.sh` on macOS or Linux,
-or `.\install.ps1` in Windows PowerShell. Confirm that `aden --version` runs.
+or `.\install.ps1` in Windows PowerShell. The installer prints the destination
+and leaves `PATH` as it is. To verify the copy you just installed, run
+`--version` using its full path. Put that directory on `PATH` before running
+the examples by command name.
 See [GitHub Releases](https://github.com/RioPlay/aden/releases) and
 [Releasing and prebuilt binaries](docs/releasing.adoc).
 
@@ -56,7 +66,8 @@ def checkout(total):
     return normalize_total(total)
 ```
 
-Run the four commands in order. The first builds the graph automatically.
+Run the four commands in order. With automatic refresh enabled, the first
+builds the graph.
 
 ```sh
 aden tree --human --symbols .
@@ -71,8 +82,10 @@ definition, source, and relationships together. The last command shows
 `orders.py: checkout` under `Used by / potentially affected (incoming)`.
 
 Use `--backlinks` when you’re planning a change to a symbol. For an existing
-Git diff, use `aden impact-diff --human` from the repository root. Add
-`--staged` to review the staged diff. `query --dependencies` (also available
+unstaged diff to tracked files, use `aden impact-diff --human` from the
+repository root. To try diff analysis in this scratch project, stage
+`orders.py` with `git add orders.py` and run `aden impact-diff --staged --human`.
+Both functions appear as touched. `query --dependencies` (also available
 as `--impact`) follows outgoing dependencies.
 
 Graph commands refresh the per-user index as needed. A read can return a
@@ -95,24 +108,22 @@ replacement and restore the previous pair if installation fails. Set
 
 ## Hybrid (dense) search — optional
 
-By default `search`/`ask` use BM25 (lexical) ranking over the graph. The optional
-`dense` feature adds **local semantic embeddings** fused with BM25 via Reciprocal
-Rank Fusion, which improves natural-language queries (it finds code by *meaning*,
-not just shared terms). It stays fully offline and deterministic — a pure-Rust
-ONNX model (`tract` + BAAI/bge-small-en-v1.5, MIT), no network at query time.
+By default `search` and `ask` use BM25 lexical ranking. The optional `dense`
+feature fuses **local semantic embeddings** with BM25 via Reciprocal Rank Fusion.
+Embedding retrieval runs offline after the model is installed.
 
 ```bash
-# One-time: fetch the embedding model into ~/.cache/aden-models (the only step
-# that touches the network; aden itself never does). ~127 MB.
+# Download the embedding model into ~/.cache/aden-models (about 127 MB).
 scripts/fetch-bge-model.sh
 
 # Build aden with hybrid search enabled
 cargo build -p aden-cli --features dense
 ```
 
-With the feature off (the default), nothing changes and no extra dependencies are
-built. Air-gapped? Place `model.onnx` + `tokenizer.json` from BAAI/bge-small-en-v1.5
-into the cache dir by hand instead of running the script.
+For offline setup, set `ADEN_BGE_MODEL_DIR` to a directory containing
+`model.onnx` and `tokenizer.json` from BAAI/bge-small-en-v1.5. The
+[Getting Started guide](docs/getting-started.adoc) includes a Cargo-based
+setup for Windows PowerShell.
 
 ### Dual-substrate levers (opt-in)
 
@@ -140,13 +151,13 @@ aden ask --human "How does authentication work?"  # clean context for a person
 |---------|---------|
 | `aden read` | Read a known file and line range directly, without building an index |
 | `aden tree --symbols` | Bounded symbol and line-range map; scope to a subtree when truncated |
-| `aden grep` | Structure-aware evidence; each hit includes its enclosing symbol |
+| `aden grep` | Text matches with enclosing symbols where available |
 | `aden locate` | Resolve names to canonical anchors and source ranges |
-| `aden understand` | Definition, callers, downstream impact, and bounded context |
-| `aden ask` | One bounded conceptual question; unsafe broad shapes fail small |
+| `aden understand` | Definition, incoming references, outgoing dependencies, and bounded context |
+| `aden ask` | Heuristic context retrieval for one bounded question |
 | `aden query` | Explicit backlinks, impact, and graph traversal |
 | `aden asm` | Bounded context around a unique symbol name or canonical anchor |
-| `aden impact-diff` | Map a change to affected symbols and downstream risk |
+| `aden impact-diff` | Map a Git diff to touched symbols and incoming dependents |
 
 `aden --help` shows this focused product surface. Existing setup, governance,
 visualization, and generic wrapper commands remain available through the
@@ -162,36 +173,32 @@ lint, audit, and CI tools.
 
 ## Supported Languages
 
-Aden is language-agnostic: `aden gen` discovers and parses **every** file type it
-has a grammar for — not just whichever build manifest happens to be present — and
-indexes Markdown/AsciiDoc documentation alongside code.
+`aden gen` discovers eligible files by project scope and language support.
+It can index Markdown and AsciiDoc alongside code. Coverage depends on
+project exclusions, file types, and the grammars in the build.
 
 - **Deep extraction** (call graph, signatures, doc comments): Rust, Python, Go,
   TypeScript/JavaScript, Java, C#, C, Ruby, PHP, Kotlin.
-- **Generic extraction** (symbols + structure, no call edges): ~113 further languages
-  wired via `ext_to_language_pack_id` in `router.rs` (.ps1/.psm1/.psd1 PowerShell
-  included). The default binary statically bundles the deep-language set plus
-  common config/web/data grammars; builds can opt into all 305 grammars with
-  `TSLP_LANGUAGES=all`. Add entries to `ext_to_language_pack_id` in
-  `crates/aden-parse/src/router.rs` to expose more.
+- **Generic extraction** (symbols and structure) requires a mapped extension
+  and an available grammar. The default build bundles a selected set. See
+  the [language coverage guide](docs/user-guide.adoc#language-coverage).
 
-Grammars are compiled into the binary at build time (see `.cargo/config.toml` /
-`TSLP_LANGUAGES`), so parsing works fully offline — no runtime downloads.
+Bundled grammars work offline. Default builds omit the optional runtime
+grammar downloader.
 
 ## Performance
 
-Early self-run measurements on Aden's own repository (244 files) and external corpora:
-
-- **Edge-extraction F1: 0.915** [measured] — micro-precision 0.946, micro-recall 0.886 on a 79-edge polyglot ground-truth fixture.
-- **~10× token savings overall** vs a grep-and-read agent [measured, chars/4 proxy]; up to >100× for symbol and structure lookups; ~4–5× for open-ended conceptual questions.
-- **Hybrid retrieval beats BM25 on every corpus tested** — R@1 gains of 0.06–0.14 across Go, Rust, C#, Python, TypeScript, and two larger corpora (Linux kernel subset, create-t3-app).
-- Energy savings vs LLM inference are estimated (not instrumented): see full methodology and caveats in [docs/benchmarks.adoc](docs/benchmarks.adoc).
-
-See [docs/benchmarks.adoc](docs/benchmarks.adoc) for full numbers, methodology, and all caveats.
+Early self-run benchmarks measured 0.915 micro-F1 on a hand-authored 79-edge
+fixture and 10.8× less estimated context on eight Aden repository questions
+against a baseline that opened up to five whole files. Hybrid retrieval
+improved recall at rank 20 on all seven measured corpora. At rank one it
+improved four and tied three. See the [benchmark methods](docs/benchmarks.adoc)
+for the workload and remaining gaps.
 
 ## Documentation
 
 - [Getting Started](docs/getting-started.adoc) — 10-minute intro
+- [CLI Reference](docs/commands.adoc) — Command syntax, output, and exit behavior
 - [Philosophy](docs/philosophy.adoc) — Why Aden exists and what it solves
 - [Architecture](docs/architecture.adoc) — Technical deep-dive
 - [AI Integration](docs/ai-integration.adoc) — Using Aden with AI agents

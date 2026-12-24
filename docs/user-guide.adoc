@@ -12,17 +12,15 @@ You have just cloned a repo and need to understand it fast.
 
 [source,bash]
 ----
-# First useful answer: no anchor or setup knowledge required.
-aden ask --human "What is the main entry point?"
-# Drill into a concrete symbol; ambiguity returns candidates rather than guessing.
-aden understand --human main .
-# Verify before acting on the answer.
-aden check . --severity Forbid
+# Orient in an unfamiliar checkout
+aden tree --human --symbols .
+# Read source and relationships for a known entry point
+aden understand --human main
 ----
 
-`init`, explicit `gen`, communities, and explicit graph traversal remain useful
-advanced workflows; use them after this first answer when you need setup,
-orientation, or exact traversal control.
+Replace `main` with the entry point in your project. If you see several
+candidates, use the returned source locations to choose an exact anchor.
+Check the source and follow the explicit callers or dependencies you need.
 
 NOTE: `aden query` and `aden asm` accept a unique natural symbol name, a module
 alias such as `mod-<crate>`, or a full `aden://…` anchor. Exact anchors win;
@@ -34,9 +32,12 @@ ambiguous names return sorted candidates without guessing. Run `aden locate` or
 - `aden init` builds the per-user index without adding project files. Use
   `aden init --templates` only when the legacy `.agent/` governance workspace
   and customizable `.adenignore` are wanted.
-- `aden gen` compiles every function, struct, and trait (public *and* private) into the per-user project store (run `aden store path` to see its location; store-first — no files are emitted into your working tree).
+- `aden gen` compiles supported source and documentation into the per-user
+  project store. Use `aden store path` to see its location. Extraction depends
+  on the grammar, parser and project exclusions.
 - `aden check` validates references and checks for duplicate anchors.
-- `aden ask` gives you a token-bounded context prompt. Paste it into ChatGPT, Claude, or your local LLM and ask follow-ups.
+- `aden ask` assembles bounded evidence for a question. Check the selected
+  anchor and routing confidence before using the response.
 - `aden query` prints a dependency map so you can see what calls what.
 
 == Workflow 2: Refactor with Confidence
@@ -50,30 +51,32 @@ You want to rename a function. You need to know the blast radius.
 aden impact-diff                 # uncommitted changes
 aden impact-diff --since HEAD~1  # or against a ref
 
-# 1. Locate the symbol — this prints the real aden:// anchors for it
+# 1. Resolve the symbol and copy its canonical anchor from the JSON
 aden locate --symbol old_function_name
-#    -> copy an `aden://…` line from the output; that is your ANCHOR
 
-# 2. See what depends on it (pass the resolved anchor, not the bare name)
-aden query --impact "$ANCHOR" --format json | jq '.[] | .anchor'
+# 2. Replace <anchor> with the confirmed aden:// anchor to see direct callers
+aden query --human --backlinks "<anchor>" --edge-type Calls --depth 1
 
 # 3. Get context for the change
-aden ask --human "What breaks if I rename old_function_name?"
-#    (or, anchored:  aden asm --from "$ANCHOR" --depth 4 --budget 8192)
+aden asm --human --from "<anchor>" --depth 1 --budget 2048
 
-# 4. Make your edits in your IDE, then regenerate affected contracts
-aden gen src/core/ --auto
+# 4. Make your edits, then inspect the working-tree change
+aden impact-diff --human
 
 # 5. Validate and detect drift
-aden check .
+aden check . --severity Forbid
 aden heal .
 ----
 
 === Tips for Refactoring
 
+- Verify each consequential call in source and run the relevant tests.
+  Dynamic dispatch, aliases and unsupported syntax can leave gaps.
+- Use `--require-fresh` on graph lookups when you need the current snapshot.
 - `aden ask` picks traversal depth automatically from the question's intent (depth 2 for explain/usage, depth 4 for refactor). To set depth explicitly, use `aden asm --from <anchor> --depth 4`.
 - Use `aden query --backlinks <anchor>` to find documents that reference a module but do not call it (ADRs, runbooks).
-- Always run `aden check .` after `aden gen`. If you renamed an anchor, every `<<old-anchor>>` fails validation and points you to exactly what needs updating.
+- After renaming an anchor, use `aden check . --severity Forbid` to check
+  for unresolved documentation references.
 
 == Workflow 3: Keep Documentation Alive
 
@@ -96,7 +99,9 @@ aden heal . --propose > drift-report.adoc
 
 For projects with `aden-findings.toml`, start from a changed code line or a
 documented claim to see the other passages linked to it. Either endpoint can
-be used to look up the same finding.
+be used to look up the same finding. Open the returned claim and evidence
+ranges with `aden read`. This workflow uses authored links and file hashes
+without indexing the repository.
 
 [source,bash]
 ----
@@ -106,8 +111,9 @@ aden findings --check
 
 Use `--check` as an explicit CI step for authored findings. It requires at
 least one match and fails when a linked source needs review or the manifest
-records a contradiction. When it fails, inspect the passages, run the relevant
-behavioral tests, and update the source or the finding based on what you verify.
+records a contradiction. A change anywhere in a linked file can trigger
+review. Inspect the returned per-span states, read the passages, and run the
+relevant tests before updating a hash or relationship.
 See <<findings-command,the findings command reference>> for the manifest format.
 
 == Workflow 4: AI-Assisted Code Review
@@ -116,21 +122,15 @@ Before approving a PR, assemble the relevant context for an AI reviewer.
 
 [source,bash]
 ----
-aden gen src/ --auto
-
-# A file path is NOT an anchor and there is no string transform from one to the
-# other — resolve each changed symbol through the graph, then assemble from it.
-for sym in changed_function another_changed_symbol; do
-    anchor=$(aden locate --symbol "$sym" 2>/dev/null | grep -m1 '^aden://')
-    [ -n "$anchor" ] && aden asm --from "$anchor" --depth 2 --budget 4096 \
-        >> review-context.adoc
-done
-
-# Feed review-context.adoc to an LLM:
-# "Review the following changes for safety, correctness, and test coverage."
+aden impact-diff --human
+aden locate --symbol changed_function
+# Replace <anchor> with the confirmed aden:// anchor
+aden asm --from "<anchor>" --depth 2 --budget 4096 --format llm --out review-context.txt
 ----
 
-The context is bounded by `--budget` so you never exceed the LLM's window; depth-limited BFS keeps irrelevant modules out; and because the output is AsciiDoc, the LLM reads tables, signatures, and cross-references natively.
+Review the excerpt and share it with the relevant diff through an authorized
+client. The assembly budget estimates tokens from bytes and applies to this
+call. Leave room for the diff, the rest of the prompt and the model's reply.
 
 == Workflow 5: Create a New Project with Aden Built In
 
@@ -154,18 +154,14 @@ opt-ins; they are not added merely because Aden indexed the project.
 
 == Token Budgeting Strategies
 
-Aden assembles context within a token budget. The default is 4096 for `ask` and 8192 for `asm`. These are heuristics (bytes / 4), not exact token counts.
+Use `read` for a known passage and `query` for a bounded list of
+relationships. Use `asm` when you need a context bundle with nearby
+evidence. Start with the most relevant symbol and a shallow depth.
 
-|===
-| Task | Recommended Budget | Depth | Edge Types
-
-| Quick lookup | 2048 | 1 | Uses
-| Explain a module | 4096 | 2 | Uses, Calls, Documents
-| Refactor planning | 8192 | 3-4 | Uses, Calls, Constrains, Implements
-| Full onboarding | 8192+ | 4 | All
-|===
-
-If `aden ask` prints `OVER BUDGET` in the summary footer, it stopped early. Either raise `--budget`, reduce `--depth`, or pin `--from` to a more specific anchor to shrink the neighborhood.
+The CLI defaults to 4096 estimated tokens for `ask` and 8192 for `asm`.
+Each budget unit represents four UTF-8 bytes. Choose `--strict` when the
+serialized stdout must fit that limit. If you get an incomplete receipt,
+request a smaller scope or allow a larger response. See <<asm-command>>.
 
 == Common Pitfalls
 
@@ -183,95 +179,96 @@ If `aden ask` prints `OVER BUDGET` in the summary footer, it stopped early. Eith
 [[troubleshooting]]
 == Troubleshooting
 
-A quick reference to keep alongside the pitfalls table above; this section covers the deeper failure modes.
-
 === Routing: ask resolves to the wrong anchor
 
-When `aden ask "How does assemble() work?"` returns a module overview instead of the function contract, the search index is usually stale or the query is ambiguous. Use function-call syntax (`func()`) for functions and bare names for structs, rebuild the index, or pin the anchor:
+When `aden ask` returns a module overview instead of a function, check the
+selected anchor and its freshness receipt. Resolve the function with
+`locate`, then pin the confirmed anchor if you still want to use `ask`.
 
 [source,bash]
 ----
-# Force index rebuild (cache lives in the per-user data dir, ADR-003)
-rm -rf "$(dirname "$(aden store path)")/cache"
-aden ask "How does assemble() work?"
-
-# Pin the anchor explicitly
-aden ask --from "aden://doc/aden/aden---module-aden-asm-traverse.rs-assemble.adoc/h2signature" "How does it work?"
-
-# Or qualify with crate/module prefix
-aden ask --human "How does aden_asm::traverse::assemble work?"
+aden locate --symbol assemble --require-fresh
+aden ask --from "<anchor>" "How does it work?"
 ----
-
-Prevention: run `aden sync .` (gen + check + heal) after large refactors.
 
 === Stale contracts and drift
 
-- **Ghost contracts** for deleted source (`aden status` shows orphans for files removed weeks ago): the store is per-user/central (ADR-003), so rebuild it rather than deleting an in-tree path — `aden regen .`. The pre-commit hook running `aden gen . --quiet` keeps the store in sync; ensure `.git/hooks/pre-commit` is current.
-- **`StaleHash` everywhere** (`aden heal .` flags every contract): you edited source without regenerating — run `aden gen . --auto`.
+- For a suspected stale graph, check the selected store with
+  `aden status --human` and retry the lookup itself with `--require-fresh`.
+  Status reports orphan findings and graph coverage. The lookup's receipt
+  reports freshness. See <<status-command>>.
+- If `aden heal .` reports stale hashes in stored contracts, inspect the listed
+  files and run `aden gen .` to refresh the store.
 
-=== Index sync
+=== A known function is missing
 
-`aden search` returning only module docs for a known function means a stale index cache built *before* the last `gen` is missing newly generated symbols. `gen` is store-first; the full-text index merges on-disk `.adoc`/`.aden`/`.txt` files with store-backed contracts, so symbols are normally searchable. Rebuild the index:
-
-[source,bash]
-----
-rm -rf "$(dirname "$(aden store path)")/cache"
-aden sync .
-----
+Use `aden locate --symbol <name> --require-fresh` to check exact resolution.
+If that returns no definition, use `aden grep <name>` to find the declaration
+in the working tree, then check the project root, exclusions and language
+coverage. A full-text ranking alone cannot diagnose a stale index.
 
 **Orphan documents in status** are often not bugs: module stubs, ADR headers, and architecture docs intentionally have no edges. Use `aden check .` to list the specific orphan anchors (sampled); `adr-*`, `security-model`, `experimental-crates`, etc. are expected metadata.
 
 === Performance: gen takes too long
 
-Generating contracts for a large project (500+ files) is I/O bound. Use `--quiet` to cut terminal-rendering overhead, or parallelize by crate:
+For a known source range, use `aden read` to avoid indexing. When you need
+graph results, use `aden jobs status .` to check whether generation is
+already running before deciding to start it again.
 
 [source,bash]
 ----
-aden gen . --auto --quiet
-
-for crate in crates/*; do
-    aden gen "$crate" --auto --quiet &
-done
-wait
+aden gen . --quiet
 ----
 
 === LLM output and MCP issues
 
-- **`aden asm` outputs raw AsciiDoc instead of stripped prose:** the default `--format` is `llm` (stripped). You get raw AsciiDoc only with `--format aden`; `--format adg` gives compact JSON.
+- **`aden asm` outputs JSON:** the default is a versioned JSON envelope.
+  Use `--format llm` for stripped prose, `--format aden` for raw AsciiDoc,
+  or `--format adg` for a bare document array.
 +
 [source,bash]
 ----
-aden asm --from readme --depth 2 .                 # default: stripped prose
+aden asm --from readme --depth 2 --format llm .
 aden asm --from readme --format aden --depth 2 .   # explicit raw AsciiDoc
 ----
-- **MCP returns INFO/Generated noise lines:** the `aden-mcp` server strips `INFO:`, `Generated`, and `Emitted` lines from stdout before returning JSON. If you still see noise, upgrade `aden-mcp`.
-- **"argument 'X' resolves outside the project directory" / refused:** path confinement rejected an out-of-tree `path`/`out`/`from`. Pass paths inside the project root.
-- **"command timed out after 120s":** a blocking op (`heal --watch`) was invoked over MCP. Run those in a terminal, not via MCP.
-- **"unknown tool":** the tool name is not in the server's set. Check `aden --help` or reinstall the MCP server.
+- **The MCP client cannot initialize:** check that it launches the absolute
+  path to `aden` with `mcp` and `stdio` as separate arguments. For
+  standalone `aden-mcp`, check that it can find the matching CLI. Reload the
+  server and confirm that its tools appear. See <<mcp-setup>>.
+- **`path_outside_workspace`:** use a path within an active MCP root or the
+  server's pinned project. For `read`, pass the project directory as
+  `path` and the project-relative filename as `file`. If Aden reports
+  `ambiguous_workspace`, choose from `error.candidates`.
+  See <<mcp-workspace-selection>>.
+- **MCP deadline:** narrow the requested scope. If the response reports
+  indexing in progress, check `generation_status` before retrying the
+  graph lookup.
+- **`tool_surface_disabled`:** use the server's advertised tools or reload
+  it with the required surface. For example, `ask` requires Standard or Full.
 
 [[language-coverage]]
 == Language Coverage
 
-Aden uses a two-tier extraction model. Graph density differs between tiers.
+*Deep extraction* can provide signatures, documentation and candidate call
+relationships. Dedicated extractors cover Rust, Python, Go, TypeScript,
+JavaScript, Java, C#, C, Ruby, PHP, and Kotlin. Graph caller coverage is partial.
+See <<analysis-limits>> for how to interpret a result.
 
-*Deep extraction* — call edges, parameter types, return types, doc comments, and
-API contracts are resolved. Languages with a dedicated `*_resolver.rs` in
-`crates/aden-parse/src/`:
+*Generic extraction* indexes structural symbols such as functions, classes
+and modules. It does not resolve call sites. The file extension must map to a
+grammar, and the grammar must be available to the build. Default builds bundle
+the dedicated extractor grammars plus a set of generic grammars, including Lua.
+PowerShell extensions are mapped, but the standard grammar set omits PowerShell.
+Source builders can select more grammars with `TSLP_LANGUAGES` or opt into
+`grammars-download`. See <<feature-boundary-policy>>.
 
-Rust, Python, Go, TypeScript/JavaScript, Java, C#, C, Ruby, PHP, Kotlin.
-
-*Generic extraction* — symbols and structural blocks (functions, classes, modules)
-are indexed via tree-sitter, but call sites are _not_ resolved; no call edges are
-emitted. Applies to all other languages wired in `ext_to_language_pack_id`
-(currently ~113 language IDs covering ~156 extensions — including PowerShell
-`.ps1`/`.psm1`/`.psd1`, Zig, Swift, Haskell, Elixir, Lua, Solidity, and more).
-The default binary statically bundles the deep-language set plus common
-config/web/data grammars. Build with `TSLP_LANGUAGES=all` to include all 305
-available grammars; expose additional languages by adding entries to
-`ext_to_language_pack_id` in `crates/aden-parse/src/router.rs`.
-
-Queries that traverse call edges (`aden asm --depth N`, `aden query backlinks`) will
-return richer results for deep-tier languages.
+Use `aden tree --files` to see discovered files and `aden tree --symbols` to see
+which symbols were extracted. A discovered file can have no indexed symbols.
+For example, in a default build you can find an eligible PowerShell file with
+`aden grep` or read a known range with `aden read` even when `tree --symbols`
+has no entries for that file. A Lua file can show function definitions in
+`tree --symbols` while its call expressions remain available only as source
+evidence.
 
 [[use-cases]]
 == Use Cases — Beyond Code
@@ -291,18 +288,9 @@ Aden extracts symbols, call graphs, and API contracts from source (deep-extracto
 
 [source,bash]
 ----
-# 1. Find the symbol (grep is structure-aware: hits tagged with enclosing symbol)
-$ aden grep "fn cmd_asm"
-crates/aden-cli/src/commands/query.rs:231  (cmd_asm): pub fn cmd_asm(opts: AsmOptions) -> ...
-
-# 2. Assemble token-dense context directly from the unique symbol name
-$ aden asm --from cmd_asm --depth 1
-Signature: Name cmd_asm  Visibility Private  param opts: AsmOptions  Returns Result<(), ...>
-ensure_fresh, load_or_build_index, resolve_anchor_fuzzy, assemble_adg, ... (callees within budget)
-
-# 3. Blast radius via the same natural name
-$ aden query --backlinks cmd_asm
-[ { "anchor": "mod-aden", "depth": 1, "node_type": "Module" } ]
+aden grep --human "fn cmd_asm"
+aden asm --human --from cmd_asm --depth 1 --budget 2048
+aden query --human --backlinks cmd_asm --edge-type Calls --depth 1
 ----
 
 Per-symbol assembly is the strongest path today; `--backlinks`/`--impact` quality tracks how densely the target is linked — a thin private helper surfaces only its enclosing module, while a widely-used public API surfaces a large neighborhood.

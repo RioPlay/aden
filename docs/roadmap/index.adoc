@@ -20,9 +20,32 @@ superseded historical records.
 
 == North-star contract
 
-Given a question or proposed change, Aden returns the smallest sufficient
-context, proves where it came from, states what may be missing, and verifies the
-consequences.
+*Make intelligence cheaper. Make understanding reusable. Make reasoning verifiable.*
+
+Given a question or proposed change, help a person or agent reach a correct
+decision with the least total work. Return enough evidence to check the
+answer, identify what may be missing and preserve useful context for the
+next reader. See <<philosophy>> for how to weigh resource costs against
+the value of the answer.
+
+== Choosing work
+
+First address risks to user work, access boundaries, private data and
+the integrity of answers. Reject optimizations that weaken these protections.
+Choose the smallest change that preserves them, including the dependencies
+and permissions it brings with it.
+Then favor removing repeated work from frequent tasks. Add a new index,
+cache or tool when a measured gap justifies its construction, upkeep and
+verification cost. Keep the simpler path available for smaller questions.
+
+For example, an incorrect caller can misdirect a change even on a fresh graph.
+Test shadowing and aliases before optimizing the cost of serving that answer.
+For a text lookup, compare a direct search with the cost and benefit of adding
+symbol evidence. See <<program-scorecard>> for outcome measures.
+
+These objectives guide selection within the existing dependencies. The dated
+sequence below records the program baseline. Consult the packet and linked
+issue before inferring current delivery status from that baseline.
 
 == Control loops
 

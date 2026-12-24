@@ -13,11 +13,13 @@
 
 == Outcome
 
-Observable user or system outcome.
+Name the decision this work helps someone make, the repeated work it removes
+or the error it prevents. Choose the relevant measure from <<program-scorecard>>.
 
 == Current evidence
 
-Verified behavior with anchors, files, commands, and results.
+Record the simplest working baseline with anchors, commands and results.
+For a resource change, identify what gets read, copied, retained and rechecked.
 
 == Scope
 
@@ -29,11 +31,19 @@ Explicit exclusions.
 
 == Acceptance
 
-* Executable criterion.
+* Exercise the caller's task and a plausible wrong case against a known answer.
+* Compare the promised outcome with the baseline. Include any cost moved to
+  indexing, storage, invalidation or human verification.
 
 == Failure modes and rollback
 
-How it can fail, how failure is detected, and how to revert independently.
+Identify affected data, permissions and trust boundaries. For a changed
+boundary, pair an authorized case with a rejected one and verify preserved
+state. Describe interruption, safe recovery and independent rollback.
+
+For dependency changes, justify the addition against existing options.
+Record direct and transitive changes, enabled features, build or network
+access and the checks in <<feature-boundary-policy>>.
 
 == Completion evidence
 
