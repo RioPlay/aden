@@ -39,6 +39,52 @@ the complete record-role map.
 |With/without-Aden task evaluation
 |===
 
+== Measuring the objectives
+
+Review safety and security before claiming a gain. For a changed boundary,
+exercise a valid request, a plausible rejection and recovery. Verify that
+denial preserves state and synthetic private markers stay out of unauthorized
+outputs. An improvement that depends on broader access or skipped validation
+does not count.
+
+For dependency changes compare the same target and feature set. Record the
+change in direct, transitive and build dependencies, any new permissions and
+the reason to accept the ongoing maintenance cost. Follow <<feature-boundary-policy>>.
+
+Use *time to a verified answer* as the primary outcome for a user journey.
+Start when the caller asks the question and stop when the answer has been
+checked against independent evidence. Count failures and abandoned tasks
+separately so that dropping hard cases cannot improve the result.
+The following measures explain an outcome under the existing gates.
+
+[cols="1,2,2",options="header"]
+|===
+|Objective |Measure |Check against a misleading win
+|Cheaper intelligence
+|Compare elapsed time, calls and tokens for the same task. For resource changes,
+record peak live memory, bytes read and persistent storage.
+|Include setup, indexing, retries and review. Count a faster wrong answer as a failure.
+
+|Reusable understanding
+|Compare first use, an unchanged repeat, a handoff and a repeat after an edit.
+Record work avoided and the cost of validating or rebuilding saved state.
+|Change content without changing size or timestamp. Check that old evidence is
+rejected or clearly marked and that human intent survives regeneration.
+
+|Verifiable reasoning
+|Count supported claims, missed dependencies, false links and unresolved
+cases against a known answer. Check that another reader can reopen the evidence.
+|Pair a direct caller with a shadowed name and an alias. For prose, pair a
+current instruction with an archived example and an unlinked paraphrase.
+|===
+
+Choose the measures relevant to the change. Compare matched tasks through
+the real caller, including a simpler baseline where appropriate. Keep project
+size, cache state and active indexing visible. Report sample counts, median
+and spread. Separate first useful evidence from complete verification.
+If a change saves time by spending memory or shifting work to another phase,
+show both costs and who pays them.
+
 After each milestone, compare estimated and actual effort, record repeated
 blockers, prune invalid future packets, update packet templates, and revise gates
 only through an explicit decision record.

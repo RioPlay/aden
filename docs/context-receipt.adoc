@@ -10,8 +10,9 @@ or arbitrary diagnostics.
 
 == Wire format and migration
 
-Receipt v1 is emitted as a nested `context_receipt` object in structured CLI
-read results and is preserved verbatim by the MCP CLI bridge:
+Graph lookups can include a nested `context_receipt` object in both CLI and
+MCP responses. For example, a text search can return zero matches while
+reporting a current graph:
 
 [source,json]
 ----
@@ -29,15 +30,15 @@ read results and is preserved verbatim by the MCP CLI bridge:
 }
 ----
 
-The existing top-level `freshness`, `index_stale`, `stale_hint`, and `items`
-fields remain available during the compatibility window. A healthy
-`understand` result deliberately emits only
-`"context_receipt":{"schema_version":1}` and omits the duplicate top-level
-freshness fields; `aden --verbose understand ...` restores the full
-compatibility envelope, and stale or unresolved results keep their diagnostics.
-Consumers should read `context_receipt`, ignore unknown additive fields, and
-call `validate_supported` to reject an unknown required schema version rather
-than guessing its meaning.
+Read freshness from `context_receipt`. Top-level fields such as `freshness`
+and `index_stale` are compatibility fields and can be absent in compact
+responses. A compact `understand` can retain freshness and graph revision
+while omitting the source fingerprint and refresh cause. Treat omitted
+optional values as unknown. For example, a receipt without a revision
+cannot establish that two lookups used the same published snapshot.
+
+Accept supported schema versions and ignore unknown additive fields.
+Rust consumers can call `validate_supported`.
 
 If a legacy object already owns the top-level `context_receipt` key, Aden
 preserves that object rather than overwriting or wrapping it. That exceptional
@@ -45,13 +46,22 @@ legacy shape does not receive a v1 receipt until its producer migrates the key.
 
 == Schema v1
 
-`schema_version` is required. `freshness` is optional and mirrors Aden's legacy
-freshness label. Current structured reads also include additive revision proof:
-`graph_revision` identifies the published graph snapshot,
-`observed_source_fingerprint` identifies the source tree seen by the read, and
-`refresh_cause` records why a refresh was or was not attempted. Consumers must
-still tolerate a minimal version-only receipt when a strict transport budget is
-too small for optional metadata.
+`schema_version` is required. The remaining fields are optional.
+`freshness` describes the graph observation. `graph_revision` identifies
+the published snapshot. `observed_source_fingerprint` identifies the source
+tree observed by the lookup, and `refresh_cause` says why a refresh was or
+was not attempted. A strict response budget may omit optional fields.
+
+Compare graph revisions within the same project. A lagging lookup can return
+the same revision as an earlier lookup alongside a new source fingerprint.
+The fingerprint describes the files Aden observed, while the revision describes
+the graph used to answer. A current graph can still have partial analysis
+coverage. See <<analysis-limits>>.
+
+Literal `read` responses use `observation: "file_bytes_read"` and report a
+hash of the file bytes. That hash detects source changes between reads.
+Use the graph receipt for graph freshness and the hit or excerpt for
+source location.
 
 Receipt v1 intentionally defines no coverage, budget, retrieval, outcome, or
 warning fields; their owning packets add them only after their semantics are

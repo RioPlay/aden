@@ -34,10 +34,17 @@ or proposal modes. Concurrent starts for the same project and store join the
 existing job. Projects sharing `ADEN_STORE` cannot take over another project's
 active job or unfinished recovery. Finish that recovery from its owning project
 before handing the shared store to another project.
-Cancellation is cooperative and tied to the exact job ID, so a delayed request
-cannot accidentally cancel its replacement. Use `--human` for readable status.
-CLI JSON includes state, phase, file counts, times and the recorded error.
-Polling status does not mean that generation is complete; inspect `state`.
+Before a job is recorded for the selected store, `aden jobs status --json`
+returns `null` and exits successfully. With a recorded job, the JSON includes
+its ID, state, phase, file counts, times and any recorded error. Use `--human`
+for a terminal summary. Inspect the state for the ID returned by your start
+call. After it reports `completed`, retry the graph lookup and verify its
+freshness receipt.
+
+Cancellation is cooperative and tied to the exact job ID. Aden refuses a
+request for a different job ID. If the requested job already finished,
+cancellation returns its terminal state. Check the returned state to determine
+the outcome.
 
 The MCP `generation_status` tool is available on every surface.
 `generation_start` and `generation_cancel` are Full-surface mutations. They use
@@ -89,6 +96,10 @@ aden store configure . --data-dir E:/AdenCache
 aden store configure . --reset
 ----
 
+`aden store path .` prints the effective database directory as a plain path,
+including when passed `--json`. If you need the published graph snapshot path
+as well, use `aden status .` and inspect `store` and `read_snapshot`.
+
 Portable mode keeps the entire rebuildable layout under `.aden/data`, including
 the database, snapshots, generation cache and job state. This directory is
 excluded from source discovery. It can travel with the project when no worker
@@ -105,7 +116,9 @@ of that policy. Invalid or conflicting settings are rejected.
 `ADEN_DATA_DIR` continues to override project settings. Legacy `ADEN_STORE`
 continues to override only the database path and can therefore split it from
 the other caches. Prefer project configuration for a coherent portable layout.
-`store configure` reports whether an environment override is present.
+`store configure` can save a policy while an environment override is active.
+Check `environment_override` in its JSON summary and run `store path` under
+the same environment as the process doing the lookup.
 
 [[portable-locks]]
 == Filesystem locking and compatibility

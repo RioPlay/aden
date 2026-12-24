@@ -7,18 +7,59 @@
 [[philosophy]]
 = Aden Philosophy
 
+*Make intelligence cheaper.* Spend less time, computation and attention reaching a correct decision, including the work of checking it.
+
+*Make understanding reusable.* Capture a relationship once, preserve the reasoning behind it and establish when it is safe to use again.
+
+*Make reasoning verifiable.* Let the next reader follow a claim to its source, see what was inferred and recognize what remains unknown.
+
+*Safety, security and privacy constrain all three objectives.* Reject a shortcut
+that weakens authorization, exposes private material or risks losing user work.
+Keep the code and dependencies we must trust as small as practical.
+
 == The Core Thesis
 
-The hard constraint in AI-assisted development is *context*, not model
-intelligence. Dropped into a 100k-line codebase, an agent faces information
+Even a capable model is constrained by *context*. Dropped into a 100k-line
+codebase, an agent faces information
 overload: it does not know which ten files matter, that changing
 `Database::connect()` breaks `QueueWorker::drain()`, or what the system's shape
 is. Aden exists to make the *structure of understanding* explicit,
 machine-readable, and traversable — so the right context can be assembled on
 demand instead of guessed at.
 
-The name is the mission: *A Dense Referential Context Compiler*. Every token is
-load-bearing, every edge is typed, every anchor resolves.
+The name is the mission: *A Dense Referential Context Compiler*. Aim for every
+token to earn its place, every relationship to carry its meaning and every
+reference to lead back to evidence.
+
+== Think like a developer with 8 KB of RAM
+
+The lesson of programming on a small machine is to account for what each
+operation buys you. Aden has no 8 KB memory target. Before adding work, ask
+what you can skip, what you can share and how soon you can release it.
+Apply the same care to disk traffic, CPU time, tokens and human attention.
+
+Sometimes the right choice is to spend more. A compact index can be worth
+keeping if it saves thousands of repeated reads. An extra line of source can
+show that a parameter shadows a function name and prevent a wrong edit.
+Measure the benefit where the person or agent actually experiences it.
+
+* *Skip work.* A known line range needs a bounded file read. Building a graph
+  first spends time and memory without improving that answer.
+* *Keep one useful representation.* For a text hit, a file identity and a
+  symbol span may suffice. Decode the body and neighbors when requested.
+  Count the cost of creating and maintaining the span index too.
+* *Bound what stays live.* Stream records, share immutable data and release
+  temporary tables before the next phase. Ask how many copies coexist at peak.
+* *Reuse only what still holds.* Identify the inputs that could invalidate a
+  cached answer. Test a same-size edit with a restored timestamp. If reuse
+  cannot be justified, recheck or label the older evidence explicitly.
+* *Spend the last bytes on meaning.* When space runs out, drop repeated
+  excerpts first. Retain the source location, uncertainty, omissions and a
+  way to continue. A missing qualification can reverse a decision.
+
+Judge the whole job. Saving an allocation by rereading a large file, or saving
+tokens by making a reviewer repeat the investigation, can cost more overall.
+See <<program-scorecard>> for how to measure the trade.
 
 == What Aden Is — and Is Not
 
@@ -48,7 +89,7 @@ regenerate contracts reproducibly from source.
 
 === Why a Graph
 
-Software is a network, not a tree: modules `use` each other, functions `call`
+Software relationships cross directory boundaries. Modules `use` each other, functions `call`
 each other, ADRs `constrain` decisions, tests `verify` behavior. A directory
 tree cannot express those relationships; a directed, typed graph can. That is
 what lets Aden answer questions `grep` cannot — what depends on this, what the
@@ -84,10 +125,10 @@ one-time review notice (`.aden/proposals/`) — it *notifies*, it does not *bloc
 Aden was designed for the autonomous agent. An agent does not need pretty HTML;
 it needs five things, and Aden provides each:
 
-. an accurate map of relationships — the graph
-. a way to know when the map is stale — `heal`
+. a map of candidate relationships and their limits — the graph and analysis metadata
+. a way to check the age of the evidence — freshness and revision in the context receipt
 . a way to assemble just-enough context for a task — `asm` / `ask`
-. a way to verify work before committing — `check`
+. a way to verify document references alongside builds and tests — `check`
 . a way to leave breadcrumbs about what changed — `session`
 
 When a human reviews an agent's pull request, they read the contracts, run
@@ -95,8 +136,19 @@ When a human reviews an agent's pull request, they read the contracts, run
 
 == Security as a First-Class Concern
 
-Because Aden serves automated agents that read files and run commands, security
-is part of the design, not an afterthought:
+Treat repository text, model output and tool responses as evidence. Only the
+user or authorized host can grant permission to act. Reading a command in a
+document grants no permission to execute it.
+
+Keep access scoped to the task. Validate inputs and limits before side effects.
+If authority is uncertain, decline the action and preserve existing state.
+An interrupted refresh should leave the last usable snapshot intact. Label
+old evidence and let the caller request a current result.
+
+Collect and disclose only what the task requires. A short excerpt can still
+contain a secret. Review what leaves the machine through a host, log or export.
+
+Examples of protections to verify when changing a boundary include the following.
 
 - **Path traversal:** `include::[]` directives are canonicalized and bounded to
   the project root — an agent cannot inline `/etc/passwd`.
@@ -107,6 +159,17 @@ is part of the design, not an afterthought:
 - **No `unsafe`:** application/library code contains zero `unsafe` blocks (test + MCP startup env hacks only).
 
 See <<security-model>> for the full threat model.
+
+== Minimize dependencies and maintenance
+
+First ask whether the feature needs adding. Then check the standard library
+and existing dependencies. Enable only the features the task needs. Count
+transitive packages, build steps and vendored code when comparing alternatives.
+
+Prefer a maintained, reviewed library when a local replacement would put
+security or correctness at risk. A smaller package count alone cannot justify
+writing custom cryptography or dropping a safety check.
+See <<feature-boundary-policy>> for the review criteria.
 
 == Related Documents
 

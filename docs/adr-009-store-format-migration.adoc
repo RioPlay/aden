@@ -7,6 +7,9 @@
 [[adr-009]]
 = ADR-009: Store Format Change Recovery (fjall 3 migration + freshness coupling)
 
+This record describes the earlier Fjall format migration. For the current
+SQLite store and graph read paths, see <<architecture>>.
+
 == Context
 
 PR #44 upgraded the storage engine from fjall 2.11 to fjall 3. fjall 3 writes a

@@ -6,6 +6,21 @@
 
 Aden embeds security as a first-class concern because it is designed for automated agents that read files and execute commands.
 
+== Design and review priorities
+
+Scope reads, writes and command execution independently. A retrieved file can
+suggest an action but cannot authorize it. Check the resolved destination,
+operation and limits before changing state. Preserve prior work on rejection.
+
+Local indexing and output budgets do not guarantee confidentiality. A single
+line of source can contain a credential. Minimize returned fields and review
+what a connected host can transmit or retain. Use synthetic markers to test
+that unauthorized reads, diagnostics and exports do not expose private data.
+
+Apply the same scrutiny to code that runs during builds and installation.
+See <<feature-boundary-policy>> for dependency review and <<program-scorecard>>
+for evidence to collect when a boundary changes.
+
 == Threat Model
 
 Aden assumes the following threats:
