@@ -23,6 +23,8 @@ the MCP server would require a larger cancellation and library-boundary change.
   the definition and remove the old one on the next call.
 * Each server retains at most one worker. Repository or binary identity changes
   replace it. Requests are serialized; they do not change worker environment/CWD.
+  A resident request uses the same server execution capacity as a per-call
+  subprocess. See <<ai-integration>> for `server_busy` recovery.
 * A command error may leave a healthy worker reusable. Cancellation, timeout,
   malformed protocol, and unexpected worker exit discard it. Requests already
   sent are never automatically replayed. The next request can start a worker.
@@ -71,7 +73,12 @@ in `~/.codex/config.toml`. Change only `command`, preserving its arguments and
 other settings. See the
 link:https://developers.openai.com/codex/mcp/[official MCP configuration documentation].
 
-== Reproducing the sequence comparison
+== Sequence comparison harness
+
+The harness uses Standard and requests `profile: "full"` for `understand`
+in both arms. This keeps the exact caller anchors and edge types available
+for validation. The historical run below used Essential before its default
+output changed to grouped `compact-v2` relationships.
 
 [source,powershell]
 ----
@@ -85,6 +92,18 @@ and compares exact semantic/source projections. Cold means an empty Aden data
 directory, not an evicted OS file cache. Warm and post-edit states are labelled
 separately. Invalid evidence, tool errors and timeouts fail the comparison and
 remain in its report. Its small synthetic samples do not establish tail latency.
+
+== Local verification (2026-12-22)
+
+The current harness was rerun with the standard Aden 0.5.0 development binary
+(SHA-256 prefix `2637b58a01af`) on Windows, using 128 files, 12 functions per
+file, and four repetitions per arm. All 120 measured tool calls passed evidence
+validation. The worker identity check passed in all eight arms.
+
+For the warm sequences, the median elapsed time across four repetitions was
+66–68 ms with subprocesses and 26–28 ms with a resident worker. The measurement
+covers three MCP calls per sequence. It is a local synthetic comparison using
+the full `understand` profile in both arms.
 
 == Windows release verification (2026-11-09)
 

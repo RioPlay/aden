@@ -851,7 +851,7 @@ enum Commands {
             short = 'c',
             long,
             value_name = "SYMBOL",
-            help = "Find call sites of this symbol"
+            help = "List definitions of direct callers of this symbol"
         )]
         caller_of: Option<String>,
         #[arg(short = 'F', long, value_name = "FORMAT", default_value = "plain")]
