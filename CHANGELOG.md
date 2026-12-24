@@ -11,7 +11,7 @@ All notable changes to aden are documented here. Format follows
 
 ### Fixed
 
-- Stop reporting a call through a Python, Go, JavaScript, or TypeScript parameter as a call to a same-named function. Existing indexes rebuild on the next graph refresh. Local variables that shadow a function are still not tracked.
+- Stop reporting a call through a Python, Go, JavaScript, or TypeScript parameter or local variable as a call to a same-named function. Existing indexes rebuild on the next graph refresh.
 
 ## [0.5.1]
 
