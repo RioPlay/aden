@@ -2,25 +2,25 @@
 
 > **For AI agents** (Claude, Codex, Cursor, OpenCode, etc.) working on this repository.
 > Use the **aden MCP tools** to understand and navigate the code — not raw
-> `grep`/`find`/`cat`-walking. Every aden result is tagged with its enclosing symbol,
-> which is the anchor you feed back into the graph.
+> `grep`/`find`/`cat`-walking. When an Aden text hit includes an enclosing symbol,
+> use the returned canonical anchor to follow it into the graph.
 
-## The graph is fresh by construction (shell and MCP)
+## Graph freshness (shell and MCP)
 
-Read tools (`ask`, `search`, `grep`, `locate`, `query`, `asm`, `understand`) auto-reindex
-when the working tree changed. You do **not** need `gen` in the normal edit loop.
-Shell and MCP share this contract. Only run `gen` after large *external* changes —
-cloning a new repo, a big merge, or generated code appearing outside your edits.
+Graph lookups can start a refresh when the working tree changes. Use
+`read` for file bytes without indexing. Shell and MCP both report graph
+freshness in their receipts.
 
 **Freshness contract:** Explore tools may answer from the last snapshot while a refresh
 runs and label `freshness` / `index_stale` in JSON. Blast-radius tools (`understand`,
 `impact-diff`) wait briefly for an in-flight refresh. Silent gen never queues behind a
 writer for minutes — it fail-opens so agents are not frozen. Escape hatch:
-`ADEN_SKIP_AUTO_GEN=1` freezes the index (CI / offline). See
-`docs/ai-integration.adoc`.
+`ADEN_SKIP_AUTO_GEN=1` disables lookup-triggered refreshes. Explicit
+`gen` still updates the index. See `docs/ai-integration.adoc`.
 
-**Workspace:** `aden-mcp` auto-detects the open project (MCP Roots / host workspace env).
-Do not manually re-point the MCP server at a project path for normal multi-repo use.
+**Workspace:** Aden MCP uses the client's roots or workspace environment.
+If the workspace has several candidate repositories, pass the intended
+repository as the tool's `path` argument.
 
 **Concurrent reads:** `gen` publishes `graph.snapshot` (ADR-011) so multiple readers
 load the snapshot instead of opening the live SQLite store. Writers single-flight on `store.lock`;
@@ -33,18 +33,26 @@ load the snapshot instead of opening the live SQLite store. Writers single-fligh
 
 | Goal | Tool |
 | --- | --- |
-| Structure-aware content search (returns enclosing symbol = anchor) | `grep "pattern"` |
-| Natural-language question over the code/docs | `ask "how does X work?"` |
+| Read a known file and line range | `read <file> --start-line <n> --end-line <n>` |
+| Text search with enclosing symbols where available | `grep "pattern"` |
+| Route a bounded question heuristically | `ask "how does X work?"` |
 | Keyword retrieval of relevant context | `search "keywords"` |
-| Find a symbol's definition + call sites | `locate --symbol <name>` |
+| Resolve a definition | `locate --symbol <name>` |
+| Find direct callers | `query --backlinks <name-or-anchor> --edge-type Calls --depth 1` |
 | Assemble token-budgeted context around a unique name or anchor | `asm --from <name-or-anchor>` |
 | Blast radius — what references this (before a refactor) | `query --backlinks <name-or-anchor>` |
-| Blast radius — downstream reach | `query --impact <name-or-anchor>` |
+| Outgoing dependencies | `query --impact <name-or-anchor>` |
 | Walk the graph N hops | `query --from <name-or-anchor> --depth 2` |
 
 **Canonical flow:** use `read` for a known source range; use `understand`, `asm`
 or `query` for a known unique symbol; use `grep`/`locate` for discovery or disambiguation.
 Exact anchors remain available for precision, and ambiguous names return candidates.
+
+Group independent questions that share a revision and access scope. On an
+existing authorized MCP connection, batch known ranges with `read` and
+`ranges` (up to 16). Check each result for clipping and coverage. Reuse
+verified excerpts only while still visible and current. After edits, refresh
+affected evidence. Use fresh context for unrelated work or changed access.
 
 `ask` is optional heuristic routing. MCP callers must enable Standard or Full;
 Essential excludes it. This surface rule also applies to older generated guidance

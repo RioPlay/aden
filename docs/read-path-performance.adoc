@@ -25,23 +25,43 @@ do not sum them or subtract their sum from the total. The total starts before
 argument parsing but excludes external process startup and transport overhead.
 
 Measured stages are `fingerprint`, `refresh`, `ensure_fresh`, `index_load`,
-`index_build`, `root_resolve`, `store_resolve`, `store_compatibility`, and
-`manifest_load`. `root_resolve` measures the CLI root wrapper; it does not count
+`index_build`, `root_resolve`, `store_resolve`, `store_compatibility`,
+`manifest_load`, `anchor_resolve`, `graph_load`, and `source_spans`.
+`root_resolve` measures the CLI root wrapper; it does not count
 internal resolutions performed by `aden_paths`. Store and manifest stages
 include any internal path resolution. A zero count means that stage did not
 run, not that it was free.
-These stages do not yet partition all routing, graph decoding, assembly, and
-serialization costs. Unattributed time requires further profiling.
+For a known range, `aden read` returns source bytes and a file hash with no
+graph freshness, store, or source-fingerprinting stage. A warm graph lookup
+can have zero refresh calls while still fingerprinting files. The counters
+describe their instrumented work. In particular, `fingerprint_bytes` does
+not include every source, store, and snapshot read.
 
-The CLI trace is directly observable in benchmark stderr. MCP execution receipts
-already include subprocess timing; successful child stderr diagnostics are not
-currently forwarded through the MCP response.
+The stages do not partition all routing, graph decoding, assembly, and
+serialization costs. Use elapsed time through the caller to compare lookups.
+
+Read the CLI trace from stderr and parse the result separately from stdout.
+MCP can report `execution.elapsed_ms` and `execution.deadline_ms` in the tool
+response. These are server-side measurements, and the receipt can also describe
+a resident read. For end-to-end comparisons, time the request from the client
+and verify the returned evidence. The CLI's stage trace stays outside the
+successful MCP tool response.
 
 The `compatibility_store_opens` counter counts only database opens made to
 classify an unknown engine-format marker. It does not count database opens by
 symbol resolution, graph traversal, or other commands. Current recognized markers
 allow that format-only check to avoid a database open; they establish neither
 store integrity nor graph freshness.
+
+== Batching known ranges
+
+A batch with repeated ranges from one file reuses that file's observed
+bytes and hash. In a local Essential MCP check using an Aden 0.5.0
+development build, two separate reads of lines 1 and 3 of a four-line
+text file returned 1,217 UTF-8 bytes of tool text in total. One batch
+returned 937 bytes with the same text, file hash and line bounds.
+Those counts include Aden's response metadata and vary with the file
+path and receipt. This check measured response size and call count.
 
 == Fixed request microbenchmark
 
@@ -62,8 +82,8 @@ Compare explicit binaries, preserving a baseline before rebuilding a candidate:
 
 [source,powershell]
 ----
-python scripts/read_path_bench.py --binary baseline=path/to/baseline/aden.exe --binary candidate=target/debug/aden.exe --repetitions 3 --output comparison.json
-python scripts/read_path_bench.py --binary candidate=target/debug/aden.exe --repetitions 1 --trace --output diagnostic.json
+python scripts/read_path_bench.py --binary "baseline=path/to/baseline/aden.exe" --binary "candidate=target/debug/aden.exe" --repetitions 3 --output comparison.json
+python scripts/read_path_bench.py --binary "candidate=target/debug/aden.exe" --repetitions 1 --trace --output diagnostic.json
 ----
 
 Arms are shuffled within each request/state/repetition cell with a recorded
@@ -78,7 +98,11 @@ absent and the new definition exists. A later verification query cannot rescue
 an invalid measured response. Direct reads verify actual file bytes and make
 no graph-freshness assertion.
 
-All attempts, setup failures, request failures, and timeouts remain in the report.
+The report includes setup failures, request failures, and timeouts. It goes
+to `--output` when supplied and to stdout otherwise. After writing the report,
+the runner exits with status 1 if any recorded sample failed. Check
+`started`, `successful`, and `failures` in each summary cell before comparing
+latency.
 `successful_request_median_ms` excludes separately recorded setup and verification.
 `all_started_elapsed_median_ms` includes full attempts, including failed setup.
 Read both completion counts and timing distributions. Median/minimum/maximum

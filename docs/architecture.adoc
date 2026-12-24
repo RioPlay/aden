@@ -15,19 +15,23 @@ Aden is a **referential context compiler** — it transforms codebases into trav
 [mermaid, aden-pipeline, svg]
 ----
 flowchart TD
-    A[Source Code] --> B[aden-parse]
-    B --> C[aden-graph]
-    C --> D[(Per-user store<br/>SQLite WAL)]
-    D --> E[Knowledge Graph]
-    E --> F[aden ask / asm]
-    F --> G[Context for AI]
+    A[Source and documentation] --> R[aden read]
+    R --> S[Literal bytes and file hash]
+    A --> B[aden gen]
+    B --> C[Parse and link]
+    C --> D[(SQLite graph store)]
+    C --> E[Published graph snapshot]
+    D --> Q[Symbol and relationship lookups]
+    E --> Q
+    Q --> F[Bounded evidence]
 ----
 
 == Core Concepts
 
 === The Graph
 
-Every document, function, module, and decision becomes a **node**. Every relationship — imports, calls, constraints, justifications — becomes a **typed edge**.
+Extracted symbols and document anchors can become nodes. Relationships such as
+detected calls and authored cross-references are stored as typed edges.
 
 [source]
 ----
@@ -41,7 +45,8 @@ Every document, function, module, and decision becomes a **node**. Every relatio
 * logout() -- calls --> session::clear()
 ----
 
-Typed edges enforce referential integrity. Open strings are rejected.
+Edge types tell a caller which relationships it is following. An extracted
+relationship is a candidate for verification in source. See <<analysis-limits>>.
 
 === The Contract
 
@@ -89,36 +94,19 @@ AI agents have finite context windows. Aden budgets tokens by:
    budget is spent on the most relevant context and the output is reproducible
 2. **Depth limiting** — stop at depth N (default: 2)
 3. **Token estimation** — ~4-bytes-per-token heuristic (byte length ÷ 4)
-4. **Assembly** — concatenate documents until the budget is reached. The budget
-   is a hard cap: inter-document separators are counted, and a final document
-   that would overflow is truncated at a word boundary rather than pushing the
-   assembled output past the budget
+4. **Assembly** — select and pack documents into the content budget. Count
+   serialized metadata separately unless the command explicitly caps the
+   full response. See <<commands>> for each command's budget options.
 
 == Pipeline Stages
 
 [mermaid, pipeline-stages, svg]
 ----
 flowchart LR
-    subgraph Stage1[1. Parse]
-        S1[Source Code]
-    end
-
-    subgraph Stage2[2. Graph Build]
-        S2[Contracts]
-    end
-
-    subgraph Stage3[3. Validate]
-        S3[Refs Resolve]
-    end
-
-    subgraph Stage4[4. Assemble]
-        S4[Context Prompt]
-    end
-
-    S1 --> S2 --> S3 --> S4
-
-    S2 -.->|aden gen| G1[per-user store]
-    S3 -.->|aden check| G2[Validation]
+    S1[Parse] --> S2[Build graph]
+    S2 --> S5[Persist graph]
+    S5 -->|aden check| S3[Validate references]
+    S5 -->|aden asm / ask| S4[Assemble context]
 ----
 
 === 1. Parse (aden-parse)
@@ -136,22 +124,20 @@ Extracts symbols, signatures, and relationships from source code using tree-sitt
 
 |TypeScript/JS |Deep |Full AST, generics
 
-|~100+ via tree-sitter pack (curated deep + generic fallback for many more) |Shallow |Generic AST fallback for unmapped extensions
+|Other dedicated extractors |Deep |See <<language-coverage>> for the supported languages
+
+|Mapped languages with an available generic grammar |Generic |Symbols and structural ranges
 |===
 
-Discovery is **language-agnostic**: `aden gen --auto` walks the whole project and
-keeps every file whose extension a parser can handle (the canonical set is
-`aden_parse::supported_extensions()`), honoring polyglot built-in exclusions plus
-`.adenignore`/`.adenallow`. The built-in policy fingerprint is persisted in both
-the generation cache and freshness manifest; an upgraded binary rebuilds rather
-than continuing to trust anchors admitted under older exclusion rules. Discovery
-does *not* gate on the build manifest, so a polyglot repo — or a Rust repo with
-Python scripts and Markdown docs — is fully covered rather than reduced to a
-single language.
+Discovery uses project scope, supported extensions and shared exclusion rules,
+including `.adenignore` and `.adenallow`. A project can contain several languages
+and text formats. Discovery and extraction are separate. A mapped extension can
+be discoverable even when its grammar is missing from the build.
 
-Grammars are compiled into the binary at build time via `TSLP_LANGUAGES` (set in
-`.cargo/config.toml`); the language pack would otherwise download them at runtime,
-which breaks offline and air-gapped use. See CONTRIBUTING.md.
+The repository's `.cargo/config.toml` selects statically linked grammars with
+`TSLP_LANGUAGES`. Standard builds use the bundled grammar set. Runtime grammar
+downloads require the optional `grammars-download` feature. See
+<<language-coverage>> and link:../CONTRIBUTING.md[the build configuration guide].
 
 === 2. Graph Build (aden-graph)
 
@@ -192,11 +178,9 @@ Given a starting anchor and token budget:
 === 5. Persist (aden-store)
 
 `aden gen` is **store-first**: it writes the compiled graph only to the per-user,
-per-project store (`aden store path` prints its location, e.g.
-`~/.local/share/aden/projects/<key>/store`), a SQLite WAL database (`rusqlite`)
-with LZ4-compressed postcard values. Per <<adr-003>> the store lives *outside* the working
-tree and is never written into it. It does not emit `.adoc` contract files into
-the project tree on any run.
+per-project store by default. `aden store path` prints the selected location.
+The store uses SQLite WAL (`rusqlite`) with LZ4-compressed Postcard values.
+Projects can opt into portable or external storage. See <<project-storage>>.
 
 After linking edges, `gen` also publishes an atomic **read snapshot**
 (`graph.snapshot` beside the store; see <<adr-011>>): a Postcard-encoded copy of
@@ -219,20 +203,17 @@ without materializing documents or a petgraph. A generation-layout version in
 projections. Writers still serialize on `store.lock`; a second `gen` waits (with holder
 diagnostics) rather than failing immediately.
 
-The **source of truth** is the source code itself; the per-user store is the
-**durable, rebuildable artifact** derived from it. If the store is missing,
-stale, or deleted, it is rebuilt deterministically from the source — the same
-source always produces the same store. An in-tree `.aden/store` is only a
-legacy/back-compat read path: older stores there are still read (with a
-deprecation notice) and migrated, but fresh `gen` never writes there.
+The compiled store is rebuildable from source and project configuration.
+Indexing can run in a separate worker, so a lookup may return pending or
+use a previously published snapshot while it runs. See <<generation-jobs>>.
 
 == What happens when you run `aden ask`
 
 A read command like `aden ask "How does auth work?"` runs end to end as:
 
-1. **Auto-reindex** — any source file changed since the last run is re-parsed
-   and the graph updated, so reads are always against a fresh graph (no manual
-   `aden gen` required).
+1. **Freshness check** — the lookup can trigger or join a refresh. Inspect the
+   receipt for the graph state. To require current evidence, use
+   `--require-fresh` or the corresponding MCP argument where available.
 2. **Store lookup / rehydrate** — exact anchors and bounded neighborhoods are
    projected directly from SQLite; complete-graph reads and writer-contention
    fallbacks use `graph.snapshot` (see <<adr-011>>). If both are absent, the

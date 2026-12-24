@@ -13,21 +13,22 @@ Aden compiles a codebase (and its docs) into a **knowledge graph** and serves
 **dense, connected context** from it — built for AI agents that must understand
 a large codebase without reading every file.
 
-- **Nodes**: every function, type, module, and documentation heading.
-- **Edges**: `Calls` (resolved call sites), `Contains`/`PartOf` (a module
+- **Nodes** include extracted functions, types, modules and documentation headings.
+- **Edges** include `Calls` (candidate call relationships), `Contains`/`PartOf` (a module
   contains its symbols, and the inverse), `Documents` (prose that documents a
   code symbol), and `RelatesTo` (doc `<<cross-references>>`).
-- **Language-agnostic**: deep extraction for Rust, Python, Go, TypeScript/JS,
-  Java, C#, C, Ruby, PHP, Kotlin; generic symbol extraction for ~113 more mapped
-  languages. The default binary bundles common grammars; `TSLP_LANGUAGES=all`
-  opts into the full 305-grammar pack at build time (fully offline at runtime).
+- **Language coverage** depends on the extractor and available grammar.
+  Dedicated extractors can infer call relationships. Generic extraction
+  provides symbols and structure. See <<language-coverage>> for what ships
+  in the default build and how to check a file.
 
 == When to use Aden vs. plain grep
 
 Reach for Aden when you need **structure-aware** answers: "what calls this?",
 "what is the blast radius of this change?", "give me the connected neighborhood
-of this symbol as LLM context." Aden tags every hit with its enclosing symbol and
-walks typed edges (`Calls`, `Contains`, `Documents`, `RelatesTo`).
+of this symbol as LLM context." Aden can attach enclosing symbols to text hits
+and follow typed relationships. For a known passage, start with `aden read`
+to avoid graph work entirely.
 
 Reach for plain `grep`/`rg` when you just need a quick literal string match and do
 not care about relationships. Pair `query` with `grep` for independent text
@@ -38,7 +39,14 @@ evidence and check response limits before treating either result as exhaustive.
 Download the prebuilt archive for your platform from
 https://github.com/RioPlay/aden/releases, verify its checksum, and extract it.
 From the extracted directory, run `./install.sh` on macOS or Linux, or
-`.\install.ps1` in Windows PowerShell. Confirm that `aden --version` runs.
+`.\install.ps1` in Windows PowerShell.
+
+The installer prints the destination and leaves `PATH` as it is. To verify the
+installed copy, use the full path. With the default install directories, run
+`"$HOME/.local/bin/aden" --version` on macOS or Linux, or
+`& "$env:LOCALAPPDATA\Aden\bin\aden.exe" --version` in Windows PowerShell.
+If you chose a custom directory, use the printed path instead. Put that
+directory on `PATH` before running the examples by command name.
 
 == Find a function and its callers
 
@@ -99,9 +107,10 @@ and line ranges. Use `aden tree --files` (MCP `symbols=false`) to find prose and
 configuration files as well. To check a source range directly, run
 `aden read orders.py --start-line 1 --end-line 2 --human` in the demo.
 
-To check what your current Git diff touches and which dependents it reaches,
-run `aden impact-diff --human`. Use `--staged` for the staged diff. To check
-graph references, run `aden check . --severity Forbid`.
+To see what your unstaged changes to tracked files touch, run
+`aden impact-diff --human`. Use `--staged` for the staged diff or
+`--since HEAD` for tracked working-tree changes against HEAD. To check graph
+references, run `aden check . --severity Forbid`.
 
 == Optional contributor setup
 
@@ -120,19 +129,31 @@ download is about 127 MB. Retrieval runs offline after setup.
 
 [source,bash]
 ----
-ADEN_DENSE=1 ./install.sh
-scripts/fetch-bge-model.sh
+./install.sh --dense
 ----
 
-For an offline setup, copy `model.onnx` and `tokenizer.json` from
-`BAAI/bge-small-en-v1.5` into `~/.cache/aden-models`.
+The Unix source installer offers the model download in interactive mode.
+If you skipped it, run `scripts/fetch-bge-model.sh`. For a Cargo build with
+the built-in downloader, run the following from Aden's checkout. This also
+works in Windows PowerShell:
+
+[source,powershell]
+----
+cargo run --locked --release -p aden-cli --features "dense,model-fetch" -- model fetch
+----
+
+`dense` enables retrieval and `model-fetch` enables the downloader. For an
+offline setup, set `ADEN_BGE_MODEL_DIR` to the directory containing
+`model.onnx` and `tokenizer.json` from `BAAI/bge-small-en-v1.5`.
+Run that dense-enabled executable, and check its features with
+`aden --version` if you have several copies installed.
 
 == Advanced: index your codebase explicitly
 
 [source,bash]
 ----
 cd your-project
-aden gen . --auto          # compile the whole project into the graph
+aden gen .                 # compile the whole project into the graph
 ----
 
 `gen` skips unchanged files. Graph reads also detect changes and request
@@ -140,9 +161,15 @@ refreshes automatically. See <<fresh>> for freshness behavior.
 
 == Ask a question
 
-`aden ask` resolves a bounded question to a primary symbol and assembles a
-token-budgeted neighborhood. The default agent response is JSON, so callers can
-check routing before consuming context:
+`aden ask` selects a primary anchor and assembles a bounded neighborhood.
+In the demo repository, run:
+
+[source,bash]
+----
+aden ask "Where is normalize_total defined?"
+----
+
+The JSON includes these fields:
 
 [source,json]
 ----
@@ -157,15 +184,19 @@ check routing before consuming context:
 }
 ----
 
-Stop and narrow when `result_state` is `needs_narrowing`, and verify an
-`ambiguous` route with `grep`/`locate`. Use `--human` for direct terminal prose.
+Check that the anchor and source location match your question. An
+`ambiguous` route calls for checking the candidates with `grep` or `locate`.
+If `result_state` is `needs_narrowing`, ask about one symbol, file, or
+relationship. A broad question can still return `bounded` when it passes
+the wording heuristic. That status describes the retrieved context. For
+direct callers of this function, use the `query --backlinks` example above.
 
-Try `aden ask --human "Where is normalize_total defined?"` in the demo.
+Add `--human` to print the context for terminal reading.
 
 == Search with structure (`grep`)
 
-Unlike plain grep, every match is tagged with the symbol it lives inside (shown
-in parentheses), so a hit doubles as a graph entry point.
+When Aden can identify an enclosing symbol, the name in parentheses gives you
+a graph entry point. A match without a symbol still establishes a text hit.
 
 [source]
 ----
@@ -175,19 +206,19 @@ orders.py:1  (normalize_total): def normalize_total(total):
 orders.py:5  (checkout):     return normalize_total(total)
 ----
 
-The parenthesized name is the enclosing symbol. Use `aden locate --symbol
-normalize_total` to resolve it to a canonical `aden://…` anchor. The default
-JSON output from `grep` also includes a candidate `anchor` for each enclosed
-match. See <<anchors>>.
+The parenthesized name is the enclosing symbol. In the default JSON output,
+follow the hit's `anchor` when present. If you have only a name, use
+`aden locate --symbol normalize_total` to resolve it. Check freshness before
+using the anchor to follow relationships. See <<anchors>>.
 
 Flags: `--regex`, `-i`, `--symbol-only`, `--json`.
 
 [[anchors]]
 == Locate a definition and its canonical anchor
 
-`locate` is how you turn a symbol name into the `aden://…` anchor that the
-traversal commands actually accept. It prints both the source location and the
-graph anchors for that symbol:
+`locate` finds a definition's source location and its `aden://…` graph
+anchor. The human view shows the location followed by a suggested command
+containing the anchor. For the `orders.py` example, the location looks like this:
 
 [source]
 ----
@@ -196,31 +227,42 @@ Found 1 match(es) for 'normalize_total':
 normalize_total function orders.py:1
 ----
 
-Copy the `aden://…` anchor from the suggested follow-up command or use the
-default JSON output to retrieve it directly. `asm` and `query` also accept a
-unique natural symbol name such as `normalize_total`.
+Copy the `aden://…` anchor from the suggested follow-up command, or read
+`resolution.anchor` in JSON when the state is `exact` or `unique`.
+`asm` and `query` also accept a unique natural symbol name such as
+`normalize_total`. See <<locate-command>> for suggestions and text fallbacks.
 
 [IMPORTANT]
 ====
-Aden never guesses between equally ranked definitions. An ambiguous name returns
-sorted candidates; retry with one exact `aden://…` anchor. Substring and fuzzy
-matches are suggestions only, not automatic traversal targets.
+When `resolution.state` is `ambiguous`, inspect the `items` entries for their
+file and line, then copy the intended item's `anchor` into your next graph
+lookup. For example, another `normalize_total` in `returns.py` would have
+its own anchor. Choose the one from `orders.py` to inspect callers of the
+definition used by `checkout`. Substring and fuzzy matches are leads to
+verify before using an anchor.
 ====
 
 == Blast radius before a refactor
 
-`--backlinks` answers "what references this symbol?" — the set you must check
-before changing it. A unique natural name is enough:
+`--backlinks` follows incoming graph relationships. Filter to direct callers
+with `Calls` at depth one. A unique natural name is enough:
 
 [source]
 ----
-aden query --human --backlinks normalize_total
+aden query --human --backlinks normalize_total --edge-type Calls --depth 1
 ----
 
 Use `--dependencies` (also available as `--impact`) to walk a symbol's
 transitive outgoing dependencies. Use `--from` to walk outgoing edges more
 generally. The results describe relationships Aden can resolve. See
 <<analysis-limits>> for coverage limits.
+
+Use `aden locate --caller-of normalize_total` for a compact list of caller
+definitions. To find the exact call expressions, search the caller's file
+and inspect the matching lines. See <<locate-command>>.
+
+For production-focused navigation, add `--exclude-tests` to `grep` or
+`query`. To see test callers, leave the filter off. See <<query-command>>.
 
 == Assemble context around a symbol
 
@@ -246,6 +288,8 @@ snapshot while a refresh runs and report that state in the output. Use
 `--require-fresh` to request current graph results or an actionable error
 when the refresh cannot finish in time. `aden jobs status` shows generation
 progress. `aden read` observes file bytes directly, independently of the graph.
+If `ADEN_SKIP_AUTO_GEN=1` is set, run `aden gen .` explicitly to refresh
+the graph, or unset the flag and retry the lookup.
 
 == Pre-commit workflow
 
@@ -258,7 +302,7 @@ aden ready .             # gen + lint + check + heal drift + audit (fast, no ext
 aden ci-check .          # adds tests, clippy, cargo audit, license check, etc.
 
 # After a large merge or deleting files:
-aden sync .              # reconcile store — prunes stale entries, re-checks refs
+aden sync .              # generate, check references, and scan for drift
 ----
 
 To understand a symbol before changing it:
@@ -279,12 +323,13 @@ aden mcp install --platform claude --dry-run  # inspect; changes nothing
 aden mcp install --platform claude            # or: amp, antigravity, opencode, cursor, codex, zed, windsurf, grok
 ----
 
-MCP setup is an explicit opt-in; Aden does not silently edit client configuration
-on first launch. The install command writes `command: aden` with
-`args: [mcp, stdio]`. After running it: confirm `aden --version` and
-`aden mcp stdio --help`, then **fully restart your AI client** so it picks up
-the new server. Your agent should then list the tools exposed by the selected
-surface. Try `read` on a known file before using a graph tool.
+MCP setup is an explicit opt-in. The installer normally registers the absolute
+path of the running Aden binary with `mcp stdio` arguments. Confirm
+`aden --version` and `aden mcp stdio --help`, then restart your client
+so it picks up the new server. Your agent should then list the tools exposed by the selected
+surface. Try `read` on a known file before using a graph tool. If Aden reports
+an ambiguous workspace, choose the intended project from the candidates and
+pass its absolute path. See <<mcp-workspace-selection>>.
 
 See <<mcp-setup>> for the full MCP setup guide, <<ai-integration>> for the
 agent workflow and recommended system prompt, and <<troubleshooting>> if the

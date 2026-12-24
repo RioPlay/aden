@@ -42,13 +42,12 @@ fetch` command, which downloads that same model with checksum verification. It
 compiles in `ureq` (`MIT OR Apache-2.0`); `sha2` (`MIT OR Apache-2.0`) is already
 a default dependency. No model bytes enter aden's source tree.
 
-The **`view`** feature (browser graph viewer, **on by default**) embeds one
-vendored frontend asset: **`force-graph`** (vasturiano), **MIT**, pinned at
-v1.52.0 and recorded with a sha256 in
-[`crates/aden-cli/assets/CHECKSUMS`](crates/aden-cli/assets/CHECKSUMS). It is the
-pre-built minified UMD bundle, inlined into the generated HTML so the page is fully
-offline (no CDN, no runtime network). aden's build never runs npm. Because the
-bundle is redistributed in the binary, its MIT notice is reproduced in full:
+## Historical viewer attribution
+
+Beginning with Aden 0.5.0, the browser viewer requires the optional `view`
+feature and uses the standalone relationship browser. Earlier releases inlined
+Vasco Asturiano’s MIT-licensed **`force-graph`** v1.52.0 bundle. Its attribution
+is retained here for those releases:
 
 > Copyright (c) 2018 Vasco Asturiano
 >
@@ -69,10 +68,9 @@ bundle is redistributed in the binary, its MIT notice is reproduced in full:
 > CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE
 > OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-The same feature also embeds **`3d-force-graph`** (vasturiano), **MIT**, pinned
-at v1.80.2 (sha256 in the same `CHECKSUMS` file) for the `aden view --3d`
-orbital view. Its pre-built UMD bundle includes **three.js** (© 2010–2026
-three.js authors, **MIT**). The three.js copyright notice is reproduced below:
+Earlier releases also used Vasco Asturiano’s MIT-licensed
+**`3d-force-graph`** v1.80.2 for the orbital view. Its UMD bundle included
+**three.js**, whose MIT notice for those releases is reproduced below:
 
 > Copyright (c) 2010-present three.js authors
 >
