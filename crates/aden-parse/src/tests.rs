@@ -340,6 +340,200 @@ def defining_scope():
     }
 }
 
+/// Assert which callers link to `target`; every other listed caller must not.
+fn assert_target_callers(
+    docs: &[aden_core::Document],
+    file: &str,
+    real: &[&str],
+    shadowed: &[&str],
+) {
+    for caller in real {
+        let calls = symbol_call_listing(docs, caller);
+        assert!(calls.contains("target]"), "{file}: lost {caller}: {calls}");
+    }
+    for caller in shadowed {
+        let calls = symbol_call_listing(docs, caller);
+        assert!(
+            !calls.contains("target]"),
+            "{file}: false {caller}: {calls}"
+        );
+    }
+}
+
+#[test]
+fn python_local_values_shadow_module_functions_in_their_scope() {
+    let src = r#"
+import helpers
+def target(): pass
+def assigned(cb):
+    target = cb
+    target()
+def unpacked(cb):
+    first, (target, *rest) = cb
+    return target()
+def looped(cbs):
+    for target in cbs: target()
+def managed(cb):
+    with cb as target: target()
+def walrus(cb):
+    if (target := cb): target()
+def comprehended(cbs): return [target() for target in cbs]
+def in_lambda(): return lambda target: target()
+def chained(target): return target()()
+def closure_owner(target):
+    def closure(): return target()
+    return closure
+def iterable(): return [target for target in target()]
+def after_lambda():
+    register(lambda target: target)
+    return target()
+def attribute_only(box, cb):
+    box.target = cb
+    return target()
+def global_name(cb):
+    global target
+    target = cb
+    return target()
+def local_import():
+    from helpers import target
+    return target()
+def import_alias():
+    target = helpers.target
+    return target()
+def nested_owner():
+    def target(): pass
+    return target()
+def class_owner(cb):
+    class Box:
+        target = cb
+    return target()
+"#;
+    let docs = crate::python_resolver::PythonResolver::new()
+        .extract_documents(src, Path::new("app.py"))
+        .unwrap();
+    assert_target_callers(
+        &docs,
+        "app.py",
+        &[
+            "iterable",
+            "after_lambda",
+            "attribute_only",
+            "global_name",
+            "local_import",
+            "import_alias",
+            "nested_owner",
+            "class_owner",
+        ],
+        &[
+            "assigned",
+            "unpacked",
+            "looped",
+            "managed",
+            "walrus",
+            "comprehended",
+            "in_lambda",
+            "chained",
+            "closure",
+        ],
+    );
+}
+
+#[test]
+fn go_local_values_shadow_package_functions_from_their_declaration() {
+    let src = r#"
+package fixture
+func target() func() { return nil }
+func short(cb func()) { target := cb; target() }
+func declared(cb func()) { var target = cb; target() }
+func ranged(cbs []func()) { for _, target := range cbs { target() } }
+func conditional(cb func()) { if target := cb; target != nil { target() } }
+func received(ch chan func()) { select { case target := <-ch: target() } }
+func switched(v any) { switch target := v.(type) { case func(): target() } }
+func captured(cb func()) { target := cb; _ = func() { target() } }
+func chained(target func() func()) { target()() }
+func initializer() { target := target(); _ = target }
+func before(cb func()) { target(); target := cb; _ = target }
+func after(cb func()) { { target := cb; _ = target }; target() }
+func afterIf(cb func()) { if target := cb; target != nil {}; target() }
+func assignedRange(cbs []func()) { for range cbs { target() } }
+"#;
+    let docs = crate::go_resolver::GoResolver::new()
+        .extract_documents(src, Path::new("fixture.go"))
+        .unwrap();
+    assert_target_callers(
+        &docs,
+        "fixture.go",
+        &["initializer", "before", "after", "afterIf", "assignedRange"],
+        &[
+            "short",
+            "declared",
+            "ranged",
+            "conditional",
+            "received",
+            "switched",
+            "captured",
+            "chained",
+        ],
+    );
+}
+
+#[test]
+fn typescript_and_javascript_local_values_shadow_module_functions_in_their_scope() {
+    for (file, annotation) in [("app.js", ""), ("app.ts", ": any")] {
+        let source = format!(
+            r#"
+import * as helpers from './helpers';
+function target() {{}}
+function constant(cb{annotation}) {{ const target = cb; target(); }}
+function destructured(box{annotation}) {{ const {{ a: [target] }} = box; target(); }}
+function hoisted(cb{annotation}) {{ if (cb) {{ var target = cb; }} target(); }}
+function looped(cbs{annotation}) {{ for (const target of cbs) target(); }}
+function counted(cb{annotation}) {{ for (let target = cb; ;) target(); }}
+function caught() {{ try {{ work(); }} catch (target) {{ target(); }} }}
+function wrapped() {{ const target = memo(() => {{}}); target(); }}
+function owner(cb{annotation}) {{ const target = cb; function closure() {{ target(); }} closure(); }}
+function siblingBlock(cb{annotation}) {{ {{ const target = cb; }} target(); }}
+function afterLoop(cbs{annotation}) {{ for (const target of cbs) {{}} target(); }}
+function nestedArrow() {{ const target = () => {{}}; target(); }}
+function nestedFunction() {{ function target() {{}} target(); }}
+function assignedLater() {{ let target{annotation}; target = () => {{}}; target(); }}
+function assignedOverNull() {{ let target{annotation} = null; target = () => {{}}; target(); }}
+function required() {{ const {{ target }} = require('./helpers'); target(); }}
+function importAlias() {{ const {{ target }} = helpers; target(); }}
+async function dynamicImport() {{ const {{ target }} = await import('./helpers'); target(); }}
+"#
+        );
+        let docs = crate::typescript_resolver::TypeScriptResolver::new()
+            .extract_documents(&source, Path::new(file))
+            .unwrap();
+        assert_target_callers(
+            &docs,
+            file,
+            &[
+                "siblingBlock",
+                "afterLoop",
+                "nestedArrow",
+                "nestedFunction",
+                "assignedLater",
+                "assignedOverNull",
+                "required",
+                "importAlias",
+                "dynamicImport",
+            ],
+            &[
+                "constant",
+                "destructured",
+                "hoisted",
+                "looped",
+                "counted",
+                "caught",
+                "wrapped",
+                "closure",
+            ],
+        );
+    }
+}
+
 fn symbol_call_listing(docs: &[aden_core::Document], name: &str) -> String {
     let doc = docs
         .iter()

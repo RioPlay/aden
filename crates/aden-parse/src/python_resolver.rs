@@ -11,8 +11,10 @@
 use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
+use crate::shadowing::python_shadowed_calls;
 use crate::tree_sitter_common::node_to_span;
 use aden_core::{Block, Document, NodeType, Parameter, Result};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Deep Python extractor.
@@ -56,8 +58,12 @@ impl LanguageExtractor for PythonResolver {
         let mut ctx = ExtractionContext {
             symbols: Vec::new(),
             imports: Vec::new(),
+            shadowed_calls: HashSet::new(),
         };
         collect_module_items(tree.root_node(), source, &mut ctx, "");
+        ctx.shadowed_calls = python_shadowed_calls(tree.root_node(), source, |name| {
+            ctx.imports.iter().any(|import| import.local_name == name)
+        });
 
         // Phase 2: emit Documents with call-site resolution.
         let mut docs = Vec::new();
@@ -146,6 +152,8 @@ struct ImportBinding {
 struct ExtractionContext<'a> {
     symbols: Vec<SymbolInfo<'a>>,
     imports: Vec<ImportBinding>,
+    /// Start bytes of callees that name a local value instead of a function.
+    shadowed_calls: HashSet<usize>,
 }
 
 /// Walk a module-level AST and populate symbols + imports.
@@ -539,17 +547,7 @@ fn emit_symbol_document<'a>(
     } else {
         sym.node
     };
-    let mut parameter_names = Vec::new();
-    if let Some(parameters) = sym.node.child_by_field_name("parameters") {
-        let mut cursor = parameters.walk();
-        parameter_names.extend(
-            parameters
-                .named_children(&mut cursor)
-                .filter_map(parameter_binding)
-                .map(|name| node_text(name, source)),
-        );
-    }
-    let calls = resolve_call_sites(call_root, source, ctx, &parameter_names);
+    let calls = resolve_call_sites(call_root, source, ctx);
     if !calls.is_empty() {
         let call_rows: Vec<Vec<String>> = calls
             .iter()
@@ -632,26 +630,11 @@ struct CallSite {
     line: usize,
 }
 
-/// Return the bound name without descending into an annotation or default value.
-fn parameter_binding(param: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let binding = match param.kind() {
-        "default_parameter" | "typed_default_parameter" => param.child_by_field_name("name")?,
-        "typed_parameter" => param.named_child(0)?,
-        _ => param,
-    };
-    match binding.kind() {
-        "identifier" => Some(binding),
-        "list_splat_pattern" | "dictionary_splat_pattern" => binding.named_child(0),
-        _ => None,
-    }
-}
-
 /// Recursively find call expressions and attempt to resolve them.
 fn resolve_call_sites<'a>(
     node: tree_sitter::Node<'a>,
     source: &str,
     ctx: &ExtractionContext<'a>,
-    parameter_names: &[&str],
 ) -> Vec<CallSite> {
     let mut calls = Vec::new();
     let mut cursor = node.walk();
@@ -666,20 +649,17 @@ fn resolve_call_sites<'a>(
             let mut definition_cursor = child.walk();
             for expression in child.children(&mut definition_cursor) {
                 if Some(expression) != body {
-                    calls.extend(resolve_call_sites(expression, source, ctx, parameter_names));
+                    calls.extend(resolve_call_sites(expression, source, ctx));
                 }
             }
         } else {
-            calls.extend(resolve_call_sites(child, source, ctx, parameter_names));
+            calls.extend(resolve_call_sites(child, source, ctx));
         }
     }
 
     if node.kind() == "call"
         && let Some(func) = node.child_by_field_name("function")
     {
-        if func.kind() == "identifier" && parameter_names.contains(&node_text(func, source)) {
-            return calls;
-        }
         let callee = resolve_callee(func, source, ctx);
         if !callee.is_empty() && callee.len() >= 3 && !is_std_noise(&callee) {
             let line = func.start_position().row + 1;
@@ -696,6 +676,9 @@ fn resolve_callee<'a>(
 ) -> String {
     match node.kind() {
         "identifier" => {
+            if ctx.shadowed_calls.contains(&node.start_byte()) {
+                return String::new();
+            }
             let name = node_text(node, source).trim().to_string();
             // Try to resolve via imports.
             for imp in &ctx.imports {
