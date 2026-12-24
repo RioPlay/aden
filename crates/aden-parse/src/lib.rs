@@ -27,6 +27,7 @@ pub mod python_resolver;
 pub mod router;
 pub mod ruby_resolver;
 pub mod rust;
+mod shadowing;
 pub mod tree_sitter_common;
 pub mod typescript_resolver;
 
