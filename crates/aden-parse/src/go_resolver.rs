@@ -461,7 +461,9 @@ fn emit_go_symbol<'a>(
 
     // Resolve call sites inside the function body
     if let Some(body) = sym.node.child_by_field_name("body") {
-        let mut calls = resolve_go_call_sites(body, source, all_symbols, imports);
+        let mut bindings = Vec::new();
+        collect_go_signature_bindings(sym.node, source, &mut bindings);
+        let mut calls = resolve_go_call_sites(body, source, all_symbols, imports, &mut bindings);
         // Receiver-variable resolution: inside `func (c *Command) M()`, a call
         // `c.Other()` targets a method on the receiver's OWN type. We know both
         // the receiver variable (`c`) and its type (`Command`, the prefix of this
@@ -545,21 +547,66 @@ struct GoCallSite {
     line: usize,
 }
 
+/// Names bound in a Go function body by its signature, including named results.
+fn collect_go_signature_bindings<'a>(
+    node: tree_sitter::Node<'a>,
+    source: &'a str,
+    bindings: &mut Vec<&'a str>,
+) {
+    for field in ["receiver", "parameters", "result"] {
+        let Some(list) = node.child_by_field_name(field) else {
+            continue;
+        };
+        if list.kind() != "parameter_list" {
+            continue;
+        }
+        let mut cursor = list.walk();
+        for declaration in list.named_children(&mut cursor) {
+            let mut names = declaration.walk();
+            bindings.extend(
+                declaration
+                    .children_by_field_name("name", &mut names)
+                    .map(|name| node_text(name, source)),
+            );
+        }
+    }
+}
+
 fn resolve_go_call_sites<'a>(
     node: tree_sitter::Node<'a>,
-    source: &str,
+    source: &'a str,
     all_symbols: &[GoSymbol<'a>],
     imports: &[GoImport],
+    bindings: &mut Vec<&'a str>,
 ) -> Vec<GoCallSite> {
+    if node.kind() == "func_literal"
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        let outer_count = bindings.len();
+        collect_go_signature_bindings(node, source, bindings);
+        let calls = resolve_go_call_sites(body, source, all_symbols, imports, bindings);
+        bindings.truncate(outer_count);
+        return calls;
+    }
+
     let mut calls = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        calls.extend(resolve_go_call_sites(child, source, all_symbols, imports));
+        calls.extend(resolve_go_call_sites(
+            child,
+            source,
+            all_symbols,
+            imports,
+            bindings,
+        ));
     }
 
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
     {
+        if func.kind() == "identifier" && bindings.contains(&node_text(func, source)) {
+            return calls;
+        }
         let callee = resolve_go_callee(func, source, all_symbols, imports);
         if !callee.is_empty() && callee.len() >= 2 && !is_go_std_noise(&callee) {
             let line = func.start_position().row + 1;

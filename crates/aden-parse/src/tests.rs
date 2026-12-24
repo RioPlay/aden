@@ -302,6 +302,44 @@ def outer():
     assert!(calls("inner").contains("edge::member_of[outer]"));
 }
 
+#[test]
+fn python_parameter_calls_do_not_bind_to_module_functions() {
+    let src = r#"
+def target(): pass
+def direct(): return target()
+def callback(target): return target()
+def annotated(target: object): return target()
+def defaulted(target=object): return target()
+def keyword_only(*, target: object = object): return target()
+def variadic(*target: object): return target()
+def keywords(**target): return target()
+def defining_scope():
+    def nested(target=target()):
+        return target()
+    return nested
+"#;
+    let docs = crate::python_resolver::PythonResolver::new()
+        .extract_documents(src, Path::new("app.py"))
+        .unwrap();
+    for caller in ["direct", "defining_scope"] {
+        assert!(symbol_call_listing(&docs, caller).contains("edge::calls[target]"));
+    }
+    for caller in [
+        "callback",
+        "annotated",
+        "defaulted",
+        "keyword_only",
+        "variadic",
+        "keywords",
+        "nested",
+    ] {
+        assert!(
+            !symbol_call_listing(&docs, caller).contains("edge::calls[target]"),
+            "{caller}"
+        );
+    }
+}
+
 fn symbol_call_listing(docs: &[aden_core::Document], name: &str) -> String {
     let doc = docs
         .iter()
@@ -315,6 +353,39 @@ fn symbol_call_listing(docs: &[aden_core::Document], name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn typescript_and_javascript_parameter_calls_do_not_bind_to_module_functions() {
+    for (file, annotation) in [("app.js", ""), ("app.ts", ": () => void")] {
+        let source = format!(
+            r#"
+function target() {{}}
+function direct() {{ target(); }}
+function callback(target{annotation}) {{ target(); }}
+function defaulted(target{annotation} = () => {{}}) {{ target(); }}
+function nested() {{ register(target => target()); }}
+function renamed({{other: target}}) {{ target(); }}
+function propertyOnly({{target: alias}}) {{ target(); }}
+function sibling() {{ register(target => target()); target(); }}
+"#
+        );
+        let docs = crate::typescript_resolver::TypeScriptResolver::new()
+            .extract_documents(&source, Path::new(file))
+            .unwrap();
+        for caller in ["direct", "propertyOnly", "sibling"] {
+            assert!(
+                symbol_call_listing(&docs, caller).contains("edge::calls[target]"),
+                "{file}: {caller}"
+            );
+        }
+        for caller in ["callback", "defaulted", "nested", "renamed"] {
+            assert!(
+                !symbol_call_listing(&docs, caller).contains("edge::calls[target]"),
+                "{file}: {caller}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -552,6 +623,31 @@ fn js_exported_function_no_duplicate() {
 }
 
 // ── Go receiver resolution ──────────────────────────────────────
+
+#[test]
+fn go_signature_bindings_do_not_resolve_as_package_functions() {
+    let src = r#"
+package fixture
+func target() {}
+func direct() { target() }
+func callback(other, target func()) { other(); target() }
+func namedResult() (target func()) { target = func() {}; target(); return }
+func nested() { _ = func(target func()) { target() } }
+func sibling() { _ = func(target func()) {}; target() }
+"#;
+    let docs = crate::go_resolver::GoResolver::new()
+        .extract_documents(src, Path::new("fixture.go"))
+        .unwrap();
+    for caller in ["direct", "sibling"] {
+        assert!(symbol_call_listing(&docs, caller).contains("edge::calls[target]"));
+    }
+    for caller in ["callback", "namedResult", "nested"] {
+        assert!(
+            !symbol_call_listing(&docs, caller).contains("edge::calls[target]"),
+            "{caller}"
+        );
+    }
+}
 
 // A pointer-receiver method must be qualified by its type (`Command.Run`), and
 // a call through the receiver variable (`c.Other()`) must be rewritten to the
