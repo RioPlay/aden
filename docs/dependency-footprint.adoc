@@ -40,6 +40,11 @@ be preserved.
 [[feature-boundary-policy]]
 == Feature-boundary policy
 
+The table below describes workspace feature boundaries. The July counts
+above predate the current viewer and MCP configuration. Check the
+link:../crates/aden-cli/Cargo.toml[CLI manifest] and the flags used to build
+a particular artifact before inferring what it includes.
+
 Aden does not remove supported capabilities merely to reduce a package count.
 Each capability has one explicit build and delivery boundary so users can choose
 the cost without receiving a partial or silently degraded feature.
@@ -48,16 +53,18 @@ the cost without receiving a partial or silently degraded feature.
 |===
 |Capability |Boundary |Product contract
 
-|Core CLI, viewer, and file watching
+|Core CLI and file watching
 |`aden-cli` default features
-|The normal installation is complete: `view`, `watch`, and `heal --watch` remain
-available. A future slim profile must be explicit and documented; it must never
-replace the default.
+|The default feature set enables `watch`. Test feature-reduced builds separately.
+
+|Browser viewer
+|`aden-cli --features view`
+|The viewer is opt-in. Check the build before recommending `aden view`.
 
 |MCP integration
-|Separate `aden-mcp` binary
-|MCP dependencies and the Tokio runtime do not inflate the CLI closure. The
-installer builds and installs both first-class binaries.
+|`aden mcp stdio` and standalone `aden-mcp`
+|The CLI depends on the link:../crates/aden-mcp/Cargo.toml[MCP crate],
+which includes Tokio. Count shared dependencies when measuring the CLI.
 
 |Dense retrieval
 |`aden-cli --features dense`
@@ -86,10 +93,18 @@ optional capabilities behind documented feature flags. Replacing a foundational
 dependency or changing a default requires equivalent feature coverage, release
 size/build-time measurements, and cross-platform regression evidence.
 
-The default viewer accounts for approximately 1.83 MB of the CLI binary, mostly
-vendored JavaScript. File watching accounts for approximately 0.33 MB. Removing
-either from the defaults is a product-compatibility choice, not a dependency
-cleanup, so this audit leaves both defaults unchanged.
+Before adding a package, explain what existing code cannot safely provide.
+Compare the locked dependency trees for the affected targets and features.
+Review new build scripts, native components, network requirements, source
+provenance, maintenance, licenses and advisories. Include vendored code in
+the review. Record how to update or remove an exception. See
+link:../deny.toml[workspace policy] and <<dependency-security>> for a prior review.
+
+== Historical measurements
+
+In the July audit the then-default viewer accounted for approximately 1.83 MB
+of the CLI binary, mostly vendored JavaScript. File watching accounted for
+approximately 0.33 MB. That audit left both defaults unchanged.
 
 Portable grammar linkage intentionally trades size for a self-contained parser.
 On x86_64 Linux, the statically linked candidate CLI is approximately 60 MB

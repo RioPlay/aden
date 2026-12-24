@@ -7,14 +7,14 @@
 [[commands]]
 = Aden CLI Reference
 
-Complete reference for every aden command, flag, and option.
+Command examples, output formats, and result interpretation for the Aden CLI.
 
 == Global Options
 
 |===
 |Flag |Description |Example
 
-|--unlimited |Remove all result limits |`aden list --unlimited`
+|--unlimited |Request all results where supported. Source read byte and file caps still apply. |`aden list --unlimited`
 |-j, --json |Compatibility flag for explicit JSON; JSON is already the default where supported |`aden query --json`
 |--human |Render clean human-readable terminal output instead of JSON |`aden --human ask "..."`
 |-v, --verbose |Verbose output |`aden --verbose ask "..."`
@@ -23,49 +23,131 @@ Complete reference for every aden command, flag, and option.
 |-V, --version |Print release, source revision/state, enabled features, graph-format identities, license, and source offer |`aden --version`
 |===
 
-`aden --help` intentionally shows only the navigation/impact product. Existing
-methodology, governance, and generic wrapper commands remain callable but do not
-compete for attention. Run `aden commands` for the categorized compatibility
-catalog; prefer each project's native test, lint, audit, and CI tools.
+`--project` changes the working directory for the CLI invocation. A
+relative command path is resolved from there. An absolute positional
+directory still selects that directory for the command. If the
+`--project` directory is unavailable, Aden warns on stderr and keeps the
+original working directory. Check the actual scope before using a result.
+
+`aden --help` lists the focused navigation and integration commands.
+Run `aden commands` for optional and compatibility commands. It prints a
+terminal catalog, including with `--json`. Use `aden help <command>` to
+check the flags available in the executable you are running. Some commands
+depend on build features, which `aden --version` reports. Prefer each project's
+native test, lint, audit, and CI tools.
 
 == Core Commands
 
+[[read-command]]
+=== read
+
+Read literal UTF-8 source without opening or refreshing the graph. Supply
+the file relative to the selected directory. The directory is the read
+boundary, and project exclusions still apply. When running from outside the
+checkout, pass the intended directory as the second positional argument.
+`read` rejects a missing positional directory. The JSON response's `root`
+records the boundary used.
+
+[source,bash]
+----
+aden read README.md --start-line 1 --end-line 5 --human
+aden read --ranges README.md:1-5 --ranges docs/index.adoc:1-10
+----
+
+Single reads default to a 200-line window. Line numbers are 1-based and
+inclusive. `--unlimited` removes the default line window when
+`--end-line` is absent. A single excerpt is capped at 8192 bytes. Batches
+accept up to 16 ranges and share one byte budget, 8192 by default and up to
+16384 when explicitly requested. Each file is limited to 16 MiB.
+
+Use `file:line` for one line, `file:start-end` for an inclusive span, or
+`file` for that file's default window. Put the line bounds in each range.
+The single-file flags `--start-line`, `--end-line`, and `--unlimited`
+have no effect on batches. To choose a directory from outside the project,
+pass one existing directory as the sole positional argument:
+
+[source,bash]
+----
+aden read "/path/to/project" --ranges README.md:1-5 --ranges docs/index.adoc:1-10
+----
+
+JSON reports the actual source span and the full-file `source_hash`.
+An end line beyond EOF stops at the last available line. A start line past
+EOF in a nonempty file returns an error. An empty file returns empty text
+with null line bounds. The `start_byte` and `end_byte` offsets are zero-based
+and end-exclusive. A clipped excerpt preserves UTF-8 character boundaries
+and can end within a line or a CRLF sequence. Check `last_line_complete`
+when you need the whole final line.
+
+For a follow-up line range in the same file, pass its earlier `source_hash`
+as `--expected-hash` along with the new line bounds. A matching response
+sets `source.expected_hash_matched: true`. The hash covers the entire file,
+so edits outside the requested lines also cause a mismatch.
+
+After clipping, use the returned `continuation` fields to build the next
+call. Pass `file` and `path` as the file and directory positionals, then
+pass `start_byte`, `end_line`, `expected_hash`, and `max_bytes` with their
+hyphenated flags. Resume with a single-file read, even after a batch.
+
+[source,bash]
+----
+aden read "<file>" "<path>" --start-byte <start_byte> --end-line <end_line> --expected-hash <expected_hash> --max-bytes <max_bytes>
+----
+
+If the next UTF-8 character cannot fit, raise `--max-bytes` to at least four.
+If the file changed, start a new line-based read and use its new hash.
+See <<ai-integration>> for the equivalent MCP workflow.
+
+For a single file, `--human` writes the excerpt bytes to stdout and any
+clipping warning to stderr. A clipped excerpt can exit successfully.
+Human batch output adds a file and line header for each excerpt and can
+contain earlier excerpts before a later range fails. Use JSON when you
+need per-range coverage and continuation details.
+
 === init
 
-Initialize Aden's per-user index without adding files to the project. Normal
-read commands already auto-index, so `init` is optional.
+Initialize the project's index. Graph lookups can start indexing as needed,
+so `init` is optional. With default storage and no scaffolding flags, it
+creates no files in the checkout.
 
 [source,bash]
 ----
 aden init [DIR]                  # zero project-tree footprint
-aden init [DIR] --agents-md      # explicitly add only AGENTS.md guidance
+aden init [DIR] --agents-md      # index and add AGENTS.md guidance
 aden init [DIR] --templates      # opt into legacy governance/templates
 ----
-
-The default creates no `.aden/`, `.agent/`, `.adenignore`, or other project
-file. Less is the product default; templates and shared governance appear only
-when explicitly requested.
 
 |===
 |Flag |Description
 
 |--templates |Opt into the legacy `.agent/`, `.aden/` governance, hooks, and `.adenignore` scaffolding
 |--with-secure-refs |With `--templates`, add CWE Top 25 / OWASP SCP reference stubs under `.agent/secure-coding-refs/`
-|--agents-md |Explicitly seed a short, append-only aden usage block into repo-root `AGENTS.md` (ADR-004)
+|--agents-md |Create or refresh Aden's marked guidance block in repo-root `AGENTS.md` (ADR-004)
 |===
 
+[[agents-md-command]]
 === agents-md
 
-Seed or refresh the append-only aden usage block in a repo-root `AGENTS.md`,
-without the full `init` scaffolding (ADR-004). Use this when a repo already has
-an `AGENTS.md` and you just want AI agents to use aden by default. Idempotent:
-it only ever touches its own marked block, so hand-written content around it is
-preserved. Remove the block to opt out.
+Create or refresh Aden's marked guidance block in `<DIR>/AGENTS.md`. The
+directory defaults to the current directory. Pass the repository root
+explicitly when running from a subdirectory. Aden appends the block when
+there is no recognized marker pair and refreshes it in place when both
+markers are present in order. It preserves surrounding guidance and leaves
+an already current block as-is.
 
 [source,bash]
 ----
 aden agents-md [DIR]
 ----
+
+The command writes guidance directly. Review the change with
+`git diff -- AGENTS.md` if the file is tracked, or open `AGENTS.md` if it
+was newly created. For indexing as well, use `aden init [DIR] --agents-md`.
+Remove the marked block to opt out.
+
+The optional guide installed by `aden init --templates` is
+`.agent/templates/aden-guide.adoc`. This manual's <<ai-integration>> also
+covers lookup workflows.
 
 === new
 
@@ -83,10 +165,9 @@ Creates only the selected language's standard starter files (for example,
 
 === gen
 
-Compile source into the knowledge graph. Store-first: `gen` writes only to the
-per-user project store (run `aden store path` to see its location; see ADR-003)
-and emits no files. A directory indexes the whole project; a single file
-re-indexes just that file.
+Compile source into the selected project store. Run `aden store path` to
+see its location. A directory selects the project for incremental indexing.
+A single file requests a targeted update.
 
 [source,bash]
 ----
@@ -109,18 +190,22 @@ aden gen . --quiet
 
 |--auto |Compatibility flag; directory paths are auto-discovered by default
 |--quiet |Suppress per-file output (summary only)
+|--background |Start or join a background generation job and report its status
 |--propose |Dry-run: reconcile and write conflict proposals without changing the store
 |--force-regen |Bypass the merge gate and overwrite the store (may clobber `[human]`/`[agent]` overlay collisions)
 |===
 
-`gen` reconciles any `[human]`/`[agent]` overlays (see `aden overlay`) as the
-`working` layer of a three-way merge, so regeneration never clobbers durable
-intent. `--propose` writes review proposals for conflicts instead of mutating the
-store; `--force-regen` skips that merge gate entirely.
+`gen` reconciles `[human]` and `[agent]` overlays as the working layer of
+a three-way merge. `--propose` writes review proposals for conflicts.
+`--force-regen` skips the merge gate. Use `aden jobs status` to check
+background generation before retrying a pending lookup. See <<generation-jobs>>.
 
+[[discovery-exclusions]]
 ==== Scope and exclusions
 
-Discovery keeps the project's own source and prunes everything else:
+Graph discovery starts from the selected project and uses Aden's file
+types and exclusion rules. Git tracking and `.gitignore` do not determine
+whether a file is eligible.
 
 - Built-in defaults skip VCS metadata, build output, and the dependency trees of
   common ecosystems (`.git/`, `target/`, `node_modules/`, `vendor/`, ...).
@@ -128,25 +213,28 @@ Discovery keeps the project's own source and prunes everything else:
   gitfile, `.hg`, `.svn`, `.jj`, `.pijul`) is a submodule, nested clone, or
   linked worktree. Its files belong to another project, so indexing never
   descends into it.
-- `.adenignore`/`.adenallow` add project-specific patterns without replacing the
-  built-in defaults.
+- Project `.adenignore` adds exclusions. `.adenallow` records deliberate
+  exceptions to the path rules.
 - Machine-wide patterns live outside the repository, so no project needs an Aden
-  file: `<data root>/ignore` uses the same syntax as `.adenignore` and applies to
-  every project, while `ADEN_EXCLUDES` (comma or newline separated) overrides it
-  for one run or CI. The data root is the parent of the `projects/` directory
-  reported by `aden store path`.
+  file. `<data root>/ignore` uses the same syntax as `.adenignore`.
+  `ADEN_EXCLUDES` adds patterns for the current process or CI job
+  (comma, semicolon, or newline separated). These rules are additive.
+  The data root is the parent of the default `projects/` directory.
+  Portable and external project stores select storage independently.
 
-When discovery selects more than 20,000 source files, `gen` reports the count and
-both exclusion routes, because a vendored or mirrored tree inside the checkout is
-the usual cause of an unexpectedly large graph.
+Use `aden tree --files` to inspect the discovery scope and `aden tree --symbols`
+to inspect extracted symbols. Directory-scoped `grep` discovers the files
+to scan, while a file-scoped CLI `grep` scans the named file directly.
+Discovery exclusions govern enumeration. Literal `read` checks its own
+project read policy, and accepts permitted UTF-8 files with unsupported
+extensions. Use the same command and scope when comparing results.
 
 === regen
 
-Recompile the whole project into the knowledge graph from scratch. This is the
-full-rebuild counterpart to the incremental `aden gen .` — *not* a transparent
-alias: it clears `gen-cache.json` and the graph cache first, then regenerates,
-always re-storing all symbols (use after a big merge or when caches may be
-stale).
+Clear rebuildable index data and regenerate the graph. For ordinary edits,
+merges and interrupted generation, start with incremental `aden gen .` or
+let a graph lookup refresh the index. Use `regen` when you intend to reset
+rebuildable data and reparse the project from scratch. See <<generation-recovery>>.
 
 [source,bash]
 ----
@@ -177,16 +265,20 @@ Validates:
   not checked; a line bearing `aden:allow-path` is exempt.
 
 |===
-|Severity |Behavior
+|`--severity` |Minimum severity that fails the check
 
-|Suggest |Non-blocking recommendation
-|Warn |Surfaces in output
-|Forbid |Fails CI gate
+|Suggest |Suggestions and higher severities
+|Warn |Warnings and errors (default)
+|Forbid |Errors only
 |===
 
 Use `aden check . --severity Forbid` in CI to check references and recorded
-source integrity. A reference to a relocated symbol or moved file can fail the
-gate. Use <<findings-command,`aden findings --check`>> separately to check
+source integrity while reporting warnings as advisory findings. A reference to
+a relocated symbol or moved file can fail the gate. `--max-issues` caps the JSON
+`top_issues` list. The exit status and totals still include findings beyond
+that cap. Check `truncated` before assuming the list is complete.
+
+Use <<findings-command,`aden findings --check`>> to check
 authored relationships between specific prose, code, and test passages.
 
 This excerpt shows the JSON summary for a successful `aden check --json`.
@@ -254,7 +346,8 @@ normal output so `--severity` and `--json` apply automatically.
 
 === test
 
-Discover and run tests across all languages.
+Discover tests using language-specific source patterns and run the selected
+language suites through their native test runners.
 
 [source,bash]
 ----
@@ -272,13 +365,21 @@ Supports:
 - Go: `func Test*`
 - TypeScript: `describe/it/test`, `@Test`
 - Java: `@Test`, `@ParameterizedTest`
-- ~113 further languages via the generic tree-sitter extractor; the default binary bundles the deep-language set plus common config/web/data grammars, while `TSLP_LANGUAGES=all` opts into all 305 grammars (add entries to `ext_to_language_pack_id` in `router.rs` to expose more)
+- C#: `[Fact]`, `[Theory]`, `[Test]`
+- Ruby and PHP: test method naming patterns
+
+Use `--list` to check what Aden discovered before running a suite. Parser
+grammars used by graph indexing do not extend test discovery.
 
 == Graph Commands
 
+[[asm-command]]
 === asm
 
-Assemble a context prompt from a unique natural symbol name, module alias, or canonical anchor. Exact anchors take priority; ambiguous natural names return sorted candidates, and substring/fuzzy suggestions are never selected automatically.
+Assemble context from a unique symbol name, module alias, or canonical anchor.
+By default, ambiguous or missing names produce candidates or recovery
+guidance. CLI `--auto` opts into heuristic routing when the supplied name
+does not resolve exactly or uniquely.
 
 [source,bash]
 ----
@@ -294,8 +395,8 @@ aden asm --from mod-aden-core --depth 3 --budget 8192
 # Specific edge types
 aden asm --from mod-aden-core --edge-types Uses,Calls
 
-# Output to file
-aden asm --from mod-aden-core --out context.adoc
+# Save raw AsciiDoc
+aden asm --from mod-aden-core --format aden --out context.adoc
 
 # Silent mode (skip intro)
 aden asm --from mod-aden-core --silent
@@ -303,11 +404,11 @@ aden asm --from mod-aden-core --silent
 # Inspect mode (show what would be included)
 aden asm --from mod-aden-core --inspect
 
-# Auto mode (adjust budget based on relevance)
+# Auto mode (opt into heuristic routing and relevance-based budget growth)
 aden asm --from mod-aden-core --auto
 
-# Strict mode (never exceed budget)
-aden asm --from mod-aden-core --strict
+# Cap serialized stdout at 2048 bytes (512 estimated tokens)
+aden asm --from mod-aden-core --budget 512 --strict
 
 # Query-aware selection: gather the neighborhood, then keep the nodes most
 # relevant to --from, so a tight budget reaches the answer even when it sits
@@ -328,12 +429,12 @@ aden asm --from mod-aden-core --set-attr mode=production
 |--from |Starting natural symbol name, module alias, or canonical anchor (required) |—
 |--depth |BFS traversal depth |2
 |--budget |Token budget (bytes/4 heuristic) |8192
-|--edge-types |Comma-separated edge types |All
+|--edge-types |Comma-separated edge type names, matched case-insensitively |All
 |--out |Output file path |stdout
 |--format |Output format: `json` (default versioned envelope), `adg` (bare document array), `llm`, `aden`; `--human` selects `llm` |json
 |--silent |Skip intro, output only context |false
-|--auto |Adjust budget based on relevance |false
-|--strict |Never exceed budget |false
+|--auto |Enable heuristic routing and budget growth |false
+|--strict |Cap serialized stdout to four bytes per budget unit |false
 |--select |Query-aware: gather the neighborhood then select to budget by relevance to `--from` (reaches answers behind low-priority members; an off-topic-safety gate falls back to the structural walk when no good match exists) |false
 |--inspect |Show what would be included |false
 |--include-tag |Include content with this tag |—
@@ -348,19 +449,37 @@ verification state, and text; text formats append an equivalent source block.
 Changed or out-of-project files are omitted instead of pairing stale ranges with
 current code.
 
+`--budget` governs assembly content by default. JSON serialization adds
+metadata and escaping. `--strict` caps the complete serialized stdout
+response at four UTF-8 bytes per budget unit and disables `--auto`. It
+requires a budget of at least 15. If the selected format cannot fit,
+the command may exit successfully with a minimal JSON receipt containing
+`incomplete: true`, even when you requested a bare array or text. Check
+for this receipt before treating stdout as assembled context. Increase
+the budget or request a smaller neighborhood if you need more evidence.
+
+For a file under the same cap, capture stdout without changing its encoding
+or adding a newline. The CLI rejects `--out` and `--inspect` with `--strict`.
+
+[[query-command]]
 === query
 
-Query the knowledge graph from a unique natural symbol name, module alias, or canonical anchor and emit JSON. Ambiguous names return deterministic candidates rather than selecting one.
+Query the knowledge graph from a unique natural symbol name, module alias,
+or canonical anchor and emit JSON. For an ambiguous name, the CLI exits
+with an error and lists candidate anchors on stderr. MCP returns
+`error.code: "ambiguous_symbol"` with candidates in its tool error body.
+Use `locate` to check each candidate's file and line, then retry the same
+query mode with the intended anchor.
 
 [source,bash]
 ----
 # Reachable nodes
 aden query --from resolve_anchor_detailed --depth 2
 
-# Backlinks (everything referencing this symbol)
+# Incoming graph relationships
 aden query --backlinks resolve_anchor_detailed
 
-# Impact analysis (transitive closure)
+# Outgoing dependencies
 aden query --impact resolve_anchor_detailed
 
 # Human table output
@@ -371,10 +490,12 @@ aden query --human --from mod-aden-core
 |Flag |Description
 
 |--from |Starting natural symbol name, module alias, or canonical anchor
-|--depth |BFS traversal depth
-|--backlinks |Find all documents referencing this symbol or anchor
+|--depth |BFS traversal depth. Default: 3
+|--backlinks |Follow incoming references within the requested depth
 |--impact |Find transitive closure from this symbol or anchor over dependency edges
 |--edge-type |Restrict traversal to a single edge type (e.g. `Uses`, `Calls`)
+|--max-results |Cap returned items, including the starting symbol. Default: 1000
+|--exclude-tests |Skip traversal neighbors classified as tests
 |--format |Output format: `json` (default), `table`
 |===
 
@@ -383,10 +504,33 @@ aden query --human --from mod-aden-core
 may carry several parallel edges of different types; a neighbor is kept when
 *any* edge between the pair matches the filter.
 
-`--backlinks` returns every node with an incoming edge to the anchor (all direct
-referencers, regardless of edge type); narrow it to one relationship with
-`--edge-type`. `--impact` traverses downstream dependency edges (`Uses`, `Calls`,
-`Implements`, `Mutates`).
+`query` accepts one edge type, for example `--edge-type Calls`.
+`asm` and `ask` accept comma-separated lists through `--edge-types`.
+Names are case-insensitive. An unknown name causes the command to fail
+even when other names in the list are valid.
+
+`--backlinks` follows incoming relationships. For direct callers, use
+`--backlinks <anchor> --edge-type Calls --depth 1`. `--impact` (alias
+`--dependencies`) follows outgoing dependency edges within the requested depth.
+Check the result's truncation and coverage before drawing conclusions.
+
+JSON includes the starting symbol at `depth: 0`, so
+`--max-results 10` allows at most nine other items. Depth zero limits the
+walk to the starting symbol. A zero result cap returns no items and reports
+truncation.
+
+Check `returned`, `limit`, and `truncated`. A capped response can exit
+successfully. `query` has no page cursor. If you need more of the traversal,
+raise `--max-results`; if you need fewer kinds of relationships, narrow the
+edge type or depth. An offered `understand` action can help inspect a
+returned relationship or the starting symbol. It retrieves a new view
+instead of continuing the capped traversal.
+
+Use `--exclude-tests` when you want to focus on production relationships.
+It skips neighbors classified as tests, including traversal through those
+neighbors, while retaining the requested starting symbol. Leave it off
+when looking for tests that exercise a change. Test classification is
+heuristic. A filtered lookup cannot establish test coverage or absence.
 
 [[findings-command]]
 === findings
@@ -430,32 +574,39 @@ aden findings --check
 ----
 
 Use exact project-relative paths with forward slashes and inclusive, 1-based
-lines. Each finding ID must be unique and contain 1 to 64 ASCII letters,
+lines. `--line` requires `--file`. Each finding ID must be unique and contain 1 to 64 ASCII letters,
 digits, hyphens, or underscores. Each evidence entry uses `supports`,
 `contradicts`, or `tests`. The manifest supports up to 128 claim and evidence
 spans and 64 KiB. Omit `--line` to match anywhere in a file. Pass a project
 directory as the optional positional argument when working outside the root.
 
-The JSON response records the authored direction from evidence to claim even
-when you search from the claim. `current` means the pinned whole-file hashes
-match and the ranges exist. An unrelated edit or a line-ending change in a
-pinned file can also invalidate the hash. An edited, unavailable, excluded, or
-out-of-range source marks the finding `needs_review`. Review both passages and
-their relationship before updating the hashes. `tests` records what a test is
-intended to cover. Findings are read directly from the manifest, independently
-of the generated graph used by `query` and `view`.
+The JSON response records `edge_direction: "evidence_to_claim"` even when
+you search from the claim. A match on either end returns the whole finding,
+including all its evidence spans. The `claim` and `evidence` entries give
+locations and per-span states. Use those locations with <<read-command>> to
+open the passages themselves. A valid manifest with no matching spans
+returns an empty `findings` array. A missing or unreadable manifest is a
+command error.
+
+`current` means the pinned whole-file hashes match and the ranges exist.
+Even an edit outside the range or a line-ending change can invalidate a hash.
+When a finding says `needs_review`, inspect which span is `changed`,
+`unavailable`, or `range_unavailable`. Review the passages and their
+authored relationship before updating the manifest. The command reads
+the manifest and source directly without refreshing the graph.
 
 Use `--check` in a script or CI job to require at least one matching finding,
 current source for each match, and zero authored `contradicts` links. File and
-line filters limit the check to their matches. The exit status is `0` when the
+line filters select findings. The gate checks all spans in each selected
+finding, including spans outside the filter. The exit status is `0` when the
 check passes and `1` when a finding needs review, records a contradiction, or
 the selection is empty. A `contradicts` link blocks the check even if both
 passages are `current`. The JSON `gate` object reports `ok`, `matched`,
 `needs_review`, and `contradictions`. Each count is a count of findings. Human
 output includes the same counts and a verdict after the linked passages.
-Use the ordinary `aden findings` command to inspect the links without applying
-the gate. Pair the gate with executable assertions for claims about runtime
-behavior.
+Use ordinary `aden findings` to inspect links without applying the gate.
+For runtime claims, pair the gate with executable assertions. A `tests`
+link records authored intent and carries no test result.
 
 === ask
 
@@ -486,7 +637,7 @@ aden ask "Explain the parser" --intent impact
 aden ask "Explain the parser" --depth 4
 aden ask "Explain the parser" --edge-types "Calls,Uses"
 
-# Custom model
+# Opt in to an answer from Ollama
 aden ask "Explain the parser" --model ollama:llama3
 
 # Routing transparency: top candidates, scores, tiebreak, intent, fallback
@@ -514,6 +665,13 @@ symbol (`cmd_*`/`run_*` conventions) ahead of prose mentions. `--human` emits on
 narrowing guidance. `--strict` caps the complete serialized response in either mode; at
 very small JSON budgets, optional routing metadata is omitted before evidence is
 truncated.
+
+With `--model`, Aden instead prints the model's response as text. It sends
+your question and the assembled repository context to that provider.
+`ollama:<name>` invokes `ollama run`. `openai:<name>` uses `curl` and
+requires `OPENAI_API_KEY`. The context budget still applies to retrieval.
+Use the default retrieval output when you need a bounded JSON response.
+The CLI rejects `--model` together with `--strict`.
 
 For an implementation question, name the action and the thing it affects.
 For example, ask where the application publishes a snapshot, or ask where it
@@ -548,12 +706,12 @@ therefore bypasses the question-shape guard.
 |--intent |Override intent classification (`debug`, `usage`, `explain`, `refactor`, `impact`, `list`, `compare`, `count`, `general`) |auto
 |--depth |Override BFS traversal depth |intent-driven
 |--edge-types |Override edge types (comma-separated) |intent-driven
-|--model |Custom LLM model string (e.g. `ollama:llama3`) |—
+|--model |Send retrieved context to a model and print its answer |Off
 |--explain |Print routing transparency: top candidates with scores, the tiebreak decision, intent, overview signal, and any fallback swap |false
 |===
 
 NOTE: When built with the `dense` feature, `ask`'s anchor routing uses hybrid
-(BM25 + dense embedding) retrieval — see the note under xref:commands.adoc#_search[search].
+(BM25 + dense embedding) retrieval — see the note under <<search-command>>.
 A question that resolves to a thin stub broadens to the resolved symbol's
 *functional community* (see xref:commands.adoc#_communities[communities]) rather
 than the whole project root.
@@ -595,11 +753,14 @@ NOTE: Classification is keyword/phrase based, so phrasing matters — e.g. "blas
 radius of X" and "what depends on X" route to Impact, while an unusual phrasing
 may fall back to a more general intent. Use `--intent` to pin it. All intents
 also include the semantic edges `IsA`, `RelatesTo`, `SimilarTo`,
-`AssociatedWith`, `Explains`.
+`AssociatedWith`, `Explains`, and `Mentions`.
 
+[[search-command]]
 === search
 
-Full-text search across the knowledge graph.
+Rank indexed code and documentation by relevance. For literal working-tree
+matches, use `grep`. For an exact symbol definition, use `locate`.
+The MCP `search` tool is available on Full.
 
 [source,bash]
 ----
@@ -616,19 +777,25 @@ aden search "token budget" --json    # structured envelope
 |--limit |Max results |50
 |--offset |Compatibility pagination offset |0
 |--cursor |Continue a JSON page on the same graph revision |None
-|--doc-type |Filter: module, adr, plan, use-case |All
+|--doc-type |Filter: module, adr, plan, use-case, agent |All
 |--semantics |Include semantic relationship results |false
-|--json |Structured envelope instead of the human table |false
+|--human |Show a ranked table |false (JSON)
 |===
 
-With `--json` (or the global `-j`), `search` emits an envelope carrying explicit
-counts and pagination so a caller never has to parse the table or guess whether
-more results exist: `{total, returned, offset, truncated, results: [{anchor,
-score, snippet}], semantic: [...]}`. A truncated page also includes `next_cursor`
-and a typed `next_actions` entry. The cursor binds the next offset to the graph
-revision, query, document filter, and semantics setting; Aden returns
-`cursor_stale` with a restart action instead of silently mixing result sets.
-`--offset` remains available for compatibility and ad hoc human paging.
+Default JSON includes `total`, `returned`, `offset`, `truncated`, and
+`results` with ranked anchors. When `next_cursor` is present, replay the
+matching `next_actions[].arguments` over MCP or pass the cursor as `--cursor`
+on the CLI. Keep the same project, query, document filter, and semantics
+setting. A CLI cursor requires JSON output, which is the default.
+
+If the cursor's graph revision, query, document filter, or semantics setting
+differs, the body reports `error.code: "cursor_stale"`. A malformed cursor
+reports `cursor_invalid`. Both offer a restart action at offset zero.
+Check the JSON body even when the CLI exits successfully or MCP returns
+`isError: false`. Discard earlier pages when restarting so the collected
+results describe one revision and search. If a truncated response lacks a
+cursor, narrow the search. Use `--offset` for ad hoc paging without revision
+validation.
 
 [NOTE]
 ====
@@ -661,28 +828,35 @@ aden list --json                # structured envelope
 |===
 |Flag |Description |Default
 
-|--filter |Filter by pattern |All
+|--filter |Match a substring, or use a glob containing `*` or `?` |All
 |--verbose |Show detailed info |false
-|--semantics |Show only semantic concept nodes |false
+|--semantics |Keep anchors on either end of a semantic relationship |false
 |--limit |Max results |50
 |--offset |Pagination offset |0
-|--unlimited |No limit |false
-|--json |Structured envelope instead of the human table |false
+|--unlimited |Remove the CLI result limit |false
+|--human |Show a terminal table or list |false (JSON)
 |===
 
-With `--json` (or the global `-j`), `list` emits `{total, returned, offset,
-truncated, anchors: [...]}`. In `--verbose` mode each anchor becomes
-`{anchor, type, source}`; otherwise the array holds anchor strings.
+By default, `list` emits `{total, returned, offset, truncated, anchors: [...]}`
+as JSON. In `--verbose` mode each anchor becomes `{anchor, type, source}`;
+otherwise the array holds anchor strings. Quote glob patterns so the shell
+passes them to Aden.
+
+Anchors are sorted before paging. When `truncated` is true, keep the same
+filter and advance `--offset` by `returned`. Offset paging lacks revision
+validation. Check that the graph revision stays the same if you combine
+pages. The `--semantics` filter can retain ordinary source and documentation
+anchors that participate in semantic relationships.
 
 === grep
 
-Structure-aware content search. Unlike plain `grep`, every match is tagged with
-the symbol it lives inside, resolved from the knowledge graph — so a hit doubles
-as a graph entry point you can feed straight into `aden asm --from <symbol>`.
+Structure-aware content search. Matches can include an enclosing symbol from
+the graph. Check freshness before following its anchor with `aden asm --from`.
+During indexing, current text may carry a symbol from the previous snapshot.
 
 [source,bash]
 ----
-# Literal search (default), each hit tagged with its enclosing symbol
+# Literal search (default), with enclosing symbols where available
 aden grep "InitDefaultHelpFlag"
 
 # Regex search
@@ -704,17 +878,37 @@ aden grep "parse" --json
 |--regex |Treat PATTERN as a regular expression |false (literal)
 |-i, --ignore-case |Case-insensitive match |false
 |--symbol-only |Only report matches inside a known symbol |false
+|--exclude-tests |Exclude test/spec files and inline test modules |false
 |--limit |Max results |100
-|--json |Structured envelope (see below) |false
+|--human |Render text for a terminal |false (JSON)
 |===
 
-Output is `file:line  (enclosing-symbol): matched text`. The enclosing symbol
-resolves with bare-name lookup, so `aden asm --from <symbol>` expands it.
+Human output is `file:line  (enclosing-symbol): matched text` when a symbol
+is available. To follow the hit, use its canonical `anchor` from JSON.
+A bare name can be ambiguous.
 
-With `--json` (or the global `-j`), `grep` emits an envelope rather than a bare
-array — `{total, returned, truncated, matches: [{file, line, symbol, anchor,
-text}]}` — so a program reads the total and truncation state as data instead of
-the human "... and N more" footer.
+The default JSON envelope includes `total`, `returned`, `truncated` and
+`matches`. The counts are matching lines. If a line contains the pattern
+more than once, Aden returns one hit with offsets for the first match.
+Each hit includes `file`, `line`, a text preview and nullable `symbol` and
+`anchor` fields. Pass an existing file or subtree after the pattern to narrow
+the text search.
+
+A successful CLI search can have `total: 0` and an empty `matches` array.
+Check the counts instead of using the exit status to detect a match. If
+you used `--symbol-only`, retry without it to check for matching lines
+outside known symbol spans.
+
+`text_truncated` marks a clipped line preview. It can be true when all
+matching lines were returned. Use `read` on the reported file and line for
+the surrounding source. Match offsets are zero-based UTF-8 byte positions
+in the original line, with exclusive ends. For the visible part of a match,
+intersect its range with the preview's byte range and subtract
+`text_start_byte`.
+
+`grep --exclude-tests` filters matching lines in recognized test files
+and indexed test regions. Use an unfiltered search when test references
+are relevant to the task.
 
 [IMPORTANT]
 ====
@@ -722,9 +916,11 @@ the human "... and N more" footer.
 those file contents are safe to expose to the terminal or agent transport.
 ====
 
+[[locate-command]]
 === locate
 
-Find symbol definitions or call sites. Results may include raw source snippets;
+Find symbol definitions or callers recorded in the graph. Results may
+include raw source snippets;
 `locate` does not redact secrets from working-tree content.
 
 [source,bash]
@@ -732,11 +928,11 @@ Find symbol definitions or call sites. Results may include raw source snippets;
 # Find definition
 aden locate --symbol assemble
 
-# Find call sites
+# Find direct caller symbols of a unique target
 aden locate --caller-of assemble
 
-# With context
-aden locate --symbol assemble --show-context 5
+# Show surrounding source in the terminal
+aden locate --symbol assemble --show-context 5 --human
 
 # JSON output is the default; -j and --format json remain compatible
 aden locate --symbol assemble --format json
@@ -749,19 +945,48 @@ aden locate --symbol Error --limit 10
 |Flag |Description |Default
 
 |--symbol |Find definition of this symbol |—
-|--caller-of |Find call sites of this symbol |—
-|--format |Output format: `plain` (default), `json` |plain
-|--show-context |Include N lines of context |—
+|--caller-of |List distinct symbols with a stored call to the target |—
+|--human |Show terminal output |false (JSON)
+|--format |Compatibility option. `json` explicitly selects JSON, including with `--human`. |—
+|--show-context |Show surrounding source in the human definition view |—
 |--limit |Max results |50
 |===
 
 JSON output includes `{mode, match_kind, total, returned, truncated, items}`.
-Symbol lookups also include `resolution` with an exact, unique, ambiguous, or
-not-found state plus canonical candidates or suggestions. Suggestions include
-bounded typo recovery and are never selected automatically. `match_kind`
-distinguishes definitive or ambiguous definitions, symbol suggestions, full-text
-fallback, call edges, and a missing caller target. The `items` field remains stable for existing consumers while
-totals make result limits explicit.
+In symbol mode, check `resolution.state` before using an item as the target.
+
+[cols="1,2",options="header"]
+|===
+|State |Next step
+|`exact` or `unique`
+|Use `resolution.anchor` for an explicit source or graph lookup.
+|`ambiguous`
+|Inspect `resolution.candidates` and choose an anchor. A one-row result cap can hide other definitions.
+|`not_found`
+|Inspect `resolution.suggestions` for possible typos, or use `grep` for an independent text lookup.
+|===
+
+`match_kind` describes the entries returned in `items`. A
+`full_text_fallback` can return related documents and still report
+`resolution.state: "not_found"`. Typo suggestions may also accompany
+this fallback. Use `total`, `returned` and `truncated` to check whether
+the result cap omitted rows.
+
+In caller mode, each row gives the caller's anchor and definition location.
+`start_line` is where the caller is declared. Several calls within the same
+function still produce one row. Use `grep` scoped to the caller's file and
+verify the call expressions in source when you need their exact lines.
+
+Check `match_kind` for an empty caller result. `target_not_found` means Aden
+could not resolve the requested target. An empty `call_edges` result means
+the resolved target had no stored direct callers. Check source text and the
+analysis limits before drawing a conclusion from either result.
+
+When `--caller-of` receives an ambiguous name, it combines callers of the
+matching definitions. To isolate one, resolve it with `locate --symbol`
+and pass the exact returned anchor to `--caller-of`. Over MCP, the
+corresponding arguments are `symbol` and `caller_of`. Use one per request.
+When both are supplied, definition mode takes precedence.
 
 === communities
 
@@ -775,7 +1000,7 @@ targets. Language-agnostic (operates on the graph aden builds for any language).
 aden communities                      # clusters in the current project
 aden communities --min-size 5         # hide small clusters (default min 2)
 aden communities --resolution 2.5     # finer, smaller clusters (default 1.0)
-aden communities --limit 10 --json    # cap output; machine-readable
+aden communities --limit 10 --summary # short previews for orientation
 ----
 
 |===
@@ -784,27 +1009,33 @@ aden communities --limit 10 --json    # cap output; machine-readable
 |--min-size |Only show communities with at least N members |2
 |--limit |Max communities shown |30
 |--resolution |Granularity (>1.0 = more, smaller clusters) |1.0
-|--json |Structured output instead of the human list |false
+|--summary |Return a short `sample_members` preview instead of `members` |false
+|--max-members |Cap JSON members per community. Use 0 for no member cap. |50
+|--human |Show the terminal report |false (JSON)
 |===
+
+The default JSON stores communities in `items`. Top-level `truncated`
+describes the community list. Check each item's `size` and
+`members_truncated` for member coverage. A summary is for orientation. Use an
+exact anchor from it to inspect source or graph relationships.
 
 Algorithm: deterministic multi-level modularity optimization (Louvain). Also
 available as the MCP `communities` tool.
 
 === viz
 
-Export a slice of the knowledge graph as a *text diagram* — Mermaid, Graphviz DOT,
-an asciidoctor-diagram block, or JSON — for docs, PR comments, or CI. aden emits the
-diagram *source* and never bundles a renderer: you (or asciidoctor / graphviz /
-mermaid) render it, which keeps aden offline and deterministic. Language-agnostic.
+Export a slice of the knowledge graph as JSON or diagram source. For a
+diagram, use `--human` with the desired `--format`. Render the result with
+Mermaid, Graphviz, or Asciidoctor Diagram.
 
 [source,bash]
 ----
-aden viz cmd_understand                        # blast radius (dependents at risk), Mermaid
+aden viz cmd_understand --human                # blast radius (dependents at risk), Mermaid
 aden viz cmd_understand --mode reach           # dependencies it relies on (downstream reach)
 aden viz cmd_understand --mode connectivity    # both directions (callers + callees)
-aden viz --mode communities --format dot       # functional clusters as DOT cluster_* boxes
-aden viz cmd_understand --depth 3 --format dot # deeper view, Graphviz DOT
-aden viz cmd_understand -j                      # JSON seam (-j aliases --format json)
+aden viz --mode communities --human --format dot       # functional clusters as DOT cluster_* boxes
+aden viz cmd_understand --depth 3 --human --format dot # deeper view, Graphviz DOT
+aden viz cmd_understand                         # JSON
 ----
 
 The first argument is a symbol — a bare name like `cmd_understand` or a full
@@ -815,7 +1046,7 @@ The first argument is a symbol — a bare name like `cmd_understand` or a full
 
 |--mode |View: `blast` (dependents at risk if the anchor changes — agrees with `impact-diff`), `reach` (dependencies it relies on — agrees with `query --impact`), `connectivity` (both directions), `communities` (clusters), or `graph` (whole-graph view model, JSON-only) |blast
 |--depth |Max hops to include (blast/reach/connectivity) |2
-|--format |Output: `mermaid`, `dot`, `asciidoc`, or `json` |mermaid
+|--format |With `--human`, select `mermaid`, `dot`, `asciidoc`, or `json` |JSON normally, Mermaid with `--human`
 |--full |For `--mode graph`: emit the whole graph with no importance cap |false
 |--scope <SUBDIR> |Restrict to sources under this project-relative path (e.g. `net/`) — slices and community detection run on the subtree |
 |--resolution <GAMMA> |Community-detection resolution γ (default `1.0`; higher = finer clusters) |1.0
@@ -838,108 +1069,41 @@ interactive viewer slices client-side for its lenses.
 
 === view
 
-Render a graph slice as an *interactive, offline* browser page and open it. Reuses
-`viz`'s JSON slice, inlines it plus a vendored graph library into one self-contained
-HTML (no CDN, no runtime network), and opens it in your default browser. Built in by
-default (the `view` cargo feature is on); disable with `--no-default-features`.
+Export a self-contained HTML relationship browser. This command requires an
+opt-in build, for example `cargo build --release -p aden-cli --features view`.
+For text diagram or JSON export from a standard build, use `aden viz`.
+
+With the viewer-enabled binary, run these commands from an indexed checkout:
 
 [source,bash]
 ----
-aden view                                       # lightweight static relationship browser (default)
-aden view --simple                              # explicitly choose the default simple view
-aden view --2d                                  # interactive graph + full git-history replay
-aden view --3d                                  # orbital 3D graph
-aden view cmd_understand                        # blast radius centred on a symbol
-aden view --mode communities                    # community overview → click to drill in
-aden view cmd_understand --mode connectivity    # callers + callees
-aden view --replay --max 200                     # cap the replay to the last 200 commits
-aden view cmd_understand --no-open --out g.html  # just write the file (CI / remote)
-aden view cmd_understand --editor zed            # 'open in editor' uses Zed
+aden view
+aden view cmd_understand --mode connectivity
+aden view cmd_understand --no-open --out relationships.html
 ----
 
-A bare `aden view` (no anchor) opens the complete graph in the *Simple view* described
-below. Use `--2d` for the interactive graph, `--3d` for the orbital graph, or
-`--replay` for the 2D history view. No saved setting is needed for the simple default.
-
-`aden view --2d` also carries the git-history activity log, so ▶ replay walks the entire
-project populating from the first commit. Big commits reveal in bounded batches so growth
-stays smooth. Every anchor and relationship is retained in the offline graph; density
-only controls what is drawn. The counter reports visible versus loaded nodes, and
-*All symbols* clears display filters to reveal the full graph. Search includes every
-loaded anchor and reveals a selected symbol's neighborhood even when density hid it.
-Source previews are retained for the 1,500 highest-ranked nodes on large exports;
-source locations and editor links remain available for the other indexed symbols.
-
-`aden view` (or `aden view --simple`) opens a plain relationship browser. It retains the
-dark theme by default; light mode is an explicit toggle saved in the browser. It keeps the
-complete graph, searches names, anchors and files, and shows incoming → selected →
-outgoing relationships in a static diagram. Neighbors and relationship rows are
-paged, so large graphs remain readable without hiding access to any relationships.
-It uses no graph library, animation loop or force simulation, and skips community
-clustering and git-history collection for whole-graph exports. The regular 2D
-viewer also links to a generated *Simple view* beside its HTML file.
-
-In the simple view, `/` searches, `j` / `k` select relationships, `g` / `G` jump to
-the first / last relationship, `l` or Enter follows it, `h` goes back, and `y` copies
-the anchor. `?` shows keyboard help. Direction, relationship type and structural
-edge filters are available above the diagram.
-Following a relationship brings the new symbol's heading into view. Back restores
-the previous filters, selected row, page and scroll position. Source paths distinguish
-symbols with the same name in search results and relationship rows.
-Browser Back/Forward also navigates symbol visits in Simple view. The links between
-the regular viewer and its Simple view preserve the selected anchor. Both viewers
-rank exact names and anchors ahead of prefixes and broader text matches.
-Simple exports omit replay history and duplicate anchor indexes; all exported
-nodes and relationships remain available. The page states whether it contains the
-whole graph or a bounded slice.
+With no anchor, the default view shows the project graph. Pass a symbol name
+or exact anchor to center the view on that symbol. The browser searches names,
+anchors, and paths, and shows incoming and outgoing relationships. Source
+links use the configured editor. Press `?` for keyboard help.
 
 |===
-|Flag |Description |Default
+|Flag |Description
 
-|--mode |`graph` (whole graph; the bare-`view` default), `blast` (dependents at risk), `reach` (dependencies), `connectivity`, or `communities` (overview with click-to-drill) |blast¹
-|--depth |Max hops (blast/reach/connectivity) |2
-|--simple |Static relationship browser; cannot combine with `--2d`, `--3d`, or `--replay` |default view
-|--2d |Interactive graph with lenses, filters, and replay controls |false
-|--3d |Orbital 3D graph; cannot combine with `--2d` |false
-|--replay |Graph the git history: the graph is the symbols touched across commits, and a ▶ replay (scrubber, speed, date, item count) plays the project *populating* over time — nodes appear as commits introduce them |false
-|--max |Replay: commits to include, oldest→newest (`0` = entire history) |0
-|--editor |Editor for "open in editor" links: `auto` (probe PATH for code/codium/cursor/zed/idea and use the first installed), `vscode`, `cursor`, `vscodium`, `zed`, `idea`, or a custom `{file}`/`{line}` URI template |auto
-|--no-open |Write the HTML but do not open a browser |false
-|--out |Output HTML path |a temp file
+|--mode |Choose `graph`, `blast`, `reach`, `connectivity`, or `communities`
+|--depth |Requested hop limit for a slice. The viewer uses at least 3 hops.
+|--scope |Restrict the view to a project-relative subtree
+|--resolution |Community-detection resolution (default 1.0)
+|--editor |Choose the editor for source links (default `auto`)
+|--no-open |Write the HTML without launching a browser
+|--out |Set the output path. The default is a file in the temporary directory.
 |===
-
-¹ The `--mode` flag defaults to `blast`, but a bare `aden view` with no anchor opens the
-whole-graph view (it has no single symbol to centre on).
-
-The interactive 2D page is dark, community-coloured, and degree-sized; hover for the short symbol
-name, click for details, and *right-click a node* (or use the panel link) to open its
-source at the right line in your editor via a `vscode://file…`-style URI — the browser
-routes the scheme to the desktop app, so no server is involved. The community view is
-*hierarchical*: clicking a cluster expands into its connected core, with a `← back`
-control. The 2D viewer has keyboard navigation built in:
-
-|===
-|Keys |Action
-|`/` |Focus search; arrows or Ctrl+N / Ctrl+P choose a result, Enter follows it
-|`h j k l` |Pan the canvas when the detail panel is closed
-|`j / k`, `g / G` |Next / previous, first / last relation in the detail panel; collapsed groups expand as needed
-|`Enter` or `l`, `h` |Follow the selected relation, return to the previous symbol
-|`gg` or `f`, `ga` |Fit the graph, reveal all loaded symbols
-|`+ / -`, `L` |Zoom in / out, toggle symbol labels
-|`x / r / c` |Focus blast radius / dependencies / connectivity around the selected symbol
-|`Esc`, `?` |Dismiss the current layer, open keyboard help
-|`H`, `o`, space |Hide UI, open selected symbol in editor, play / pause replay
-|===
-
-Shortcuts do not intercept normal typing or native control activation. The density
-slider, region buttons, and *Labels* control offer the same exploration by mouse.
-Cross-platform: the browser opener and editor URIs work on Linux, macOS, and Windows.
 
 === timeline
 
 Time-travel viewer: bake every historical version of a file into a self-contained,
 offline HTML page. Client-side JS handles comparison — no server required, works
-from `file://`. Gated behind the `view` feature (on by default).
+from `file://`. Requires a build with the opt-in `view` feature.
 
 [source,bash]
 ----
@@ -980,14 +1144,15 @@ with clear error messages. Renames are followed via `git log --follow`.
 
 === impact-diff
 
-Map a `git diff` to the symbols it touches and report the *blast radius* — every
-symbol reachable downstream — before you commit. Reuses the same impact traversal
-as `query --impact`; only the diff→symbol mapping is new.
+Map changes in a Git diff to indexed symbol spans. Starting from each touched
+symbol, traverse incoming dependency edges to find potentially affected
+symbols. `query --impact` traverses the same edge types in the outgoing direction.
 
 [source,bash]
 ----
-aden impact-diff                   # uncommitted working-tree changes
+aden impact-diff                   # unstaged changes to tracked files
 aden impact-diff --staged          # staged changes (git diff --cached)
+aden impact-diff --since HEAD      # tracked working-tree changes versus HEAD
 aden impact-diff --since HEAD~1    # changes vs a ref (HEAD~1, main, a tag…)
 aden impact-diff --since main -j   # machine-readable
 ----
@@ -995,20 +1160,26 @@ aden impact-diff --since main -j   # machine-readable
 |===
 |Flag |Description |Default
 
-|--since |Diff against this git ref instead of the working tree |working tree
-|--staged |Analyze staged changes |false
-|--json |Structured output (touched symbols, blast radius, risk) |false
+|--since |Compare the working tree to this ref, or compare the staging index to it when combined with `--staged` |None
+|--staged |Compare the staging index to HEAD or the ref given by `--since` |false
+|--human |Show a terminal summary |false (JSON)
 |===
 
-Reports each touched symbol's downstream count, the union blast radius, and a
-heuristic risk tier (downstream breadth: 0 none / ≤5 low / ≤20 medium / else
-high). A changed line that falls inside no known symbol (docs, comments, new
-files) contributes nothing. Also available as the MCP `impact-diff` tool.
+Reports each touched symbol's dependent count, the size of their union, and a
+heuristic risk tier (0 none, up to 5 low, up to 20 medium, above 20 high).
+The default comparison is the working tree against the staging index. All
+modes omit untracked files. A fully deleted file has no new-side lines to map,
+and changed lines outside indexed spans do not contribute a symbol.
 
-`--json` includes an `affected_tests` array: test-source anchors that have
-`Tests` edges into the touched symbols or their downstream reach — so you see
-at a glance which test files exercise the changed code. Human output shows up
-to 20 entries; use `--json` for the full list.
+Symbol attribution uses the project graph, which normally indexes the working
+tree. In staged mode, unstaged edits that shift lines can change which symbol
+the staged hunk maps to, or leave it without a symbol. Review the staged Git
+diff alongside the report when the working tree differs from the index.
+The MCP `impact-diff` tool requires Standard or Full.
+
+Default JSON includes `affected_tests`, the test anchors with indexed `Tests`
+edges into the touched or potentially affected symbols. Human output displays
+up to 20 entries.
 
 === overlay
 
@@ -1242,21 +1413,18 @@ aden emergency --reason "Urgent fix needed" --ttl 24h
 
 === suggest
 
-AI assistant: describe intent, get the right command.
-
-When to use: you know what you want to accomplish but not which aden command or
-flags do it. Describe the goal in plain language and `suggest` maps it to a
-concrete invocation.
+`suggest` matches keywords in a description and prints command templates.
+It emits a terminal report even when passed `--json`. Treat each template as
+a hint and check its arguments and effects before running it.
 
 [source,bash]
 ----
-aden suggest "find all tests in the project"
-aden suggest "generate docs for my code"
 aden suggest "find how X works"
 ----
 
-Example: `aden suggest "what breaks if I change this function"` points you at
-`aden query --impact <anchor>`.
+This example suggests `ask` and `search`. For a known target's potential
+dependents, use `query --backlinks <anchor>`. If you have a Git diff, use
+`impact-diff` to identify touched symbols and their incoming dependents.
 
 == Workspace Commands
 
@@ -1304,8 +1472,8 @@ Model Context Protocol integration.
 
 [source,bash]
 ----
-# Install for all platforms
-aden mcp install --all
+# Preview all supported installations
+aden mcp install --all --dry-run
 
 # Install for specific platform
 aden mcp install --platform amp
@@ -1323,20 +1491,29 @@ aden mcp uninstall --platform opencode
 aden mcp list
 aden mcp list --name aden-plan
 
-# Speak MCP JSON-RPC on stdio from this aden binary
-aden mcp stdio
-
-# Start HTTP server for CI/agents
-aden mcp serve --port 3030
+# Verify the stdio entry point
+aden mcp stdio --help
 ----
 
-Each platform reads MCP servers from its own config file and schema. `aden mcp
-install` uses the requested `--scope`, defaulting to one `user`-global server
-for every platform. At runtime that server auto-detects the active workspace, so
-it works across folders without a separate registration per repository. Use
-`--scope project` only when you deliberately want a repository-local entry. The
-installer merges the named server entry into existing configuration without
-disturbing other servers. Use `--dry-run` to inspect the change before opting in.
+Configure the MCP host to launch `aden mcp stdio` for tool calls.
+`aden mcp serve --port 3030` listens on `127.0.0.1` for HTTP discovery.
+`GET /health` reports that the listener is up. `GET /api` (or `GET /`)
+reports the Aden version and the advertised discovery endpoints.
+
+Each platform has its own configuration format. Aden defaults to
+`--scope user`. Use `--scope project` for a repository-local entry where the
+platform has one. Windsurf uses its user file even with `--scope project`.
+Use `--dry-run` to check the destination. Runtime workspace selection is
+described in <<mcp-workspace-selection>>.
+
+`mcp list` prints a terminal table, including with `--json`. It checks each
+client's user-scoped configuration for the requested server name. For Claude
+Code it falls back to the current project's `.mcp.json` if the user entry is
+absent. For other project-scoped registrations, inspect the config path
+reported by the installer. The `Configured` column reports entry presence.
+
+To remove one entry, use the same platform, scope, project directory and
+name or preset as the install. Uninstall supports `--dry-run` as well.
 
 Claude Code defaults to `user` scope, which registers one global server named
 `aden` via `claude mcp add -s user`. Running that command again from a different
@@ -1363,7 +1540,7 @@ aden mcp install --platform codex --preset verify
 |--all |Apply to all platforms, not just detected ones
 |--scope <SCOPE> |`user` (global) or `project` (local). Default: `user` for every platform; runtime workspace selection follows MCP Roots/host environment
 |--preset <PRESET> |Workflow preset: `explore` (`aden-explore`, essential), `verify` (`aden-verify`, standard), or `admin` (`aden-admin`, full)
-|--name <NAME> |Override the MCP server entry name to install, list, or uninstall. Default: `aden`
+|--name <NAME> |Override the MCP server entry name to install, list, or uninstall. Defaults to the preset name or `aden` when no preset is selected
 |--binary <PATH> |Path to the `aden` or `aden-mcp` binary to register. Default: this `aden` exe
 |--project <PATH> |Project used for local configuration during installation; runtime workspace selection follows MCP Roots/host workspace environment
 |--dry-run |Show what would change without writing files
@@ -1376,11 +1553,12 @@ aden mcp install --platform codex --preset verify
 |amp |`.amp/settings.json` or `~/.config/amp/settings.json` |JSON, `amp.mcpServers` key; project scope may require Amp approval
 |antigravity |`.agents/mcp_config.json` or `~/.gemini/config/mcp_config.json` |JSON, `mcpServers` key; see <<antigravity-mcp-setup>> for setup and compatibility notes
 |opencode |`.opencode/opencode.json` or `~/.config/opencode/opencode.json` |JSON, `mcp` key (`type: local`)
-|claude |`.mcp.json` (project-scoped) |JSON, `mcpServers` key
+|claude |`~/.claude.json` via `claude mcp add` (user) or `.mcp.json` (project) |JSON, `mcpServers` key
 |cursor |`.cursor/mcp.json` or `~/.cursor/mcp.json` |JSON, `mcpServers` key
 |codex |`.codex/config.toml` or `~/.codex/config.toml` |*TOML*, `[mcp_servers.aden]` table
 |zed |`.zed/settings.json` or `~/.config/zed/settings.json` |JSON, `context_servers` key (`source: custom`)
 |windsurf |`~/.codeium/windsurf/mcp_config.json` (user-global only) |JSON, `mcpServers` key
+|grok |`.grok/config.toml` or `~/.grok/config.toml` |TOML, `[mcp_servers.aden]` table
 |===
 
 === kickoff
@@ -1534,23 +1712,24 @@ aden watch . --restore
 
 === sync
 
-Run `gen` + `check` + `heal` (with garbage-collection) in one pass. Use this
-to reconcile the knowledge graph and doc contracts after large changes, merges,
-or when the store may have accumulated stale entries from deleted files.
+Run generation, reference checks, and a drift scan in sequence. Garbage
+collection is opt-in through `--gc`.
 
 [source,bash]
 ----
 aden sync .
-aden sync . --no-gc   # skip store garbage-collection (faster, leaves orphans)
+aden sync . --gc      # also remove orphaned contracts from the store
 ----
 
 NOTE: `sync` is for *graph reconciliation*, not the daily pre-commit loop. For
 pre-commit use `aden ready`; for the full external-tool gate use `aden ci-check`.
 
+[[understand-command]]
 === understand
 
-One-shot symbol comprehension. Replaces the manual chain of `locate` →
-`query --backlinks` → `query --impact` → `asm`.
+Get a definition, verified source when available, incoming references,
+outgoing dependencies, and bounded context for one symbol. If the name
+is ambiguous, inspect `resolution.candidates` and retry with a canonical anchor.
 
 [source,bash]
 ----
@@ -1561,90 +1740,126 @@ aden understand connect . --json
 aden understand connect . --json --profile compact-v2
 ----
 
-Direct CLI calls preserve the established `full` structured response by default.
-The opt-in `compact-v2` profile removes empty optional arrays, duplicate source
-locations, and budget bookkeeping from healthy results. It retains explicit
-`freshness: current`, the graph revision, and incoming/outgoing relationship
-directions. MCP uses `compact-v2` by default because its responses are repeatedly
-placed in model context; pass `profile=full` or `verbose=true` when diagnosing
-refresh/provenance behavior or inspecting the budget split. Stale, missing, and
-ambiguous results retain their actionable diagnostics in either profile.
+CLI JSON defaults to `full`. MCP defaults to `compact-v2`.
+Grouped relationships are labeled `output_profile: "compact-v2"`. The full
+response uses relationship arrays and omits that field. Check the lookup's
+resolution state and the shape of its relationship fields before consuming them.
 
-When available, `documentation` gives a project-relative manual or design
-document to open next. Inspect its `provenance`: an explicit documentation
-backlink is a graph relationship. A source-comment citation can come from the
-symbol itself or a same-file dependency. Its evidence identifies the citing
-symbol and dependency depth. A Markdown file citation points to the file;
-open the passage to verify that it explains the behavior.
+[cols="1,2,2",options="header"]
+|===
+|Field |Full JSON |Compact current JSON
+|`backlinks` and `impact`
+|Arrays of relationship entries with anchors
+|Groups of display names by file, with a `modules` group when present
+|Test relationships
+|Entries marked `is_test: true`
+|`test_backlinks` and `test_impact` when present, with counts and up to 12 displayed names per summary
+|Freshness
+|Versioned `context_receipt` with compatibility fields at the top level
+|Freshness and available revision in `context_receipt`
+|===
 
-Returns in a single report:
-- Anchor resolution and definition location
-- Backlinks — who calls / references this symbol
-- Impact — what this symbol calls downstream
-- Assembled context block within `--budget` tokens (default 4000)
-- *Other definitions* — when the symbol name is defined in more than one place,
-  lists the alternate anchors so you can re-run on a fuller anchor (mirrors `ask`'s
-  ambiguous-match notes)
+For canonical relationship anchors, use `--profile full` in the CLI or
+`profile: "full"` on Standard or Full MCP. Display names in compact
+groups may be ambiguous. Stale or unresolved lookups can keep their
+diagnostic shape instead of returning compact groups.
 
-`--json` emits a single object `{symbol, anchor, alternates, definition, backlinks, impact, context}`
-for programmatic use. `alternates` is an empty array when the name is unique.
+When available, `documentation` suggests project-relative documents to open.
+Inspect `provenance` and the source before citing one.
 
+[cols="1,2",options="header"]
+|===
+|Provenance |What the result identifies
+|`explicit_documentation_backlink`
+|A document anchor linked to the symbol with a stored `Documents` edge
+|`source_comment_reference`
+|A document anchor resolved from an ADR identifier in a source comment
+|`source_comment_file_reference`
+|A Markdown file path. A cited heading fragment can appear in `evidence.reference` without a resolved anchor.
+|===
+
+For comment references, `evidence.anchor` identifies the citing symbol.
+`evidence.dependency_depth: 0` is the target itself. A positive depth
+indicates a same-file dependency. Read the cited passage to establish
+whether it applies to the target.
+
+The suggestions are bounded. To inspect stored documentation backlinks
+directly, run `aden query --backlinks <anchor> --edge-type Documents --depth 1`.
+That query can return links missing from the `documentation` field.
+
+`--budget` governs the source and context content using the four-byte
+estimate (default 4000). Inspect `source.state` and any continuation before
+assuming the response contains the entire definition. A clipped source
+object can have empty text and a continuation at the start of the definition.
+Use its `continuation` with `read` to retrieve the verified source.
+
+[[status-command]]
 === status
 
-Show project health status at a glance. Takes only an optional `[DIR]`
-(default `.`). Use `--json`/`-j` for a machine-readable envelope (MCP Phase 2B).
+Show the selected store, snapshot path when present, indexing coverage,
+and orphan summary. The optional directory defaults to `.`.
+JSON is the default. Use `--human` for a terminal summary.
 
 [source,bash]
 ----
 aden status
-aden status .
-aden status --json
+aden status --human .
 ----
 
-Prints a compact summary:
-- the project path
-- the active `.aden` store path
-- an active store writer on `store.lock`, if any (pid + hold time; see <<adr-011>>)
-- the read snapshot path (`graph.snapshot`), when published by the last `gen`
-- a health-score percentage with an emoji (✅ / ⚠️ / ❌)
-- an orphan-document count
+After indexing, `health_score` is the share of distinct graph anchors
+that are free of actionable orphan findings. `health` is that score rounded
+to a percentage. Before indexing, both fields are `null`.
 
-`--json` emits `store_writer` (holder pid + `held_secs`, or absent),
-`store_writer_state` (`none`, `active`, `stale`, `malformed`, or `unreadable`), and
-`read_snapshot` (path when the file exists) alongside health, orphan, and policy fields.
+Status inspects the existing graph. `result.freshness_outcome` stays
+`not_evaluated` even if you pass the global `--require-fresh` flag to
+`status`. Pass the flag to the lookup itself, for example
+`aden locate --require-fresh --symbol checkout`, and inspect its receipt.
+For validation findings, use the relevant project check and its result.
+
+`store_writer` describes the lock holder when known, including its PID and
+`held_secs`. For generation progress or a terminal job outcome, use
+`aden jobs status` or MCP `generation_status`.
 
 === diagnose
 
-Deterministic diagnostic scanner for knowledge graphs.
+Inspect structural issues such as unresolved references, duplicate anchors,
+include cycles, missing source paths, and invalid edge types. When an indexed
+code graph is available, the report can also flag coupling hotspots and
+duplicate modules.
 
 [source,bash]
 ----
 aden diagnose
-aden diagnose .
-aden diagnose --format json
+aden diagnose --human .
 ----
 
-Runs comprehensive checks:
-- Missing source files
-- Broken references
-- Duplicate anchors
-- Graph consistency
+JSON is the CLI default. Inspect `issues`, `error_count`, and
+`result.outcome` to evaluate the findings. The command can report a
+`blocked` outcome and exit successfully. Use `aden check` with the required
+severity threshold when the exit code needs to gate documentation validation.
+The diagnostic report leaves `result.freshness_outcome` as `not_evaluated`.
 
 === query-adq
 
-Execute an Aden Query (.adq) script.
+Evaluate one Aden Query Language expression passed as a quoted string.
+Run these examples in the `orders.py` demo from <<getting-started>>:
 
 [source,bash]
 ----
-aden query-adq script.adq
-aden query-adq find-calls.adq src/
+aden query-adq 'node(checkout)' .
+aden query-adq 'incoming(normalize_total)' .
+aden query-adq 'where anchor~normalize_total' .
 ----
 
-Aden Query Language allows advanced graph traversal with custom filters.
+The first positional argument is the expression text. To keep it in an
+`.adq` file, read that file in your shell and pass its contents as one
+argument. `incoming` includes incoming relationship types beyond calls.
+Use <<query-command>> for typed direct callers, bounded traversal, and a
+freshness receipt. Over Full MCP, pass the expression text as `script`.
 
 == Output Formats
 
-Aden commands default to the format best suited for their intended consumer. LLM-facing commands default to stripped, token-dense prose. Human-facing commands default to human-readable output.
+Core retrieval commands default to JSON. Use `--human` for terminal output.
 
 === LLM-Facing Commands
 
@@ -1654,11 +1869,11 @@ These commands default to formats optimized for AI agents consuming context:
 |Command |Default Format |What It Means
 
 |`aden asm` |`--format json` |Versioned bounded context plus a freshness receipt; use `--human` or `--format llm` for direct prose.
-|`aden ask` |JSON |Question fit, routing confidence, bounded context, and freshness proof.
+|`aden ask` |JSON |Question fit, routing confidence, bounded context, and a freshness receipt.
 |`aden query` |`--format json` |Structured JSON for programmatic consumption.
 |===
 
-To get raw AsciiDoc from these commands (e.g. for an IDE renderer), opt in explicitly:
+Select raw AsciiDoc from `asm` or a terminal table from `query` explicitly:
 
 [source,bash]
 ----
@@ -1670,20 +1885,26 @@ aden query --from mod-aden-core --format table
 
 Render a compact, index-aware project outline. It uses the same source-discovery
 rules as `gen`, so build output, vendored dependencies, and optional ignore
-paths are omitted. Use `--symbols` for a token-lean code map: exact
-copy/pasteable symbol names and affected line ranges grouped by source file,
-without source bodies or prose-document headings. Normal symbol output is
+paths are omitted. The default JSON output is the same symbol outline as
+`--symbols`: names and indexed line ranges grouped by source file. The
+outline omits source bodies and prose-document headings. Normal symbol output is
 bounded to 768 symbols and a 12 KiB outline budget. A truncated JSON result reports total and
 returned counts plus a recovery action; rerun on a project-relative subtree or
 use global `--unlimited` explicitly. The default JSON wraps the outline in one
-string so it does not repeat field names per symbol. Use `--depth` for the
-graphical folder view and `--symbol-depth` for nested definitions there.
+string so it does not repeat field names per symbol. Use `--human` for the
+graphical folder view, `--depth` to bound its directory expansion, and
+`--symbol-depth` to show nested definitions there.
 
 Use `--files` to list all discoverable source paths, including documentation,
 configuration and files without recognized symbols. This bounded `files-v1`
 view retains project-relative paths and total/returned counts; its recovery
 actions preserve file mode. Over MCP, select it with `symbols=false`.
 `--files` conflicts with `--symbols`. See <<project-file-browsing>>.
+
+Both modes use the normal graph freshness flow. File paths are discovered
+from the working tree. Symbol outlines use indexed spans and can be empty
+before the first graph is available. Check freshness before using a symbol
+range as a starting point for a source read.
 
 [source,bash]
 ----
@@ -1708,27 +1929,11 @@ scripts/release.py:
 7-22 publish
 ----
 
-=== Human-Facing Commands
+=== Terminal Output
 
-These commands default to human-readable output:
-
-|===
-|Command |Default Format |What It Means
-
-|`aden audit` |`--format text` |Color-coded text report for terminal reading.
-|`aden locate` |`--format plain` |Human-readable symbol location with line numbers.
-|`aden list` |Table |Terminal table with anchor names.
-|`aden search` |Table |Terminal table with BM25 scores.
-|===
-
-To get machine-readable output, opt in:
-
-[source,bash]
-----
-aden audit --format json
-aden locate --symbol main --format json
-aden search "authentication" --json
-----
+`audit`, `locate`, `list` and `search` return JSON by default. Add
+`--human` to display a text report, symbol locations, anchor names,
+or ranked matches in the terminal.
 
 === How `gen` Stores Output
 

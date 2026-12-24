@@ -24,7 +24,7 @@ This is the canonical entry point for all Aden documentation. Read the document 
 |===
 |Document |What You'll Learn |Time
 
-|<<ai-integration>> |Use the focused `tree`, `grep`, `locate`, `query`, and `asm` workflow; includes <<mcp-setup>> |30 minutes
+|<<ai-integration>> |Read source, resolve symbols, and follow graph relationships; includes <<mcp-setup>> |30 minutes
 |===
 
 == For Contributors
@@ -72,25 +72,29 @@ This is the canonical entry point for all Aden documentation. Read the document 
 
 === Most Common Commands
 
+Install from a <<release-binaries,prebuilt bundle>> and run these commands
+in the `orders.py` scratch project from <<getting-started>>.
+
 [source,bash]
 ----
-# Install (builds release; installs both `aden` and `aden-mcp` to ~/.local/bin)
-./install.sh
-# NOTE: `cargo install --path crates/aden-cli` installs ONLY the `aden` binary
-# and silently omits the `aden-mcp` server. Use ./install.sh if you want MCP.
+# Read a known source range without indexing
+aden read orders.py --start-line 1 --end-line 2 --human
 
 # Compact map (reads auto-index; no init or project files)
 aden tree --human --symbols .
 
 # Structure-aware evidence and canonical symbol location
-aden grep "SessionToken"
-aden locate --symbol SessionToken
+aden grep normalize_total
+aden locate --symbol normalize_total
 
-# One bounded question about a named subsystem
-aden ask --human "Where is SessionToken validated?"
+# One bounded question about a named symbol
+aden ask --human "Where is normalize_total defined?"
 
-# Explicit backlinks / downstream impact
-aden query --impact "aden://module/<crate>/<file>#SessionToken"
+# Direct callers of a unique symbol
+aden query --backlinks normalize_total --edge-type Calls --depth 1
+
+# Outgoing calls
+aden query --impact checkout --edge-type Calls --depth 1
 
 # Optional compatibility and methodology catalog
 aden commands
@@ -101,11 +105,12 @@ aden commands
 |===
 |Category |Commands
 
-|Core navigation |`tree --symbols`, `grep`, `locate`, `understand`, `ask`, `query`, `asm`, `impact-diff`
+|Core navigation |`read`, `tree --symbols`, `grep`, `locate`, `understand`, `ask`, `query`, `asm`, `impact-diff`, `findings`
 |LLM integration |`mcp`
-|Project integration (optional) |`init`, `new`, `gen`, `check`, `status`, `view`, `doctor`, `store`
+|Project integration |`init`, `new`, `gen`, `jobs`, `check`, `status`, `doctor`, `store`
 |Methodology (optional) |`agents-md`, `overlay`, `kickoff`, `workflow`, `complete`, `heal`, `review`, `session`, `federation`, `emergency`
 |Advanced compatibility |`search`, `list`, `communities`, `viz`, `sync`, `watch`, `diagnose`
+|Browser viewers (`view` build feature) |`view`, `timeline`
 |Native-tool wrappers |`lint`, `test`, `audit`, `ready`, `ci-check`, `licenses`
 |===
 

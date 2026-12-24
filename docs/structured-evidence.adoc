@@ -39,11 +39,12 @@ that source is complete. Request a narrower literal range rather than guessing.
 
 == Atomic repair persistence
 
-Healing reuses the concrete Fjall bulk operation for one document/base pair.
-The document, base, source projection and symbol index publish in one batch.
-This replaces separate document/base writes without a new journal framework.
-The generic storage trait's default bulk operation remains non-atomic; review
-this guarantee if the concrete backend changes.
+The original implementation used a Fjall batch to publish a repaired document
+and its merge base together. On the current SQLite backend, healing uses the
+canonical bulk write in one transaction. The store updates the document and
+its derived projections together and can reconstruct the canonical base from
+the stored document. The generic storage trait's default bulk operation has
+weaker guarantees than the concrete SQLite implementation.
 
 Atomic publication and durability are separate. A rejected precommit batch
 leaves the old pair intact. A flush failure after commit means the pair is
@@ -58,7 +59,8 @@ rejection, precommit failure, reopening, and index/projection consistency.
 Actual CLI/MCP reports and installed identities are in `.tmp/structured-evidence/`
 and `.agent/session.md`. No speed or token-saving benchmark is claimed.
 
-Verified November 12, 2026: store tests, CLI unit tests, merge and continuation
+Verified November 12, 2026 against the Fjall-backed implementation: store
+tests, CLI unit tests, merge and continuation
 integrations, and the full MCP library suite passed. Independent source review
 resolved the continuation-fixture and embedded-path findings. Actual debug,
 release and installed MCP probes passed; the prior immutable binary failed the

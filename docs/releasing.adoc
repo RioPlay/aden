@@ -24,6 +24,13 @@ separately buildable features and are not implied by a standard binary bundle.
 
 The bundled installers copy the adjacent prebuilt executables; they never invoke
 Cargo and never edit PATH, shell profiles, MCP configuration, or project files.
+They default to `~/.local/bin` on Linux and macOS and
+`%LOCALAPPDATA%\Aden\bin` on Windows. Set `ADEN_INSTALL_DIR` or pass
+`--install-dir` / `-InstallDir` to select another directory. The explicit flag
+takes precedence. The installer prints the destination directory. Use the
+binary's full path to run that copy, or put the directory on `PATH` ahead of
+any older Aden install to run the new copy by name.
+
 Existing binaries require `--force` / `-Force` before replacement.
 If an upgrade fails, the installer restores any backups it can and prints
 the recovery path for backups it retains. Restart existing MCP clients after

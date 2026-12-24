@@ -5,13 +5,22 @@
 
 `aden tree --files [path]` lists discoverable source files, including documents,
 configuration files and files without recognized symbols. Paths are relative to
-the project root, even when the scope is a subtree. This is Aden's source view;
-normal exclusions still apply.
+the project root, even when the scope is a subtree. Aden's file types and
+path exclusions apply. For a file that is missing from the outline, check
+the selected scope and <<discovery-exclusions>>. A file can be absent from
+discovery and still be readable by explicit path if its contents are valid
+UTF-8 and its path passes `read` policy.
 
 Over MCP, call `tree` with `{"symbols":false}`. Omitted or true `symbols` retains
 the existing compact code-symbol outline. These modes answer different questions:
 use file browsing to find a document or configuration file, and the default mode
 to inspect code structure.
+
+To browse a subtree, pass its path. For example, from a repository use
+`aden tree --files docs`. Over MCP, pass `{"symbols":false,"path":"E:/Projects/my-repo/docs"}`
+with the actual workspace path. Returned paths still start at the project root,
+so a result such as `docs/guide.adoc` can be passed as `file` to `read` with
+the project root as `path`. See <<mcp-workspace-selection>>.
 
 File browsing returns `format: "files-v1"`, an `outline`, total and returned file
 counts, and explicit truncation state. Symbol counts are zero because this mode
@@ -19,6 +28,12 @@ does not enumerate symbols. Output is bounded by default. For a clipped listing,
 follow a narrower `next_actions` scope; those actions preserve file mode. Direct
 CLI callers can use `--unlimited` to return all discoverable paths. `--files` and
 `--symbols` conflict rather than silently selecting one.
+
+File mode discovers paths from the working tree and can return them while
+the graph is unavailable or lagging. Its `context_receipt` reports graph
+freshness. Check `scope`, `truncated`, and the file counts to interpret the
+listing. A complete symbol outline can still be empty when there are no
+indexed spans available.
 
 == Priority decision
 

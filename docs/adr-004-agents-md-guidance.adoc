@@ -7,6 +7,9 @@
 [[adr-004]]
 = ADR-004: Append-Only AGENTS.md Guidance Block
 
+For current command behavior and the optional template location, see
+<<agents-md-command>>. The design context below records the original decision.
+
 [sidebar]
 .What is an ADR?
 ****
