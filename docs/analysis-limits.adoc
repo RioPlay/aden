@@ -16,6 +16,13 @@ Generic grammar extraction supplies symbols, without call analysis. Static
 resolvers can omit macro expansion, indirect targets and runtime dispatch.
 Use source search and verified source reads when checking absence.
 
+In Python, Go, JavaScript and TypeScript, a bare call through a parameter does
+not create a direct edge to a same-named module or package function. Go,
+JavaScript and TypeScript also account for the parameters of anonymous
+functions, and Go accounts for named results. Local variables that shadow a
+function are not tracked. Identify the value passed or assigned to the
+callback when investigating its runtime target.
+
 [[macro-api-mappings]]
 == Opt-in C macro API mappings
 

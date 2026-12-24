@@ -63,7 +63,11 @@ use std::path::PathBuf;
 /// 21: Metadata hashes describe the supplied complete parser input. Reparse
 ///     legacy documents that could have captured different physical file bytes.
 /// 22: Rebuild graphs that can retain removed Calls and Tests edges.
-pub const GEN_LOGIC_VERSION: u32 = 23;
+/// 24: Reparse Python calls that previously mistook parameters for module
+///     functions with the same name.
+/// 25: Reparse Go calls whose callee is shadowed by a signature binding.
+/// 26: Reparse JavaScript and TypeScript calls shadowed by parameter bindings.
+pub const GEN_LOGIC_VERSION: u32 = 26;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]
