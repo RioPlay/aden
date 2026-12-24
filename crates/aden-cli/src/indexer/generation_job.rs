@@ -65,6 +65,22 @@ impl Paths {
     pub(super) fn has_recovery_journal(&self) -> bool {
         self.file("recovery.json").try_exists().unwrap_or(true)
     }
+    /// Observe only. An Explore reader must not take the launch gate, reconcile
+    /// an orphan, or treat launch grace or an unreadable lease as proof of work.
+    pub(super) fn has_running_worker(&self) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
+        let Ok(Some(job)) = load(self) else {
+            return false;
+        };
+        job.root == self.root
+            && job.active()
+            && matches!(
+                inspect_lock(&self.file("worker.lock")),
+                LockState::Active(holder) if Some(holder.pid) == job.worker_pid
+            )
+    }
     fn file(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
@@ -77,6 +93,7 @@ impl Paths {
             "cancel",
             "start.lock",
             "worker.lock",
+            "worker.lock.owner",
             "launch.pid",
             "recovery.json",
             "recovery.pending",
@@ -120,7 +137,10 @@ impl Paths {
     }
     fn lease_gate(&self) -> io::Result<FileLock> {
         self.validate()?;
-        FileLock::acquire_timeout(self.file("start.lock"), Duration::from_secs(2))
+        let timeout = Duration::from_secs(2);
+        #[cfg(test)]
+        let timeout = tests::gate_timeout(self, timeout);
+        FileLock::acquire_timeout(self.file("start.lock"), timeout)
     }
     fn gate(&self) -> io::Result<FileLock> {
         let guard = self.lease_gate()?;
@@ -130,6 +150,31 @@ impl Paths {
             ));
         }
         Ok(guard)
+    }
+
+    /// Worker lifecycle writes get five two-second attempts. Keep the worker
+    /// lease until publication or until there is an exit reason to reconcile.
+    fn worker_gate(&self, operation: &str) -> Result<FileLock> {
+        let mut result = self.gate();
+        for _ in 1..5 {
+            if !matches!(&result, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
+                break;
+            }
+            result = self.gate();
+        }
+        result.map_err(|error| {
+            let reason = if error.kind() == io::ErrorKind::WouldBlock {
+                format!(
+                    "Could not {operation}: generation start.lock retry budget exhausted ({error})"
+                )
+            } else {
+                format!("Could not {operation}: {error}")
+            };
+            if self.validate().is_ok() {
+                let _ = append_worker_log(self, &reason);
+            }
+            reason.into()
+        })
     }
 }
 fn now() -> u64 {
@@ -259,7 +304,7 @@ fn admit_start(paths: &Paths, status: &JobStatus, shared: bool) -> Result<bool> 
     Ok(false)
 }
 fn ensure_recovery_owner(paths: &Paths) -> Result<()> {
-    use std::io::Read;
+    use std::io::{BufReader, Read};
     #[derive(serde::Deserialize)]
     struct Identity {
         root: PathBuf,
@@ -269,7 +314,8 @@ fn ensure_recovery_owner(paths: &Paths) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let identity: Identity = serde_json::from_reader(file.take(64 * 1024 * 1024 + 1))?;
+    let identity: Identity =
+        serde_json::from_reader(BufReader::new(file.take(64 * 1024 * 1024 + 1)))?;
     if identity.root != paths.root && !portable_relocation(&paths.root)? {
         return Err("Shared store has another project's unreconciled recovery; finish that project before starting this one".into());
     }
@@ -346,7 +392,7 @@ fn interrupted_error(paths: &Paths, status: &JobStatus, phase: &str) -> String {
         .worker_pid
         .map_or_else(|| "worker".to_string(), |pid| format!("worker pid {pid}"));
     let mut message = format!(
-        "Generation {pid} stopped during phase '{phase}' at {}/{} files without recording an exit, so it was killed or aborted before it could report a reason. Restart reuses the last completed cache and reconciles interrupted work.",
+        "Generation {pid} stopped during phase '{phase}' at {}/{} files without publishing a terminal status. Restart reuses the last completed cache and reconciles interrupted work.",
         status.completed_files, status.total_files
     );
     if let Some(tail) = worker_log_tail(paths, 1200) {
@@ -358,6 +404,7 @@ fn interrupted_error(paths: &Paths, status: &JobStatus, phase: &str) -> String {
 
 /// Record worker panics where a caller can read them. A detached worker has no
 /// stderr, so without this a panic is indistinguishable from an external kill.
+#[cfg(not(test))]
 fn install_worker_panic_log(p: &Paths) {
     let paths = p.clone();
     std::panic::set_hook(Box::new(move |info| {
@@ -392,6 +439,14 @@ pub fn start(path: &Path) -> Result<JobStatus> {
     aden_paths::guard_creatable_root(&p.root, crate::util::creation_explicit())?;
     std::fs::create_dir_all(&p.dir)?;
     let _gate = p.gate()?;
+    // Joining our own live worker leaves recovery to that worker. Avoid
+    // parsing a potentially large recovery journal under the launch lock.
+    if let Some(s) = load(&p)?
+        && s.root == p.root
+        && live(&p, &s)
+    {
+        return Ok(s);
+    }
     ensure_recovery_owner(&p)?;
     if let Some(s) = reconcile(&p)?
         && admit_start(&p, &s, std::env::var_os("ADEN_STORE").is_some())?
@@ -444,7 +499,12 @@ pub fn start(path: &Path) -> Result<JobStatus> {
 pub fn wait_for_completion(path: &Path, budget: Duration) -> Result<JobStatus> {
     let began = std::time::Instant::now();
     let job = start(path)?;
-    let status = wait(path, &job.job_id, budget.saturating_sub(began.elapsed()))?;
+    let status = wait(
+        path,
+        &job.job_id,
+        budget.saturating_sub(began.elapsed()),
+        |_| {},
+    )?;
     if status.state == "completed" {
         return Ok(status);
     }
@@ -458,7 +518,12 @@ pub fn wait_for_completion(path: &Path, budget: Duration) -> Result<JobStatus> {
 }
 /// Poll one resolved job without repeating root discovery or mutating metadata.
 /// Publication is atomic, and active jobs block storage configuration changes.
-pub(super) fn wait(path: &Path, job_id: &str, budget: Duration) -> Result<JobStatus> {
+pub(super) fn wait(
+    path: &Path,
+    job_id: &str,
+    budget: Duration,
+    mut observe: impl FnMut(&JobStatus),
+) -> Result<JobStatus> {
     let p = Paths::new(path);
     let deadline = std::time::Instant::now() + budget;
     loop {
@@ -472,8 +537,10 @@ pub(super) fn wait(path: &Path, job_id: &str, budget: Duration) -> Result<JobSta
             if current.job_id != job_id {
                 return Err("Generation job changed; retry the command".into());
             }
+            observe(&current);
             return Ok(current);
         }
+        observe(&status);
         if !status.active() || std::time::Instant::now() >= deadline {
             return Ok(status);
         }
@@ -501,10 +568,14 @@ struct Context {
     status: JobStatus,
 }
 static CONTEXT: OnceLock<Mutex<Option<Context>>> = OnceLock::new();
-pub(super) fn is_worker() -> bool {
-    CONTEXT
-        .get()
-        .is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+pub(super) fn is_worker_for_store(store: &Path) -> bool {
+    let generation_dir = store.with_extension("generation");
+    CONTEXT.get().is_some_and(|c| {
+        c.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|context| context.paths.dir == generation_dir)
+    })
 }
 /// Generation calls this at safe stage boundaries. Never interrupts an atomic batch.
 pub(super) fn checkpoint(
@@ -519,30 +590,27 @@ pub(super) fn checkpoint(
     let Some(c) = context.as_mut() else {
         return Ok(());
     };
-    // Active jobs prevent configuration changes. Keep per-file checkpoints
-    // local rather than repeatedly spawning root discovery processes.
-    let _gate = c.paths.lease_gate()?;
-    if std::fs::read(c.paths.file("cancel")).ok().as_deref() == Some(c.status.job_id.as_bytes()) {
-        return Err("generation cancelled at safe checkpoint".into());
-    }
-    let changed = c.status.phase != phase;
     if let Some(v) = completed {
         c.status.completed_files = v;
     }
     if let Some(v) = total {
         c.status.total_files = v;
     }
-    if !changed && now().saturating_sub(c.status.updated_ms) < 250 {
+    if c.status.phase == phase && now().saturating_sub(c.status.updated_ms) < 250 {
         return Ok(());
+    }
+    // Progress writes can be skipped while another caller owns the gate.
+    // Check cancellation at the next publication or when the worker exits.
+    let _gate = match c.paths.lease_gate() {
+        Ok(gate) => gate,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if std::fs::read(c.paths.file("cancel")).ok().as_deref() == Some(c.status.job_id.as_bytes()) {
+        return Err("generation cancelled at safe checkpoint".into());
     }
     c.status.phase = phase.to_owned();
     c.status.updated_ms = now();
-    if let Some(v) = completed {
-        c.status.completed_files = v
-    }
-    if let Some(v) = total {
-        c.status.total_files = v
-    }
     save(&c.paths, &c.status)?;
     // The event log is a bounded ring, independent of uncontrolled stderr output.
     let log = c.paths.file("events.log");
@@ -567,6 +635,7 @@ pub fn run_worker(path: &Path, job_id: &str) -> Result<()> {
     }
     let p = Paths::new(path);
     p.validate()?;
+    #[cfg(not(test))]
     install_worker_panic_log(&p);
     let _ = append_worker_log(
         &p,
@@ -575,7 +644,7 @@ pub fn run_worker(path: &Path, job_id: &str) -> Result<()> {
     let lease = FileLock::acquire_timeout(p.file("worker.lock"), Duration::ZERO)?;
     let mut s;
     {
-        let _gate = p.gate()?;
+        let _gate = p.worker_gate("record worker startup")?;
         s = load(&p)?.ok_or("Missing generation job")?;
         if s.job_id != job_id || s.root != p.root {
             return Err("Superseded generation job or project identity mismatch".into());
@@ -633,7 +702,8 @@ pub fn run_worker(path: &Path, job_id: &str) -> Result<()> {
     if let Some(c) = context.take() {
         s = c.status;
     }
-    let _gate = p.gate()?;
+    drop(context);
+    let _gate = p.worker_gate("publish terminal status")?;
     let cancelled = std::fs::read(p.file("cancel")).ok().as_deref() == Some(job_id.as_bytes());
     if result.is_ok() && !cancelled {
         s.completed_files = s.total_files;
@@ -941,6 +1011,130 @@ fn quote(value: &std::ffi::OsStr) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    struct GateContention {
+        phase: &'static str,
+        attempted: bool,
+        release_after_timeout: bool,
+        holder: Option<FileLock>,
+    }
+
+    thread_local! {
+        static GATE_CONTENTION: RefCell<Option<GateContention>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn gate_timeout(paths: &Paths, timeout: Duration) -> Duration {
+        GATE_CONTENTION.with_borrow_mut(|contention| {
+            if let Some(contention) = contention {
+                if contention.attempted {
+                    if !contention.release_after_timeout {
+                        return Duration::ZERO;
+                    }
+                    drop(contention.holder.take());
+                } else if load(paths)
+                    .unwrap()
+                    .is_some_and(|s| s.phase == contention.phase)
+                {
+                    // An independent handle owns the actual OS lease for the
+                    // entire attempt. Expire its budget without a sleep.
+                    contention.holder = Some(
+                        FileLock::acquire_timeout(paths.file("start.lock"), Duration::ZERO)
+                            .unwrap(),
+                    );
+                    contention.attempted = true;
+                    return Duration::ZERO;
+                }
+            }
+            timeout
+        })
+    }
+
+    fn run_contended_worker(phase: &'static str) {
+        // The production worker context is process-wide.
+        static WORKER_TEST: Mutex<()> = Mutex::new(());
+        let _test = WORKER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn indexed() {}\n").unwrap();
+        aden_paths::write_storage_config(
+            &root,
+            Some(&aden_paths::StorageConfig {
+                portable: false,
+                data_dir: Some(temp.path().join("data")),
+            }),
+        )
+        .unwrap();
+        let paths = Paths::new(&root);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        save(&paths, &fixture_status(&paths, "queued")).unwrap();
+
+        GATE_CONTENTION.set(Some(GateContention {
+            phase,
+            attempted: false,
+            release_after_timeout: true,
+            holder: None,
+        }));
+        let result = run_worker(&root, "abcdef");
+        let contention = GATE_CONTENTION.take().unwrap();
+        assert!(contention.attempted, "worker never contended after {phase}");
+        drop(contention);
+        let status = load(&paths).unwrap().unwrap();
+        assert_eq!(
+            status.state, "completed",
+            "job stopped at {} ({:?}), worker result: {result:?}",
+            status.phase, status.error,
+        );
+        result.unwrap();
+        assert_eq!(status.job_id, "abcdef");
+        assert_eq!(status.completed_files, status.total_files);
+        assert!(status.completed_files > 0);
+        assert!(aden_paths::graph_snapshot_file(&paths.root).is_file());
+    }
+
+    #[test]
+    fn worker_completes_after_checkpoint_gate_timeout() {
+        run_contended_worker("parse_prepare");
+    }
+
+    #[test]
+    fn worker_records_completion_after_terminal_gate_timeout() {
+        run_contended_worker("verifying");
+    }
+
+    #[test]
+    fn reconcile_reports_exhausted_terminal_gate_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: temp.path().to_path_buf(),
+            dir: temp.path().join("job"),
+        };
+        std::fs::create_dir(&paths.dir).unwrap();
+        save(&paths, &fixture_status(&paths, "running")).unwrap();
+        GATE_CONTENTION.set(Some(GateContention {
+            phase: "running",
+            attempted: false,
+            release_after_timeout: false,
+            holder: None,
+        }));
+        let result = paths.worker_gate("publish terminal status");
+        drop(GATE_CONTENTION.take());
+        let reason = result.unwrap_err().to_string();
+        assert!(
+            reason.contains("start.lock retry budget exhausted"),
+            "{reason}"
+        );
+        let status = reconcile(&paths).unwrap().unwrap();
+        assert_eq!(status.state, "interrupted");
+        assert!(status.error.unwrap().contains(&reason));
+    }
+
     #[test]
     fn captured_layout_cannot_mutate_after_configuration_changes() {
         if std::env::var_os("ADEN_DATA_DIR").is_some() || std::env::var_os("ADEN_STORE").is_some() {
@@ -1027,6 +1221,58 @@ mod tests {
             worker_pid: None,
             error: None,
         }
+    }
+    #[test]
+    fn explore_observes_only_its_own_live_worker_without_reconciling() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: temp.path().join("repo"),
+            dir: temp.path().join("job"),
+        };
+        assert!(!paths.has_running_worker());
+        assert!(!paths.dir.exists());
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let _gate = paths.lease_gate().unwrap();
+        let lease = FileLock::acquire_timeout(paths.file("worker.lock"), Duration::ZERO).unwrap();
+        let mut job = fixture_status(&paths, "running");
+        job.worker_pid = Some(std::process::id());
+        save(&paths, &job).unwrap();
+        assert!(
+            paths.has_running_worker(),
+            "observation needs no start gate"
+        );
+
+        for invalid in [
+            JobStatus {
+                root: temp.path().join("other"),
+                ..job.clone()
+            },
+            JobStatus {
+                worker_pid: None,
+                ..job.clone()
+            },
+            JobStatus {
+                state: "completed".into(),
+                ..job.clone()
+            },
+            JobStatus {
+                job_id: "invalid!".into(),
+                ..job.clone()
+            },
+        ] {
+            save(&paths, &invalid).unwrap();
+            assert!(!paths.has_running_worker());
+        }
+        save(&paths, &job).unwrap();
+        drop(lease);
+        assert!(!paths.has_running_worker());
+        assert_eq!(load(&paths).unwrap().unwrap().state, "running");
+        job.phase = "launching".into();
+        job.state = "queued".into();
+        job.started_ms = now();
+        save(&paths, &job).unwrap();
+        assert!(live(&paths, &job));
+        assert!(!paths.has_running_worker(), "launch grace is not a lease");
     }
     #[test]
     fn interruption_preserves_phase_and_reports_worker_log() {

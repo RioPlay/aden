@@ -9,6 +9,23 @@ All notable changes to aden are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.5.1]
+
+### Added
+
+- Batch up to 16 literal source ranges in one CLI or MCP read. Essential MCP grep and query can exclude tests.
+- CLI and MCP graph reads can report an active index job. Exploratory reads can return the previous published snapshot with a lagging receipt. Strict reads report when current evidence is unavailable.
+
+### Fixed and improved
+
+- Avoid stack overflows in deep TypeScript inputs and report affected callers in impact diffs. Static caller coverage is partial and can miss real call sites or infer false links.
+- Keep generation alive through startup lock contention and avoid redundant work when refreshing or checking unchanged sources.
+- Reduce peak memory during snapshot writes and read source spans for matching files during searches against a lagging snapshot.
+
+### Upgrading directly from 0.4.x
+
+- The derived graph index rebuilds in SQLite on the next generation or graph refresh. The browser viewer is opt-in at build time. See the 0.5.0 migration notes below.
+
 ### Changed
 
 - **Direct `file` + `start_line` on relationship items (`aden understand`, `aden query`)** — `node_to_json` now surfaces `file` and `start_line` from in-memory `source_span` metadata directly on `backlinks` and `impact` items, letting agents jump straight to `read`/edit without an extra `locate` or `grep` call.

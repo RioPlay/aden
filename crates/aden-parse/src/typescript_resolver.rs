@@ -141,6 +141,24 @@ fn walk_program<'a>(
     symbols: &mut Vec<TsSymbol<'a>>,
     imports: &mut Vec<TsImport>,
 ) {
+    // A flat generated union can be tens of thousands of AST levels deep.
+    // Keep both walks off the native stack, including on Rayon parser threads.
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        let start = pending.len();
+        visit_program_node(node, source, symbols, imports, &mut pending);
+        // Pop the newly scheduled children in their original source order.
+        pending[start..].reverse();
+    }
+}
+
+fn visit_program_node<'a>(
+    node: tree_sitter::Node<'a>,
+    source: &str,
+    symbols: &mut Vec<TsSymbol<'a>>,
+    imports: &mut Vec<TsImport>,
+    pending: &mut Vec<tree_sitter::Node<'a>>,
+) {
     if !node.is_named() {
         return;
     }
@@ -181,10 +199,10 @@ fn walk_program<'a>(
         }
         "export_statement" | "export_declaration" => {
             // If the export wraps a declaration, unwrap and mark as exported.
-            // We extract the declaration here and then recurse into its *children*
+            // We extract the declaration here and then visit its *children*
             // (not the declaration node itself) to catch nested symbols such as
             // methods inside an exported class.  Without this guard the plain
-            // `_ => {}` recursion below would visit the `function_declaration` /
+            // `_ => {}` traversal below would visit the `function_declaration` /
             // `class_declaration` node a second time and emit a duplicate symbol.
             if let Some(declaration) = node.child_by_field_name("declaration") {
                 if let Some(mut sym) = extract_function_symbol(declaration, source, true) {
@@ -201,21 +219,18 @@ fn walk_program<'a>(
                     sym.is_export = true;
                     symbols.push(sym);
                 }
-                // Recurse into the declaration's children (e.g. class body for
+                // Visit the declaration's children (e.g. class body for
                 // methods) but NOT into the declaration node itself — that was
                 // already handled above and re-entering it would produce duplicates.
-                let mut inner_cursor = declaration.walk();
-                for child in declaration.children(&mut inner_cursor) {
-                    walk_program(child, source, symbols, imports);
-                }
+                pending.extend(declaration.named_children(&mut declaration.walk()));
             }
-            // Also recurse into any non-declaration children of the export node
+            // Also visit any non-declaration children of the export node
             // (e.g. export-list clauses, `from` specifiers that carry imports).
             let decl_id = node.child_by_field_name("declaration").map(|d| d.id());
             let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
+            for child in node.named_children(&mut cursor) {
                 if decl_id != Some(child.id()) {
-                    walk_program(child, source, symbols, imports);
+                    pending.push(child);
                 }
             }
             return;
@@ -223,10 +238,7 @@ fn walk_program<'a>(
         _ => {}
     }
 
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        walk_program(child, source, symbols, imports);
-    }
+    pending.extend(node.named_children(&mut node.walk()));
 }
 
 fn extract_function_symbol<'a>(
@@ -785,64 +797,73 @@ fn resolve_ts_call_sites<'a>(
     enclosing_class: Option<&str>,
 ) -> Vec<TsCallSite> {
     let mut calls = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if matches!(
-            child.kind(),
-            "method_definition"
-                | "class_declaration"
-                | "class"
-                | "function_declaration"
-                | "function"
-                | "function_expression"
-                | "arrow_function"
-        ) && all_symbols.iter().any(|symbol| symbol.node == child)
-        {
-            // Separately indexed methods, functions, and classes own their
-            // calls. Anonymous callbacks still contribute to their enclosing
-            // symbol until the graph has a distinct owner for them.
-            if child.kind() == "method_definition"
-                && let Some(name) = child.child_by_field_name("name")
-                && name.kind() == "computed_property_name"
-            {
-                calls.extend(resolve_ts_call_sites(
-                    name,
-                    source,
-                    all_symbols,
-                    imports,
-                    enclosing_class,
-                ));
-            }
-            continue;
-        }
-        calls.extend(resolve_ts_call_sites(
-            child,
-            source,
-            all_symbols,
-            imports,
-            enclosing_class,
-        ));
+    enum Step<'a> {
+        Visit(tree_sitter::Node<'a>),
+        Call(tree_sitter::Node<'a>),
     }
-
-    if node.kind() == "call_expression"
-        && let Some(func) = node.child_by_field_name("function")
-    {
-        let callee = resolve_ts_callee(func, source, all_symbols, imports, enclosing_class);
-        if !callee.is_empty() && callee.len() >= 2 && !is_ts_std_noise(&callee) {
-            let line = func.start_position().row + 1;
-            calls.push(TsCallSite { callee, line });
+    let mut pending = vec![Step::Visit(node)];
+    while let Some(step) = pending.pop() {
+        let node = match step {
+            Step::Visit(node) => node,
+            Step::Call(func) => {
+                let callee = resolve_ts_callee(func, source, imports, enclosing_class);
+                if callee.len() >= 2 && !is_ts_std_noise(&callee) {
+                    let line = func.start_position().row + 1;
+                    calls.push(TsCallSite { callee, line });
+                }
+                continue;
+            }
+        };
+        // Preserve postorder: nested calls precede the enclosing call.
+        if node.kind() == "call_expression"
+            && let Some(func) = node.child_by_field_name("function")
+        {
+            pending.push(Step::Call(func));
         }
+        let start = pending.len();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "method_definition"
+                    | "class_declaration"
+                    | "class"
+                    | "function_declaration"
+                    | "function"
+                    | "function_expression"
+                    | "arrow_function"
+            ) && all_symbols.iter().any(|symbol| symbol.node == child)
+            {
+                // Separately indexed methods, functions, and classes own their
+                // calls. Anonymous callbacks still contribute to their enclosing
+                // symbol until the graph has a distinct owner for them.
+                if child.kind() == "method_definition"
+                    && let Some(name) = child.child_by_field_name("name")
+                    && name.kind() == "computed_property_name"
+                {
+                    pending.push(Step::Visit(name));
+                }
+                continue;
+            }
+            pending.push(Step::Visit(child));
+        }
+        pending[start..].reverse();
     }
     calls
 }
 
 fn resolve_ts_callee(
-    node: tree_sitter::Node,
+    mut node: tree_sitter::Node,
     source: &str,
-    _all_symbols: &[TsSymbol],
     imports: &[TsImport],
     enclosing_class: Option<&str>,
 ) -> String {
+    while node.kind() == "call_expression" {
+        let Some(func) = node.child_by_field_name("function") else {
+            return String::new();
+        };
+        node = func;
+    }
     match node.kind() {
         "identifier" => {
             let name = node_text(node, source).trim().to_string();
@@ -892,13 +913,6 @@ fn resolve_ts_callee(
                 _ => node_text(node, source).trim().to_string(),
             }
         }
-        "call_expression" => resolve_ts_callee(
-            node.child_by_field_name("function").unwrap_or(node),
-            source,
-            _all_symbols,
-            imports,
-            enclosing_class,
-        ),
         _ => node_text(node, source).trim().to_string(),
     }
 }
@@ -977,6 +991,24 @@ fn node_to_span<'a>(node: tree_sitter::Node<'a>, path: &Path) -> aden_core::Sour
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_union_keeps_export_and_following_calls_on_a_worker_stack() {
+        let source = format!(
+            "export type Action = {} 'last';\nexport function run() {{ outer(inner(), next()); }}",
+            "'action' | ".repeat(20_000)
+        );
+        let docs = TypeScriptResolver::new()
+            .extract_documents(&source, Path::new("src/generated.ts"))
+            .unwrap();
+        assert_eq!(docs.len(), 2);
+        assert!(docs[0].anchor.ends_with("#Action"));
+        assert!(docs[1].anchor.ends_with("#run"));
+        assert!(docs[1].blocks.iter().any(|block| matches!(
+            block, Block::Listing { code, .. }
+            if code == "edge::calls[inner]\nedge::calls[next]\nedge::calls[outer]"
+        )));
+    }
 
     fn emitted_edges(source: &str) -> Vec<String> {
         TypeScriptResolver::new()

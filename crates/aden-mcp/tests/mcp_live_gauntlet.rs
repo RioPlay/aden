@@ -592,6 +592,26 @@ fn live_mcp_bounded_ask_asm_and_path_confinement() {
     assert_eq!(source["observation"], "file_bytes_read");
     assert!(source["source"]["source_hash"].is_string());
     assert!(source.get("context_receipt").is_none());
+
+    let missing = client.tool_call(190, "read", serde_json::json!({"file": "missing.rs"}));
+    assert_eq!(missing["error"]["code"], "source_unavailable", "{missing}");
+    assert_eq!(missing["error"]["message"], "Source file is unavailable");
+    assert_eq!(missing["error"]["safe_to_retry"], true);
+    assert!(
+        missing["error"]["recovery"]
+            .as_str()
+            .is_some_and(|recovery| recovery.contains("file path")),
+        "{missing}"
+    );
+    let bad_range = client.tool_call(
+        191,
+        "read",
+        serde_json::json!({"file": "main.rs", "start_line": 999}),
+    );
+    assert_eq!(
+        bad_range["error"]["code"], "source_range_unavailable",
+        "{bad_range}"
+    );
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
 
     // Replay the actual startup examples before any discovery call: a known
@@ -998,4 +1018,119 @@ fn live_mcp_ambiguous_asm_requires_exact_candidate() {
         "{resolved}"
     );
     assert!(resolved.to_string().contains(candidates[0]), "{resolved}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn live_mcp_reads_offer_scoped_status_during_refresh() {
+    let aden_bin = ensure_aden_cli();
+    let work = tempfile::tempdir().unwrap();
+    let project = work.path().join("nested project");
+    let data = work.path().join("data");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"refresh-qa\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = project.join("app.rs");
+    std::fs::write(&source, "pub fn original_symbol() {}\n").unwrap();
+
+    let mut client = McpClient::spawn(work.path(), &data, aden_bin.as_deref(), "essential");
+    client.send(&serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {},
+            "clientInfo": { "name": "refresh-qa", "version": "1.0" } }
+    }));
+    assert!(
+        client
+            .receive(1, Duration::from_secs(30))
+            .get("result")
+            .is_some()
+    );
+    client.send(&serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+    }));
+
+    let lookup = serde_json::json!({"symbol": "original_symbol", "path": "nested project"});
+    let initial = client.tool_call(2, "locate", lookup.clone());
+    assert_eq!(
+        initial["context_receipt"]["freshness"], "current",
+        "{initial}"
+    );
+    std::fs::write(&source, "pub fn updated_symbol() {}\n").unwrap();
+    let hold = project.join(".aden-test-generation-hold");
+    std::fs::write(&hold, "").unwrap();
+    let started = Command::new(aden_bin.as_deref().unwrap_or_else(|| Path::new("aden")))
+        .current_dir(&project)
+        .args(["gen", ".", "--background", "--json"])
+        .env("ADEN_DATA_DIR", &data)
+        .env("ADEN_TEST_GENERATION_HOLD", "1")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let started: Value = serde_json::from_slice(&started.stdout).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let wait_for = |client: &mut McpClient, field: &str, expected: &str| {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "waiting for {field}={expected}");
+            let status = client.tool_call_once(
+                3,
+                "generation_status",
+                serde_json::json!({"path": "nested project"}),
+                remaining,
+            );
+            assert_eq!(status["job_id"], started["job_id"], "{status}");
+            if status[field] == expected {
+                return;
+            }
+            assert!(
+                matches!(status["state"].as_str(), Some("queued" | "running")),
+                "{status}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait_for(&mut client, "phase", "test_held");
+
+    let ordinary = client.tool_call(4, "locate", lookup.clone());
+    assert_eq!(
+        ordinary["context_receipt"]["freshness"], "lagging",
+        "{ordinary}"
+    );
+    assert_eq!(ordinary["items"], initial["items"]);
+    let status_action = |response: &Value| {
+        response["next_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|action| action["tool"] == "generation_status")
+            .unwrap_or_else(|| panic!("missing status action: {response}"))["arguments"]
+            .clone()
+    };
+    let ordinary_status = status_action(&ordinary);
+    let mut strict = lookup;
+    strict["require_fresh"] = true.into();
+    let rejected = client.tool_call(5, "locate", strict.clone());
+    assert_eq!(
+        rejected["error"]["code"], "freshness_required",
+        "{rejected}"
+    );
+    assert!(rejected.get("items").is_none());
+    assert_eq!(status_action(&rejected), ordinary_status);
+    let status = client.tool_call(6, "generation_status", ordinary_status);
+    assert_eq!(status["job_id"], started["job_id"], "{status}");
+    assert_eq!(status["phase"], "test_held");
+
+    std::fs::remove_file(&hold).unwrap();
+    wait_for(&mut client, "state", "completed");
+    strict["symbol"] = "updated_symbol".into();
+    let current = client.tool_call(7, "locate", strict);
+    assert_eq!(
+        current["context_receipt"]["freshness"], "current",
+        "{current}"
+    );
+    assert_eq!(current["match_kind"], "definition");
 }

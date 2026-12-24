@@ -11,6 +11,7 @@ struct GeneratedStorage {
     reads: AtomicUsize,
     fail_at: Option<usize>,
     missing: bool,
+    incomplete_edge_stream: bool,
     embedded_anchors: HashMap<String, String>,
     edges: Option<Vec<(String, String, EdgeType)>>,
 }
@@ -22,6 +23,7 @@ impl GeneratedStorage {
             reads: AtomicUsize::new(0),
             fail_at: None,
             missing: false,
+            incomplete_edge_stream: false,
             embedded_anchors: HashMap::new(),
             edges: None,
         }
@@ -93,6 +95,25 @@ impl GraphStorage for GeneratedStorage {
     }
     fn get_all_anchors(&self) -> Result<HashSet<String>, StoreError> {
         Ok((0..self.count).map(|n| format!("{n:06}")).collect())
+    }
+    fn visit_raw_documents_ordered(
+        &self,
+        on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        _: &mut aden_store::RawDocVisitor<'_>,
+    ) -> Result<bool, StoreError> {
+        if !self.incomplete_edge_stream {
+            return Ok(false);
+        }
+        on_count(0)?;
+        Ok(true)
+    }
+    fn visit_edges_ordered(
+        &self,
+        on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        _: &mut aden_store::EdgeVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        assert!(self.incomplete_edge_stream);
+        on_count(1)
     }
     fn get_all_edges(&self) -> Result<Vec<(String, String, EdgeType)>, StoreError> {
         if let Some(edges) = &self.edges {
@@ -230,6 +251,23 @@ fn stored_documents_match_legacy_v1_facts_without_bulk_reads() {
 }
 
 #[test]
+fn incomplete_edge_stream_does_not_replace_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("graph.snapshot");
+    publish_from_storage(&dest, &GeneratedStorage::new(1)).unwrap();
+    let published = std::fs::read(&dest).unwrap();
+    let broken = GeneratedStorage {
+        incomplete_edge_stream: true,
+        ..GeneratedStorage::new(0)
+    };
+    assert!(
+        matches!(publish_from_storage(&dest, &broken), Err(SnapshotError::Encode(message)) if message == "snapshot edge count mismatch")
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), published);
+    assert!(!temporary_path(&dest).exists());
+}
+
+#[test]
 fn failed_document_reads_preserve_published_snapshot_and_recover() {
     for missing in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -346,7 +384,7 @@ fn raw_streamed_snapshot_is_byte_for_byte_identical_to_stored_payload_and_revisi
 
     // Part 1: strict byte-for-byte identity when HashMap fields have <= 1 entry
     // (multiple HashMap entries randomize key order under RandomState on deserialize).
-    for count in [0usize, 1, 12] {
+    for count in [0usize, 1, 12, 130] {
         let dir = tempfile::tempdir().unwrap();
         let raw_dest = dir.path().join("raw.snapshot");
         let legacy_dest = dir.path().join("legacy.snapshot");
@@ -362,12 +400,15 @@ fn raw_streamed_snapshot_is_byte_for_byte_identical_to_stored_payload_and_revisi
         }
         storage.put_documents_bulk_canonical(&docs).unwrap();
         if count >= 2 {
-            storage
-                .put_edge("000000", "000001", EdgeType::Calls)
-                .unwrap();
+            let batch: Vec<_> = (1..count)
+                .rev()
+                .map(|n| ("000000".to_string(), format!("{n:06}"), EdgeType::Calls))
+                .collect();
+            storage.put_edges_bulk(&batch).unwrap();
         }
-        let (_orphans, raw_rev) =
+        let (orphans, raw_rev) =
             prepare_from_storage_with_orphans_and_revision(&raw_dest, &storage).unwrap();
+        assert_eq!(orphans.total, usize::from(count == 1));
         let raw_bytes = std::fs::read(temporary_path(&raw_dest)).unwrap();
         assert_eq!(raw_rev, fnv1a_hex(&raw_bytes));
 

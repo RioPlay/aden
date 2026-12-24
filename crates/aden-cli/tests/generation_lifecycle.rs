@@ -151,20 +151,15 @@ fn background_starts_coalesce_and_cancelled_job_can_recover() {
 fn strict_read_deadline_does_not_terminate_generation() {
     let f = Fixture::new();
     std::fs::write(f.root.join(".aden-test-generation-hold"), b"hold").unwrap();
-    let began = Instant::now();
     let mut read = f.command(&["locate", "durable_symbol", ".", "--json", "--require-fresh"]);
     read.env("ADEN_TEST_GENERATION_HOLD", "1");
     let o = f.bounded_output(read);
-    assert!(
-        !o.status.success(),
-        "strict read must reject pending first build"
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr).trim(),
+        "aden: authoritative freshness required, but refresh did not complete within 5s; retry after the active writer finishes or unset ADEN_SKIP_AUTO_GEN"
     );
-    assert!(
-        String::from_utf8_lossy(&o.stderr).contains("within 5s"),
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-    eprintln!("strict read total process elapsed: {:?}", began.elapsed());
     let pending = f.status();
     assert!(
         matches!(pending["state"].as_str(), Some("running" | "queued")),
@@ -176,6 +171,78 @@ fn strict_read_deadline_does_not_terminate_generation() {
     assert_eq!(located["freshness"], "current");
     assert_eq!(located["total"], 1);
 }
+
+#[test]
+fn human_tree_timeout_reports_progress_and_retries_the_same_build() {
+    let f = Fixture::new();
+    let hold = f.root.join(".aden-test-generation-hold");
+    std::fs::write(&hold, b"hold").unwrap();
+    let args = ["tree", "--symbols", "--human", "--require-fresh"];
+    let mut read = f.command(&args);
+    read.env("ADEN_TEST_HOLD_AFTER_FILE_WRITE", "1");
+    let output = f.bounded_output(read);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        message.matches("authoritative freshness required").count(),
+        1
+    );
+    let pending = f.status();
+    assert_eq!(pending["phase"], "test_hold_after_write");
+    for expected in [
+        "within 5s",
+        pending["job_id"].as_str().unwrap(),
+        "test_hold_after_write",
+        "0/1 files",
+        "aden jobs status",
+        "retry this command",
+    ] {
+        assert!(message.contains(expected), "missing {expected}: {message}");
+    }
+    assert!(!message.contains("ADEN_SKIP_AUTO_GEN"));
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(f.wait("completed")["job_id"], pending["job_id"]);
+    let retry = f.bounded_output(f.command(&args));
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(String::from_utf8_lossy(&retry.stdout).contains("durable_symbol"));
+}
+
+#[test]
+fn ordinary_read_reports_the_active_refresh_of_an_existing_snapshot() {
+    let f = Fixture::new();
+    let first = f.json(&["grep", "durable_symbol", ".", "--json"]);
+    assert_eq!(first["context_receipt"]["freshness"], "current");
+    std::fs::write(f.root.join("lib.rs"), "pub fn refreshed_symbol() {}\n").unwrap();
+    let hold = f.root.join(".aden-test-generation-hold");
+    std::fs::write(&hold, b"hold").unwrap();
+    let args = ["grep", "refreshed_symbol", ".", "--json"];
+    let mut read = f.command(&args);
+    read.env("ADEN_TEST_GENERATION_HOLD", "1");
+    let stale = f.bounded_output(read);
+    assert!(stale.status.success(), "{stale:?}");
+    let stale: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale["context_receipt"]["freshness"], "lagging");
+    assert_eq!(
+        stale["context_receipt"]["refresh_cause"],
+        "refresh_in_flight"
+    );
+    assert_eq!(
+        stale["context_receipt"]["graph_revision"],
+        first["context_receipt"]["graph_revision"]
+    );
+    let pending = f.status();
+    assert_eq!(pending["state"], "running");
+    std::fs::remove_file(&hold).unwrap();
+    assert_eq!(f.wait("completed")["job_id"], pending["job_id"]);
+    let retry = f.json(&args);
+    assert_eq!(retry["context_receipt"]["freshness"], "current");
+    assert_ne!(
+        retry["context_receipt"]["graph_revision"],
+        first["context_receipt"]["graph_revision"]
+    );
+}
+
 #[test]
 fn killing_only_read_caller_leaves_owned_generation_running() {
     let f = Fixture::new();

@@ -14,7 +14,7 @@
 
 use crate::commands::grep::{Span, enclosing_symbol, group_source_spans};
 use crate::util::{find_project_root, impact_edge_types};
-use aden_graph::Direction;
+use aden_graph::{Direction, EdgeRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
@@ -319,12 +319,18 @@ pub fn cmd_impact_diff(
     if touched.is_empty() {
         println!("  (no changed line fell inside a known symbol — docs, comments, or new files)");
     } else {
+        const DISPLAY_LIMIT: usize = 20;
         println!("\nTouched symbols → at-risk dependents (transitive callers/referencers):");
         // Most-impactful first so the riskiest change is at the top.
-        let mut sorted = per_symbol.clone();
-        sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
-        for (anchor, dependents) in sorted.iter().take(20) {
+        per_symbol.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+        for (anchor, dependents) in per_symbol.iter().take(DISPLAY_LIMIT) {
             println!("  {:<4} {}", dependents.len(), short(anchor));
+        }
+        if per_symbol.len() > DISPLAY_LIMIT {
+            println!(
+                "  ... and {} more touched symbols (see --json touched)",
+                per_symbol.len() - DISPLAY_LIMIT
+            );
         }
         println!(
             "\nBlast radius: {} distinct dependent symbol(s). Risk: {}",
@@ -334,6 +340,29 @@ pub fn cmd_impact_diff(
         println!(
             "  (risk is a heuristic on dependent breadth: 0=none, ≤5 low, ≤20 medium, else high)"
         );
+        if !union.is_empty() {
+            println!("\nPotentially affected symbols:");
+            let ranked = rank_affected_symbols(&graph, &touched, &union, &tests, &impact_types);
+            for (_, anchor) in ranked.into_iter().take(DISPLAY_LIMIT) {
+                let span = graph.get_index(anchor).and_then(|index| {
+                    let doc = &graph.graph[index].doc;
+                    doc.source_span
+                        .clone()
+                        .or_else(|| aden_core::SourceSpan::from_attributes(&doc.attributes))
+                });
+                if let Some(span) = span {
+                    println!("  {} ({}:{})", short(anchor), span.file, span.start_line);
+                } else {
+                    println!("  {}", short(anchor));
+                }
+            }
+            if blast > DISPLAY_LIMIT {
+                println!(
+                    "  ... and {} more (see --json impacted)",
+                    blast - DISPLAY_LIMIT
+                );
+            }
+        }
         if tests.is_empty() {
             println!("\nAffected tests: none found (no Tests edge reaches the blast set).");
         } else {
@@ -350,6 +379,52 @@ pub fn cmd_impact_diff(
         }
     }
     Ok(())
+}
+
+/// Rank the human preview by relevance, with full anchors breaking ties.
+fn rank_affected_symbols<'a>(
+    graph: &aden_graph::AdenGraph<aden_graph::DocumentNode, aden_graph::AdenEdge>,
+    touched: &BTreeSet<String>,
+    impacted: &'a BTreeSet<String>,
+    affected_tests: &BTreeSet<String>,
+    impact_types: &[aden_core::EdgeType],
+) -> Vec<(u8, &'a str)> {
+    let mut callers = HashSet::new();
+    let mut referencers = HashSet::new();
+    for index in touched.iter().filter_map(|anchor| graph.get_index(anchor)) {
+        for edge in graph.graph.edges_directed(index, Direction::Incoming) {
+            let kind = edge.weight().edge_type;
+            let anchor = graph.graph[edge.source()].doc.anchor.as_str();
+            if kind == aden_core::EdgeType::Calls {
+                callers.insert(anchor);
+            } else if impact_types.contains(&kind) {
+                referencers.insert(anchor);
+            }
+        }
+    }
+
+    let mut ranked: Vec<_> = impacted
+        .iter()
+        .map(String::as_str)
+        .map(|anchor| {
+            let is_test = affected_tests.contains(anchor)
+                || graph
+                    .get_index(anchor)
+                    .is_some_and(|index| super::query::is_test_document(&graph.graph[index].doc));
+            let priority = if is_test {
+                3
+            } else if callers.contains(anchor) {
+                0
+            } else if referencers.contains(anchor) {
+                1
+            } else {
+                2
+            };
+            (priority, anchor)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked
 }
 
 /// Transitive blast set for one touched symbol: every symbol that DEPENDS on it
