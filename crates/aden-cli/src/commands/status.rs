@@ -63,6 +63,7 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
         | aden_core::lock::LockState::Unreadable(_) => None,
     };
     let coverage = coverage_summary(&root);
+    let indexed = snapshot_path.is_file() || aden_paths::gen_cache_file(&root).is_file();
 
     // Load once for both the shared health formula and orphan breakdown. On a
     // failed graph load, preserve the existing health and orphan fallbacks.
@@ -115,6 +116,7 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
             "read_snapshot": snapshot_path
                 .is_file()
                 .then(|| snapshot_path.display().to_string()),
+            "indexed": indexed,
             "health_score": health,
             "health": health_pct,
             "orphans": {
@@ -131,6 +133,11 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
     }
 
     println!("Aden Status: {}", path.display());
+    if !indexed {
+        println!(
+            "No graph indexed yet. Run `aden tree --human --symbols` in the project to build it."
+        );
+    }
     if aden_path.is_dir() {
         println!("Optional project state: {}", aden_path.display());
     } else {
@@ -157,6 +164,9 @@ pub fn cmd_status(path: &Path, json: bool) -> Result<(), Box<dyn std::error::Err
     }
     if snapshot_path.is_file() {
         println!("Read snapshot: {}", snapshot_path.display());
+    }
+    if !indexed {
+        return Ok(());
     }
     let emoji = if health >= 0.95 {
         "✅"

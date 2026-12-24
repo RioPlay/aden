@@ -35,83 +35,97 @@ evidence and check response limits before treating either result as exhaustive.
 
 == Install
 
-For end users, install the prebuilt archive for your platform from
-https://github.com/RioPlay/aden/releases and run its bundled installer; no Rust
-toolchain is required. The repository-root script below is the contributor
-source-build path and requires Rust 1.90 or newer.
+Download the prebuilt archive for your platform from
+https://github.com/RioPlay/aden/releases, verify its checksum, and extract it.
+From the extracted directory, run `./install.sh` on macOS or Linux, or
+`.\install.ps1` in Windows PowerShell. Confirm that `aden --version` runs.
+
+== Find a function and its callers
+
+Create a scratch repository to see what would be affected by changing a function.
+
+[source,sh]
+----
+mkdir aden-demo
+cd aden-demo
+git init
+----
+
+Save this code as `orders.py` in that directory.
+
+[source,python]
+----
+def normalize_total(total):
+    return max(0, total)
+
+def checkout(total):
+    return normalize_total(total)
+----
+
+Run these commands in the scratch repository. The first builds the graph
+automatically in Aden's per-user data directory.
+
+[source,sh]
+----
+aden tree --human --symbols .
+aden grep --human normalize_total
+aden understand --human normalize_total
+aden query --human --backlinks normalize_total --edge-type Calls --depth 1
+----
+
+The tree lists both functions and their line ranges.
+
+[source,text]
+----
+orders.py:
+1-2 normalize_total
+4-5 checkout
+----
+
+`grep` finds the definition at `orders.py:1` and the call inside `checkout`
+at `orders.py:5`. `understand` shows the source and relationships together.
+The last command narrows the incoming references to direct call edges and shows
+which caller could be affected by changing `normalize_total`.
+
+[source,text]
+----
+Used by / potentially affected (incoming)
+  orders.py: checkout
+----
+
+Try the same sequence in your own repository with a symbol you want to change.
+For a large project, pass a relevant subtree to `tree --symbols` to see names
+and line ranges. Use `aden tree --files` (MCP `symbols=false`) to find prose and
+configuration files as well. To check a source range directly, run
+`aden read orders.py --start-line 1 --end-line 2 --human` in the demo.
+
+To check what your current Git diff touches and which dependents it reaches,
+run `aden impact-diff --human`. Use `--staged` for the staged diff. To check
+graph references, run `aden check . --severity Forbid`.
+
+== Optional contributor setup
+
+Building from Aden's checkout requires Rust 1.90 or newer. Run `./install.sh`
+on macOS or Linux or `.\install.ps1` in Windows PowerShell. After replacing an
+existing installation, restart open MCP, editor, and agent sessions so they
+load the new binary. `aden --version` reports the source revision, feature set,
+and graph formats. To opt into the repository-local pre-push gate, run
+`git config core.hooksPath git-hooks` from Aden's checkout.
+
+=== Hybrid (dense) search
+
+By default `search` and `ask` use BM25 lexical ranking. The optional `dense`
+feature adds local semantic embeddings to find code by meaning. The model
+download is about 127 MB. Retrieval runs offline after setup.
 
 [source,bash]
 ----
-./install.sh        # contributor source build: installs aden + aden-mcp
-aden --version
-----
-
-The installer does not change git hooks unless you explicitly opt in. When it
-replaces an existing installation, restart open MCP/editor/agent sessions: a
-running MCP process keeps the previous binary inode until it exits. `aden
---version` reports the source revision/state, feature set, and graph-format
-identities so the active build is auditable. To enable the repository-local
-pre-push gate later, run `git config core.hooksPath git-hooks` from Aden's
-checkout.
-
-=== Optional: hybrid (dense) search
-
-This opt-in feature retains the workspace Rust 1.90 minimum. Its inference and
-tokenizer dependencies are held at compatible releases.
-
-By default `search`/`ask` use BM25 (lexical) ranking. The optional `dense` feature
-adds *local semantic embeddings* fused with BM25 via Reciprocal Rank Fusion — it
-finds code by meaning, not just shared terms, and stays fully offline and
-deterministic (pure-Rust `tract` ONNX runtime + the MIT-licensed
-BAAI/bge-small-en-v1.5 model). Two steps:
-
-[source,bash]
-----
-# 1. Build aden with hybrid search enabled (the only thing that touches the
-#    network is the model fetch below — aden itself never does).
-ADEN_DENSE=1 ./install.sh          # or:  ./install.sh --dense
-
-# 2. Fetch the embedding model once (~127 MB) into ~/.cache/aden-models.
+ADEN_DENSE=1 ./install.sh
 scripts/fetch-bge-model.sh
 ----
 
-With the feature off (the default), nothing changes and no extra dependencies are
-built. Air-gapped? Place `model.onnx` + `tokenizer.json` from
-BAAI/bge-small-en-v1.5 into the cache dir by hand instead of running the script.
-
-== First useful map and answer
-
-From the repository you want to understand, start with a compact map, concrete
-evidence, or one bounded question. Read tools create or refresh the rebuildable
-graph automatically, so most newcomers do not need graph anchors, `init`, or
-`gen` before getting value.
-
-[source,bash]
-----
-aden tree --human --symbols .
-aden grep "main"
-aden understand --human main .
-aden ask --human "Where is the main entry point?" .
-----
-
-`tree --symbols` gives exact names and line ranges without source bodies. Its
-normal output is bounded; when a large repository reports truncation, rerun it
-on a relevant subtree. Use `aden tree --files` (MCP `symbols=false`) to find
-documents, configuration and other source files without code symbols.
-`grep` provides independent textual evidence. `ask`
-returns one bounded neighborhood; `understand` gives the definition, callers,
-and downstream context for a concrete symbol. If a name is ambiguous,
-Aden returns candidates and recovery guidance instead of guessing. Broad audit,
-ranking, exhaustive, and remaining-work questions return `needs_narrowing`
-instead of a misleading local answer. Full `aden://` anchors remain an advanced
-primitive for precise `asm` and `query` traversal.
-
-Before committing a change, verify the graph and references:
-
-[source,bash]
-----
-aden check . --severity Forbid
-----
+For an offline setup, copy `model.onnx` and `tokenizer.json` from
+`BAAI/bge-small-en-v1.5` into `~/.cache/aden-models`.
 
 == Advanced: index your codebase explicitly
 
@@ -121,11 +135,10 @@ cd your-project
 aden gen . --auto          # compile the whole project into the graph
 ----
 
-`gen` is incremental and fast (sub-second on typical repos; it skips unchanged
-files). You usually only run it once — read commands keep the graph fresh
-automatically (see <<fresh>>).
+`gen` skips unchanged files. Graph reads also detect changes and request
+refreshes automatically. See <<fresh>> for freshness behavior.
 
-== 2. Ask a question
+== Ask a question
 
 `aden ask` resolves a bounded question to a primary symbol and assembles a
 token-budgeted neighborhood. The default agent response is JSON, so callers can
@@ -137,8 +150,8 @@ check routing before consuming context:
   "result_state": "bounded",
   "question_fit": "bounded",
   "routing_confidence": "clear",
-  "anchor": "aden://module/aden-cli/src/commands/init.rs#cmd_new",
-  "context": "cmd_new\nCreate a new project from a language template…",
+  "anchor": "aden://module/aden-demo/orders.py#normalize_total",
+  "context": "normalize_total\n…",
   "completeness": "bounded",
   "context_receipt": { "schema_version": 1, "freshness": "current" }
 }
@@ -147,27 +160,30 @@ check routing before consuming context:
 Stop and narrow when `result_state` is `needs_narrowing`, and verify an
 `ambiguous` route with `grep`/`locate`. Use `--human` for direct terminal prose.
 
-== 3. Search with structure (`grep`)
+Try `aden ask --human "Where is normalize_total defined?"` in the demo.
+
+== Search with structure (`grep`)
 
 Unlike plain grep, every match is tagged with the symbol it lives inside (shown
 in parentheses), so a hit doubles as a graph entry point.
 
 [source]
 ----
-$ aden grep "fn cmd_new"
-Found 1 match(es) for 'fn cmd_new':
-crates/aden-cli/src/commands/init.rs:11  (cmd_new): pub fn cmd_new(name: &str, lang: &str, parent: &Path) -> Result<(), Box<dyn std::error::Error>> {
+$ aden grep --human normalize_total
+Found 2 match(es) for 'normalize_total':
+orders.py:1  (normalize_total): def normalize_total(total):
+orders.py:5  (checkout):     return normalize_total(total)
 ----
 
-The parenthesized name (`cmd_new`) is the enclosing symbol. **It is not yet an
-anchor** — feed it to `aden locate --symbol cmd_new` to get the real `aden://…`
-anchor, then expand it with `asm`/`query` (see <<anchors>>). Use `--json` for a
-machine-readable form that also includes a candidate `anchor` field per match.
+The parenthesized name is the enclosing symbol. Use `aden locate --symbol
+normalize_total` to resolve it to a canonical `aden://…` anchor. The default
+JSON output from `grep` also includes a candidate `anchor` for each enclosed
+match. See <<anchors>>.
 
 Flags: `--regex`, `-i`, `--symbol-only`, `--json`.
 
 [[anchors]]
-== 4. Locate a definition — and get a real anchor
+== Locate a definition and its canonical anchor
 
 `locate` is how you turn a symbol name into the `aden://…` anchor that the
 traversal commands actually accept. It prints both the source location and the
@@ -175,16 +191,14 @@ graph anchors for that symbol:
 
 [source]
 ----
-$ aden locate --symbol cmd_new
-Found 8 match(es) for 'cmd_new':
-cmd_new function crates/aden-cli/src/commands/init.rs:11
-aden://doc/aden/aden---module-aden-cli-init.rs-cmd_new.adoc/h2signature  heading ...
-aden://module/aden/aden---module-aden-cli-init.rs-cmd_new.adoc#code_block_3  code ...
+$ aden locate --human --symbol normalize_total
+Found 1 match(es) for 'normalize_total':
+normalize_total function orders.py:1
 ----
 
-The returned `aden://…` line is the canonical anchor. You may copy it for
-maximum precision, but `asm` and `query` also accept a unique natural symbol
-name such as `cmd_new`.
+Copy the `aden://…` anchor from the suggested follow-up command or use the
+default JSON output to retrieve it directly. `asm` and `query` also accept a
+unique natural symbol name such as `normalize_total`.
 
 [IMPORTANT]
 ====
@@ -193,30 +207,29 @@ sorted candidates; retry with one exact `aden://…` anchor. Substring and fuzzy
 matches are suggestions only, not automatic traversal targets.
 ====
 
-== 5. Blast radius before a refactor
+== Blast radius before a refactor
 
 `--backlinks` answers "what references this symbol?" — the set you must check
 before changing it. A unique natural name is enough:
 
 [source]
 ----
-$ aden query --backlinks cmd_new --format table
-| Anchor | Depth | Node Type |
-|=== |
-| "mod-aden" | 1 | "Module" |
+aden query --human --backlinks normalize_total
 ----
 
-(`--from` walks outgoing edges; `--impact` walks the transitive dependency
-closure; `--backlinks` walks incoming references.)
+Use `--dependencies` (also available as `--impact`) to walk a symbol's
+transitive outgoing dependencies. Use `--from` to walk outgoing edges more
+generally. The results describe relationships Aden can resolve. See
+<<analysis-limits>> for coverage limits.
 
-== 6. Assemble a module overview
+== Assemble context around a symbol
 
 Pass a unique symbol name directly to `asm`. Normal output is bounded
 automatically:
 
 [source,bash]
 ----
-aden asm --from cmd_new
+aden asm --from normalize_total
 ----
 
 If a name is ambiguous, Aden lists deterministic candidates. Use `aden locate
@@ -225,11 +238,14 @@ canonical anchor. Unknown or ambiguous inputs never emit unrelated context. Dept
 expert tuning, but normal callers should omit them.
 
 [[fresh]]
-== Fresh by construction
+== Graph freshness
 
 Read commands (`ask`, `asm`, `query`, `locate`, `grep`) detect changed source
-files and re-index them before serving — so the graph is never stale and you
-rarely run `gen` by hand. Edit a file, ask again, and the answer reflects it.
+files and request a refresh automatically. Some commands can serve a lagging
+snapshot while a refresh runs and report that state in the output. Use
+`--require-fresh` to request current graph results or an actionable error
+when the refresh cannot finish in time. `aden jobs status` shows generation
+progress. `aden read` observes file bytes directly, independently of the graph.
 
 == Pre-commit workflow
 

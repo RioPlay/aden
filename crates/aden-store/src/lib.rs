@@ -162,6 +162,9 @@ pub struct FileRecord {
 /// Visitor callback receiving `(anchor, raw_postcard_document_bytes)` without deserializing.
 pub type RawDocVisitor<'a> = dyn FnMut(&str, &[u8]) -> Result<(), StoreError> + 'a;
 
+/// Borrowed edge endpoints are valid for the duration of the callback.
+pub type EdgeVisitor<'a> = dyn FnMut(&str, &str, EdgeType) -> Result<(), StoreError> + 'a;
+
 /// The storage interface for the Aden knowledge graph.
 ///
 /// This trait abstracts away the underlying storage engine. Implementations
@@ -333,6 +336,18 @@ pub trait GraphStorage: Send + Sync {
         Ok(())
     }
 
+    /// Insert a batch whose endpoints are borrowed from existing symbol records.
+    /// Backends can resolve IDs in one transaction without copying each endpoint.
+    fn put_edges_bulk_iter<'a>(
+        &self,
+        edges: &mut dyn ExactSizeIterator<Item = (&'a str, &'a str, EdgeType)>,
+    ) -> Result<(), StoreError> {
+        for (src, dst, kind) in edges {
+            self.put_edge(src, dst, kind)?;
+        }
+        Ok(())
+    }
+
     /// Delete an edge.
     fn delete_edge(&self, src: &str, dst: &str, edge_type: &EdgeType) -> Result<(), StoreError>;
 
@@ -383,6 +398,21 @@ pub trait GraphStorage: Send + Sync {
             }
         }
         Ok(edges)
+    }
+
+    /// Visit edges in the same order as get_all_edges, reporting the exact
+    /// sequence length first. Streaming backends read both in one transaction.
+    fn visit_edges_ordered(
+        &self,
+        on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        on_edge: &mut EdgeVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        let edges = self.get_all_edges()?;
+        on_count(edges.len())?;
+        for (src, dst, kind) in edges {
+            on_edge(&src, &dst, kind)?;
+        }
+        Ok(())
     }
 
     /// Count incoming edges by target for the requested types. This projection
@@ -862,6 +892,36 @@ mod tests {
         assert!(!storage.edge_exists("src", "dst", &EdgeType::Uses).unwrap());
 
         fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn borrowed_edge_batch_preserves_direction_kind_and_duplicate_handling() {
+        let path = temp_path();
+        let storage =
+            Storage::new_bulk_with_retry(&path, std::time::Duration::from_secs(2)).unwrap();
+        storage.put_document(&note_doc("src")).unwrap();
+        // Exercise the cold ID preload and a destination absent from that cache.
+        let target = String::from("dst");
+        let mut batch = (0..1025).map(|i| {
+            let kind = if i == 1024 {
+                EdgeType::Uses
+            } else {
+                EdgeType::Calls
+            };
+            ("src", target.as_str(), kind)
+        });
+        storage.put_edges_bulk_iter(&mut batch).unwrap();
+        assert_eq!(batch.len(), 0);
+        storage.finish_bulk_load().unwrap();
+        storage
+            .put_edges_bulk_iter(&mut [("src", target.as_str(), EdgeType::Calls)].into_iter())
+            .unwrap();
+        assert_eq!(storage.count_edges().unwrap(), 2);
+        assert!(storage.edge_exists("src", "dst", &EdgeType::Calls).unwrap());
+        assert!(storage.edge_exists("src", "dst", &EdgeType::Uses).unwrap());
+        assert!(!storage.edge_exists("dst", "src", &EdgeType::Calls).unwrap());
+        drop(storage);
+        fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

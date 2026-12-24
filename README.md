@@ -32,54 +32,66 @@ it does not find bugs or render HTML.
 
 ## Quick Start
 
-For a frictionless install, download the prebuilt archive matching your platform
-from [GitHub Releases](https://github.com/RioPlay/aden/releases), verify its
-checksum, extract it, and run the bundled `install.sh` or `install.ps1`. See
-[Releasing and prebuilt binaries](docs/releasing.adoc). No Rust toolchain is
-required.
+Download the prebuilt archive for your platform, verify its checksum, and
+extract it. From the extracted directory, run `./install.sh` on macOS or Linux,
+or `.\install.ps1` in Windows PowerShell. Confirm that `aden --version` runs.
+See [GitHub Releases](https://github.com/RioPlay/aden/releases) and
+[Releasing and prebuilt binaries](docs/releasing.adoc).
 
-The repository-root installer below is the source-build path for contributors and
-requires Rust 1.90 or newer.
+Create a scratch repository to see what would be affected by changing a function.
 
-```bash
-# Contributor install (builds release, copies to ~/.local/bin, adds to PATH)
-./install.sh
-
-cd your-project
-
-# Bounded map: exact symbols and affected line ranges, no source bodies
-aden tree --human --symbols .   # scope DIR if a very large repo is truncated
-
-# Structure-aware evidence, canonical location, then bounded comprehension
-aden grep "hash_password"
-aden locate --symbol login
-aden understand --human Database::connect .
-
-# One bounded conceptual question (broad audits fail with needs_narrowing)
-aden ask --human "Where is session authentication enforced?"
-
-# Blast radius before a refactor — unique natural names resolve directly
-aden query --impact Database::connect
-
-# Expose the same focused navigation tools to an AI client
-aden mcp install --platform claude
+```sh
+mkdir aden-demo
+cd aden-demo
+git init
 ```
 
-Windows contributors can run the equivalent source installer from PowerShell:
+Save this code as `orders.py` in that directory.
 
-```powershell
-.\install.ps1
-# Existing binaries require -Force; remove only the binaries with -Uninstall.
+```python
+def normalize_total(total):
+    return max(0, total)
+
+def checkout(total):
+    return normalize_total(total)
 ```
+
+Run the four commands in order. The first builds the graph automatically.
+
+```sh
+aden tree --human --symbols .
+aden grep --human normalize_total
+aden understand --human normalize_total
+aden query --human --backlinks normalize_total --edge-type Calls --depth 1
+```
+
+The tree lists `normalize_total` on lines 1–2 and `checkout` on lines 4–5.
+Search finds the definition and the call on line 5. `understand` shows the
+definition, source, and relationships together. The last command shows
+`orders.py: checkout` under `Used by / potentially affected (incoming)`.
+
+Use `--backlinks` when you’re planning a change to a symbol. For an existing
+Git diff, use `aden impact-diff --human` from the repository root. Add
+`--staged` to review the staged diff. `query --dependencies` (also available
+as `--impact`) follows outgoing dependencies.
+
+Graph commands refresh the per-user index as needed. A read can return a
+lagging snapshot while a refresh runs. Use `--require-fresh` when you need a
+current graph or an explicit failure. See [Getting Started](docs/getting-started.adoc).
+
+### Optional setup
+
+To expose the navigation tools to an AI client, see the
+[AI Integration Guide](docs/ai-integration.adoc).
+
+Contributors building from Aden’s checkout need Rust 1.90 or newer. Run
+`./install.sh` on macOS or Linux or `.\install.ps1` in Windows PowerShell.
+The Windows source installer uses `-Force` to replace existing binaries and
+`-Uninstall` to remove them.
 
 Both source installers stage and smoke-check the `aden`/`aden-mcp` pair before
 replacement and restore the previous pair if installation fails. Set
 `ADEN_INSTALL_DIR` (or pass `-InstallDir` on PowerShell) for a custom location.
-
-The graph is **fresh by construction**: reads detect changed source and update
-the per-user store automatically. Normal use creates no `.aden` or other
-Aden-specific project files; `init`, explicit `gen`, templates, and governance
-are optional.
 
 ## Hybrid (dense) search — optional
 

@@ -156,7 +156,6 @@ fn write_varint_usize(mut n: usize, out: &mut impl Write) -> io::Result<()> {
 fn try_prepare_raw<S: GraphStorage>(
     dest: &Path,
     storage: &S,
-    edges: &[(String, String, EdgeType)],
     report_orphans: bool,
 ) -> Result<Option<(OrphanSummary, String)>, SnapshotError> {
     if let Some(parent) = dest.parent() {
@@ -236,21 +235,45 @@ fn try_prepare_raw<S: GraphStorage>(
         }
     }
 
+    // Postcard encodes a sequence as its varint length followed by its
+    // elements. Write each borrowed row while SQLite still owns the strings.
+    let mut connected = vec![false; anchors.len()];
     let finish_res = (|| -> Result<String, SnapshotError> {
-        let mut writer =
-            postcard::to_io(&edges, writer).map_err(|e| SnapshotError::Encode(e.to_string()))?;
+        use serde::Serialize;
+        let mut writer = writer;
+        // to_io finalizes (and flushes) each value. Keep a single serializer
+        // for the entire sequence so the file buffer fills across rows.
+        let serializer = RefCell::new(postcard::Serializer {
+            output: postcard::ser_flavors::io::WriteFlavor::new(&mut writer),
+        });
+        let mut expected = None;
+        let mut written = 0usize;
+        storage.visit_edges_ordered(
+            &mut |count| {
+                expected = Some(count);
+                count
+                    .serialize(&mut *serializer.borrow_mut())
+                    .map_err(|e| StoreError::Serialization(e.to_string()))
+            },
+            &mut |src, dst, kind| {
+                (src, dst, kind)
+                    .serialize(&mut *serializer.borrow_mut())
+                    .map_err(|e| StoreError::Serialization(e.to_string()))?;
+                if report_orphans {
+                    mark_connected(&anchors, &mut connected, src, dst);
+                }
+                written += 1;
+                Ok(())
+            },
+        )?;
+        if expected != Some(written) {
+            return Err(SnapshotError::Encode("snapshot edge count mismatch".into()));
+        }
         writer.flush()?;
         Ok(writer.finish_hex())
     })();
     match finish_res {
-        Ok(revision) => {
-            let orphans = if report_orphans {
-                summarize_orphans(anchors, edges)
-            } else {
-                OrphanSummary::default()
-            };
-            Ok(Some((orphans, revision)))
-        }
+        Ok(revision) => Ok(Some((orphan_summary(anchors, connected), revision))),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -263,10 +286,10 @@ pub(super) fn prepare<S: GraphStorage>(
     storage: &S,
     report_orphans: bool,
 ) -> Result<(OrphanSummary, String), SnapshotError> {
-    let edges = storage.get_all_edges()?;
-    if let Some(done) = try_prepare_raw(dest, storage, &edges, report_orphans)? {
+    if let Some(done) = try_prepare_raw(dest, storage, report_orphans)? {
         return Ok(done);
     }
+    let edges = storage.get_all_edges()?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -313,25 +336,25 @@ pub(super) fn prepare<S: GraphStorage>(
         anchors.sort_unstable();
         anchors.dedup();
     }
-    Ok((summarize_orphans(anchors, &edges), revision))
+    let mut connected = vec![false; anchors.len()];
+    for (src, dst, _) in edges {
+        mark_connected(&anchors, &mut connected, &src, &dst);
+    }
+    Ok((orphan_summary(anchors, connected), revision))
 }
 
-fn summarize_orphans(
-    sorted_anchors: Vec<String>,
-    edges: &[(String, String, EdgeType)],
-) -> OrphanSummary {
-    let mut connected = vec![false; sorted_anchors.len()];
-    for (source, target, _) in edges {
-        // A dangling edge is discarded by the graph builder. Its surviving
-        // endpoint still needs another valid edge to count as connected.
-        if let (Ok(src), Ok(dst)) = (
-            sorted_anchors.binary_search(source),
-            sorted_anchors.binary_search(target),
-        ) {
-            connected[src] = true;
-            connected[dst] = true;
-        }
+fn mark_connected(anchors: &[String], connected: &mut [bool], src: &str, dst: &str) {
+    // The graph builder discards dangling edges, including their surviving end.
+    if let (Ok(a), Ok(b)) = (
+        anchors.binary_search_by(|s| s.as_str().cmp(src)),
+        anchors.binary_search_by(|s| s.as_str().cmp(dst)),
+    ) {
+        connected[a] = true;
+        connected[b] = true;
     }
+}
+
+fn orphan_summary(sorted_anchors: Vec<String>, connected: Vec<bool>) -> OrphanSummary {
     let mut isolated = sorted_anchors
         .into_iter()
         .zip(connected)

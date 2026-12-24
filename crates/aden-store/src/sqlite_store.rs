@@ -108,6 +108,11 @@ JOIN nodes dst ON dst.id = e.dst_id
 WHERE ?2 IS NULL OR e.edge_type = ?2
 ORDER BY r.key, e.dst_id, e.edge_type";
 
+const ALL_EDGES_SQL: &str = "SELECT src.anchor, dst.anchor, e.edge_type FROM edges e \
+             CROSS JOIN nodes src ON src.id = e.src_id \
+             CROSS JOIN nodes dst ON dst.id = e.dst_id \
+             ORDER BY e.src_id, e.dst_id, e.edge_type";
+
 type WalkEdge = (String, String, EdgeType);
 
 fn read_edge_rows(
@@ -1510,6 +1515,48 @@ impl SqliteStorage {
         Ok(spans)
     }
 
+    /// Stream the same projection as file-scoped grep in file order. The
+    /// covering index lets snapshot publication skip reading document bodies.
+    /// Returning false stops the scan, for example when the byte budget is full.
+    pub fn visit_file_spans(
+        &self,
+        mut visit: impl FnMut(&str, &str, [usize; 4]) -> bool,
+    ) -> Result<(), StoreError> {
+        let read_conn = self.lock_read_conn();
+        with_read_tx(&read_conn, |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT f.rel_path, n.anchor, n.start_line, n.end_line, n.start_byte, n.end_byte
+                 FROM files f CROSS JOIN nodes n ON n.file_id = f.id
+                 WHERE n.file_id IS NOT NULL AND n.has_doc = 1
+                   AND n.start_line IS NOT NULL AND n.end_line IS NOT NULL
+                   AND n.start_byte IS NOT NULL AND n.end_byte IS NOT NULL
+                 ORDER BY f.id, COALESCE(n.start_line, 0), n.anchor",
+            ).map_err(map_sqlite_err)?;
+            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                let string = |i: usize| {
+                    row.get_ref(i)
+                        .map_err(map_sqlite_err)?
+                        .as_str()
+                        .map_err(|e| StoreError::Serialization(e.to_string()))
+                };
+                let number = |i: usize| {
+                    row.get::<_, i64>(i).map_err(map_sqlite_err).and_then(|v| {
+                        usize::try_from(v).map_err(|e| StoreError::Serialization(e.to_string()))
+                    })
+                };
+                if !visit(
+                    string(0)?,
+                    string(1)?,
+                    [number(2)?, number(3)?, number(4)?, number(5)?],
+                ) {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_source_spans_for<'a>(
         &self,
         anchors: impl IntoIterator<Item = &'a str>,
@@ -2306,7 +2353,19 @@ impl GraphStorage for SqliteStorage {
     }
 
     fn put_edges_bulk(&self, edges: &[(String, String, EdgeType)]) -> Result<(), StoreError> {
-        if edges.is_empty() {
+        self.put_edges_bulk_iter(
+            &mut edges
+                .iter()
+                .map(|(src, dst, kind)| (src.as_str(), dst.as_str(), *kind)),
+        )
+    }
+
+    fn put_edges_bulk_iter<'a>(
+        &self,
+        edges: &mut dyn ExactSizeIterator<Item = (&'a str, &'a str, EdgeType)>,
+    ) -> Result<(), StoreError> {
+        let edge_count = edges.len();
+        if edge_count == 0 {
             return Ok(());
         }
         let mut conn = self.lock_conn();
@@ -2314,7 +2373,7 @@ impl GraphStorage for SqliteStorage {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
-        let mut id_cache = if cold && edges.len() >= 1024 {
+        let mut id_cache = if cold && edge_count >= 1024 {
             let mut map = HashMap::new();
             {
                 let mut load_stmt = tx
@@ -2337,11 +2396,11 @@ impl GraphStorage for SqliteStorage {
                     "INSERT OR IGNORE INTO edges (src_id, dst_id, edge_type) VALUES (?1, ?2, ?3)",
                 )
                 .map_err(map_sqlite_err)?;
-            let mut sorted = Vec::new();
+            let mut sorted = Vec::with_capacity(if cold { edge_count } else { 0 });
             for (src, dst, edge_type) in edges {
                 let src_id = intern_node_cached(&tx, src, &mut id_cache)?;
                 let dst_id = intern_node_cached(&tx, dst, &mut id_cache)?;
-                let code = i64::from(edge_to_u8(*edge_type));
+                let code = i64::from(edge_to_u8(edge_type));
                 if cold {
                     sorted.push((src_id, dst_id, code));
                 } else {
@@ -2350,6 +2409,7 @@ impl GraphStorage for SqliteStorage {
                         .map_err(map_sqlite_err)?;
                 }
             }
+            drop(id_cache);
             sorted.sort_unstable();
             for (src_id, dst_id, code) in sorted {
                 insert_edge
@@ -2463,14 +2523,39 @@ impl GraphStorage for SqliteStorage {
 
     fn get_all_edges(&self) -> Result<Vec<(String, String, EdgeType)>, StoreError> {
         let conn = self.lock_read_conn();
-        read_edge_rows(
-            &conn,
-            "SELECT src.anchor, dst.anchor, e.edge_type FROM edges e \
-             CROSS JOIN nodes src ON src.id = e.src_id \
-             CROSS JOIN nodes dst ON dst.id = e.dst_id \
-             ORDER BY e.src_id, e.dst_id, e.edge_type",
-            [],
-        )
+        read_edge_rows(&conn, ALL_EDGES_SQL, [])
+    }
+
+    fn visit_edges_ordered(
+        &self,
+        on_count: &mut dyn FnMut(usize) -> Result<(), StoreError>,
+        on_edge: &mut crate::EdgeVisitor<'_>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock_read_conn();
+        with_read_tx(&conn, |tx| {
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM edges", [], |row| row.get(0))
+                .map_err(map_sqlite_err)?;
+            on_count(
+                usize::try_from(count).map_err(|e| StoreError::Serialization(e.to_string()))?,
+            )?;
+            let mut stmt = tx.prepare_cached(ALL_EDGES_SQL).map_err(map_sqlite_err)?;
+            let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
+            while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                let anchor = |i: usize| {
+                    row.get_ref(i)
+                        .map_err(map_sqlite_err)?
+                        .as_str()
+                        .map_err(|e| StoreError::Serialization(e.to_string()))
+                };
+                on_edge(
+                    anchor(0)?,
+                    anchor(1)?,
+                    u8_to_edge(row.get(2).map_err(map_sqlite_err)?)?,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn incoming_counts_by_target(
