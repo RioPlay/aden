@@ -3,28 +3,32 @@
 
 This directory contains agent-facing templates and standards for this repository.
 
-IMPORTANT: If you are an AI agent finding this file, your canonical entry point is `AGENTS.md` in the project root. It defines the reading order and command conventions before you enter this directory.
+Start with the repository's `AGENTS.md` when present. The optional
+templates can be installed without creating that file.
 
 == Agent Reading Order
 
-. `AGENTS.md` (project root) — Manifest and redirect
-. `onboarding.adoc` — How to begin work safely
-. `constraints.adoc` — Hard negative constraints
-. `templates/aden-guide.adoc` — Full command reference
-. `context.adoc` — Project identity and codebase-specific patterns
-. `session.adoc` — Current active sessions (check before working)
+. `onboarding.adoc` — project setup and session workflow
+. `context.adoc` — project identity and conventions
+. `session.adoc` — shared work log
+. `templates/aden-guide.adoc` — source and graph lookup examples
+
+If the project has an authored `constraints.adoc`, follow it. The file
+under `templates/` is a starting point for project-specific constraints.
 
 == Templates
 - `templates/plan.adoc` — initiative specification
 - `templates/module.adoc` — component contract
 - `templates/context.adoc` — shared agent memory
 - `templates/aden-guide.adoc` — command decision tree and token economy
-- `templates/onboarding.adoc` — session locking and validation protocol
+- `templates/onboarding.adoc` — project context, lookups, and session logging
 - `templates/constraints.adoc` — never-commit rules and security posture
 - `templates/protocol.adoc` — session coordination for parallel agents
 
 == Usage
-Run `aden init` to scaffold these templates into any repository.
+Run `aden init . --templates` from the target repository to scaffold
+this workspace. A repeat can overwrite the scaffolded starter files.
+Use `aden agents-md .` to add just the marked lookup guidance to `AGENTS.md`.
 
 == Navigation
 

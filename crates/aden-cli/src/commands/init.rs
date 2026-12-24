@@ -52,7 +52,7 @@ const AGENTS_BEGIN: &str =
 const AGENTS_END: &str = "<!-- END aden:guidance -->";
 
 /// The short, behavior-changing usage block. Kept minimal on purpose — the deep
-/// reference lives in `.agent/aden-guide.adoc`.
+/// reference lives in `.agent/templates/aden-guide.adoc`.
 const AGENTS_GUIDANCE: &str = r#"## Using aden
 
 Choose the smallest retrieval that supplies the evidence you need. Use `read`
@@ -71,10 +71,11 @@ and verification. Tell subagents which checkout and evidence scope to use.
 | Known file and inclusive line range | `read <file> --start-line <n> --end-line <n>` |
 | Structure-aware search (returns enclosing symbol = anchor) | `grep "pattern"` |
 | Optional heuristic discovery when the target is unknown | `ask "how does X work?"` |
-| Find a symbol's definition + call sites | `locate --symbol <name>` |
+| Find a symbol's definition | `locate --symbol <name>` |
+| Find direct caller definitions | `locate --caller-of <anchor>` |
 | Token-budgeted context around a unique symbol or anchor | `asm --from <name-or-anchor>` |
 | Blast radius — what references this | `query --backlinks <name-or-anchor>` |
-| Blast radius — downstream reach | `query --impact <name-or-anchor>` |
+| Outgoing dependencies | `query --impact <name-or-anchor>` |
 
 Unique natural symbol names work directly in `asm` and `query`. Exact anchors
 remain available for repeated names; ambiguity returns sorted candidates and
@@ -89,7 +90,7 @@ incomplete results do not establish absence. Validate graph references with
 Over MCP, `ask` requires the Standard or Full surface. Essential excludes it;
 use `grep`/`locate` for discovery and explicit source or graph tools for evidence.
 
-See `.agent/aden-guide.adoc` for the full reference."#;
+If the optional templates are installed, see `.agent/templates/aden-guide.adoc`."#;
 
 /// `aden agents-md [DIR]` — seed/refresh ONLY the append-only aden usage block in
 /// `<DIR>/AGENTS.md`, without the full `init` scaffolding. Used by the installer
