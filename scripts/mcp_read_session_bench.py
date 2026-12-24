@@ -91,7 +91,7 @@ def read_environment(binary, data, enabled, optimization="resident"):
 class Client:
     def __init__(self, binary, project, data, enabled, optimization="resident"):
         env = read_environment(binary, data, enabled, optimization)
-        self.process = subprocess.Popen([str(binary), "mcp", "stdio", "--surface", "essential", str(project)],
+        self.process = subprocess.Popen([str(binary), "mcp", "stdio", "--surface", "standard", str(project)],
             cwd=project, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding="utf-8", bufsize=1)
         self.lines = queue.Queue()
@@ -158,7 +158,7 @@ def sequence(client, symbol, records, state, identity=None):
     start = time.perf_counter()
     for tool, arguments in [
         ("locate", {"symbol": symbol}),
-        ("understand", {"symbol": symbol}),
+        ("understand", {"symbol": symbol, "profile": "full"}),
         ("query", {"from": "entry", "depth": 2, "edge_type": "Calls", "max_results": 10}),
     ]:
         record = {**(identity or {}), "state": state, "tool": tool, "arguments": arguments, "valid": False}

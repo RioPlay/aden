@@ -1,185 +1,66 @@
 :proj: {project}
 
 [[aden-guide]]
-= How to Use Aden Correctly — AI Agent Reference
+= Using Aden for Repository Lookups
 
-== What Aden Is (and Is Not)
+== Choose a lookup
 
-Aden is a **context compiler**, not a documentation generator.
-It extracts structure from source code and turns it into a traversable knowledge graph.
-Contracts are build artifacts — they are never committed to version control.
-
-[sidebar]
-.Contracts Are Not Docs
-****
-Do NOT:
-
-* Treat contracts as hand-written prose (they are machine-derived)
-* Edit `.aden` files directly (use `aden gen` + review)
-* Commit `.aden/` (they are in `.gitignore`)
-
-DO:
-
-* Use contracts to understand code you haven't read yet
-* Read known source with `aden read`; follow explicit incoming references with `aden query --backlinks`
-* Use `aden heal` to find drift between code and contracts
-****
-
-== Command Decision Tree
-
-[TIP]
-====
-Known file/range: use `aden read`. Exact text: use `aden grep`. Find a symbol:
-use `aden locate`. Follow explicit relationships: use `aden query` or `aden asm`.
-`aden ask` is optional heuristic discovery; verify its selected anchors.
-====
-
-=== Before touching any existing code
-[source,bash]
-----
-aden read src/example.rs --start-line 20 --end-line 60
-aden query --backlinks <symbol> --depth 2
-aden locate <symbol>
-----
-
-=== After writing or modifying code
-[source,bash]
-----
-aden gen <file>
-aden check .
-aden heal --scan .
-----
-
-=== Before every commit
-[source,bash]
-----
-aden ci-check .
-----
-
-=== When lost or investigating
-[source,bash]
-----
-aden ask "How does the error handling subsystem work?"
-aden search "fnv hasher"
-aden doctor .
-----
-
-=== Working with multiple languages
-[source,bash]
-----
-# Aden now supports 305+ languages via tree-sitter.
-# Deep resolvers (call graphs, imports) available for:
-#   Rust, Python, TypeScript/JavaScript, Go
-# Generic symbol extraction for all others (Java, C, C++, PHP, Ruby, Swift, etc.)
-aden gen src/main.py          # Python with import-aware call edges
-aden gen src/app.ts           # TypeScript with ES module resolution
-aden gen src/server.go        # Go with go.mod-aware module paths
-----
-
-=== Continuous development (watch mode)
-[source,bash]
-----
-aden watch .                  # Auto-regenerates contracts on file changes
-----
-
-=== MCP Server (IDE integration)
-[source,bash]
-----
-aden-mcp .                    # Starts MCP server for Claude, Cursor, Zed, Windsurf
-# Exposes aden's tools (ask, asm, grep, query, locate, check, heal) over MCP
-----
-
-== What a Good Contract Node Looks Like
-
-`aden gen` compiles each symbol into a contract node in the per-user project store (see `aden store path`; ADR-003).
-A good contract node has:
-
-. A clear `[[anchor]]` matching the source symbol name
-. An attribute table with: Visibility, Parameters, Return Type, Source File
-. A Description paragraph (not just raw signature)
-. `agent-note::` blocks for uncertainty or TODOs
-
-[CAUTION]
-====
-A bad contract contains:
-
-* No description (just raw signature)
-* Hardcoded absolute paths in `:source_file:`
-* Stale params that don't match the current source signature
-* Missing visibility information
-====
-
-== Reference Integrity Rules
-
-. Every `<<anchor>>` must resolve. Run `aden check` after any anchor change.
-. Every `include::path[]` must exist. Broken includes break the graph.
-. Circular references between contracts are forbidden — checked by `aden check`.
-. Anchor names must be lowercase ASCII with hyphens: `^[a-z0-9_-]+$`.
-
-[IMPORTANT]
-====
-If `aden check` fails, the knowledge graph is in an inconsistent state.
-Do not commit until all references resolve.
-====
-
-== Common Failure Modes
-
-[cols="1,2,1"]
+[cols="1,2",options="header"]
 |===
-|Symptom |Cause |Fix
-
-|Broken `<<refs>>` after refactor
-|Renamed symbol, old anchor lingering in contract
-|Run `aden gen` on modified file, then `aden check`
-
-|`aden heal` reports StaleHash
-|Source changed, contract not regenerated
-|Run `aden heal . --propose` to generate a MergeReconcile patch, then `aden heal . --apply <id>` to apply it (or `aden heal . --fix` to auto-apply clean merges)
-
-|MissingContract for public symbol
-|Forgot to run `aden gen` on new file
-|Run `aden gen <file>`
-
-|DeadLink in include
-|Moved or deleted included file
-|Update include path or remove reference
-
-|Health Score < 1.0
-|At least one drift event exists
-|Run `aden heal --scan` to see all drift events
-
+|Task |Command
+|Read a known range | `aden read src/example.rs --start-line 20 --end-line 60`
+|Find literal text | `aden grep "known_text"`
+|Resolve a definition | `aden locate --symbol <name>`
+|See source and relationships for a known symbol | `aden understand <name-or-anchor>`
+|Find direct callers | `aden query --backlinks <anchor> --edge-type Calls --depth 1`
+|Find outgoing dependencies | `aden query --impact <anchor> --depth 1`
+|Assemble nearby context | `aden asm --from <anchor> --depth 1 --budget 2048`
+|Orient in an unfamiliar checkout | `aden tree --symbols`
+|Browse discovered paths, including docs | `aden tree --files`
 |===
 
-== Token Economy
+Use the canonical anchor when several definitions share a name. Verify a
+candidate caller in source. The graph can omit dynamic calls and other
+relationships. Generic grammars can extract symbols without providing
+caller analysis. A text hit can still be useful when it has no graph anchor.
 
-Aden compresses code context.
-Use the smallest tool that answers your question:
+Core lookup commands default to JSON. Use `--human` for terminal output.
+For a known range, `read` observes source bytes without indexing. Other
+lookup commands can refresh the graph as needed. Inspect freshness and
+truncation before relying on graph evidence. Use `--require-fresh` on a
+graph lookup when your decision requires a current snapshot.
 
-[cols="1,1,2"]
-|===
-|Command |Budget |When to use
+== Work after an edit
 
-|`aden ask --budget 2048`
-|~2000 tokens
-|Quick look-ups, single-symbol reasoning
+. Use `aden impact-diff` for unstaged changes to tracked files. Pass
+  `--staged` for the staged diff or `--since HEAD` for tracked working-tree
+  changes against HEAD.
+. Run the project's relevant tests and checks. Use
+  `aden check . --severity Forbid` to validate documentation references.
+. Use `aden heal .` when you need to inspect contract drift.
+. If a graph lookup reports pending generation, check
+  `aden jobs status .` or the MCP `generation_status` tool before retrying.
 
-|`aden ask --budget 8192`
-|~8000 tokens
-|Deep architectural reasoning, multi-hop queries
+Aden stores generated contracts in the selected project store. Run
+`aden store path` to see its location. Keep rebuildable artifacts out of
+version control.
 
-|`aden asm --from <symbol>`
-|Variable
-|Full cross-reference context assembly; expensive
+== MCP
 
-|===
+Preview and register the server using the same client name in both calls.
 
-[WARNING]
-====
-`aden asm` consumes tokens proportional to graph depth.
-If your project is large, assembly can exceed typical context windows.
-Select a known anchor and bound depth/context explicitly. Use `aden read` for
-source ranges; heuristic `ask` routing is optional.
-====
+[source,bash]
+----
+aden mcp install --platform <platform> --dry-run
+aden mcp install --platform <platform>
+----
+
+Reload the server in the client and try `read` on a known file. Check its
+`root`, file, and source text. Essential is the default
+tool surface. It includes source reads, text search, symbol resolution
+and graph lookups. Heuristic `ask` requires Standard or Full over MCP.
+When a workspace has several repositories, use the returned candidate
+path to retry an ambiguous lookup.
 
 == Related Documents
 
