@@ -106,9 +106,9 @@ Reproduce with `scripts/bench.py` and the query sets under `scripts/eval-sets/`.
 |TanStack/query |TypeScript |11 |0.091 |0.182 |0.182 |0.364
 |===
 
-*Pattern:* hybrid retrieval beats BM25 on every corpus at every recall depth.
-The gain is larger on larger corpora and at lower depths (R@1), where lexical
-matching degrades fastest.
+*Pattern:* hybrid retrieval improved R@20 on all seven listed corpora.
+At R@1 it improved four and tied BM25 on Rust, C# and Python.
+These samples do not establish how the gain scales with corpus size.
 
 *Caveats:*
 

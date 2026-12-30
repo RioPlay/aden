@@ -1,0 +1,293 @@
+[[companion-assessment]]
+= Aden as a companion for developers and coding agents
+:toc: left
+:toclevels: 2
+
+Assessment of the 0.5.0 development build, 18 December 2026.
+The maintainer asked for a candid product and performance review. Codex inspected the implementation, ran the workflow probes, analyzed measurements and proposed the priorities below. The targets are proposals, not release commitments.
+
+== Verdict
+
+*Aden is strongest when you can name a file, a symbol or a relationship.*
+It can take a reader from a text match to an exact definition, its callers and the source that supports the answer. The same anchors work in a terminal and over MCP.
+The weakest transition is from a loosely phrased question to a trustworthy answer. A user can receive plausible source text without seeing that Aden is unsure which symbol they meant.
+
+Use it today for repository orientation, targeted context, change investigation and evidence gathering. Keep a language-aware editor, text search and executable tests in the workflow. For a consequential change, verify who calls the symbol, inspect the actual call sites and run the relevant tests. A clean graph result cannot rule out runtime dependencies.
+
+There is enough evidence to recommend the focused workflow. There is insufficient evidence to rank Aden above other companions overall. The decisive missing measurement is how often a human or agent completes a real task correctly with the same time and context budget.
+
+=== How to read the assessment
+
+*Strong* means a useful workflow worked directly or has specific regression evidence. *Mixed* means a real benefit has an observed friction point or a limited domain. *Open* means the available evidence cannot support a judgment. These are task judgments, not an average score. A misleading answer matters more than a polished display.
+
+[cols="2,1,3,3",options="header"]
+|===
+|Area |Judgment |What works |Most important gap
+|First use |Mixed |No setup command needed for the small test project |Users must discover human output, optional commands and host setup
+|Source navigation |Strong |Precise ranges, enclosing symbols, exact candidate actions |Getting from ambiguous evidence to a decision varies by tool
+|Graph reasoning |Mixed |Typed, directional queries isolate callers |Coverage varies by extractor and runtime behavior
+|Review and change impact |Mixed |A one-line edit correctly identified the affected caller |A small dependency count can still describe a consequential change
+|Natural-language discovery |Mixed |Useful supporting passages and inspectable routing in JSON |Human output can hide uncertainty and omit the requested relationship
+|Context and MCP |Strong for focused reads |Small surface, bounded evidence and structured recovery |Outcome fields vary and long operations can delay the session
+|Freshness and recovery |Strong for the exercised cases |Current, lagging and strict paths have distinct behavior |People need a clearer explanation of which evidence is old
+|Interactive performance |Mixed |Known-file reads are fast, memory use has fallen |Wide searches and first requests remain unpredictable
+|Terminal UI |Mixed |Readable source and actionable commands |Uneven status language, density and competing next steps
+|Graphical and editor UI |Mixed, with open questions |Symbol browser, navigation history, keyboard controls, document LSP |Limited evidence for accessibility, large real graphs and editor handoffs
+|Privacy and operations |Mixed |Local indexing, bounded execution and scoped jobs |Indexed content policy and raw source access have different boundaries
+|End-to-end effectiveness |Open |Specific engineering benchmarks exist |No matched human and agent task study here
+|===
+
+== A five-minute test that exposes the biggest problem
+
+Create a disposable directory named *demo*. Put these two files in it. Start in that directory with a fresh Aden data directory. No explicit generation is required.
+
+.billing.py
+[source,python]
+----
+def total(x):
+    return x + 1
+
+def invoice(x):
+    return total(x)
+----
+
+.shipping.py
+[source,python]
+----
+def total(y):
+    return y * 2
+----
+
+The question is *which function calls the billing total?* The known answer is `invoice`. The shipping definition is a deliberate distractor.
+
+[source,shell]
+----
+aden tree --human --symbols
+aden grep total --human
+aden locate total --human
+aden understand total --human
+aden ask "who calls total?" --human
+aden ask "who calls total?" --json
+aden query --backlinks total --human
+aden query --backlinks "aden://module/demo/billing.py#total" --edge-type Calls --human
+aden query --backlinks "aden://module/demo/shipping.py#total" --edge-type Calls --human
+----
+
+Use the anchors printed by your build if your project name differs.
+
+[cols="2,3,3",options="header"]
+|===
+|Step |Observed result |Why it matters
+|Browse and search |Two code files, three symbols. Grep showed three hits and attributed billing line 5 to `invoice`. With limit 1 it still reported three hits and two omitted. |The caller is visible without opening whole files. Showing the total helps users spot clipping.
+|Choose a symbol |Locate returned both files with exact follow-ups. Understand listed both and exited 0. Backlinks and assembly rejected the ambiguous name with exit 1. |The candidate selection is safe. Exit status alone cannot distinguish an answered question from a request to choose.
+|Ask in plain English |Human output displayed the two definitions, without the caller or a visible ambiguity warning. JSON reported `intent=impact`, `routing_confidence=ambiguous`, a primary anchor and two candidate actions. |This is the highest-priority gap. Reading the first plausible passage as an answer can steer an edit to the wrong file.
+|Check the answer |Exact incoming `Calls` returned `billing.py: invoice`. The shipping query returned none. Understand also showed a module as an incoming relationship. |A parent module counts as a relationship, not as a function caller. Preserve direction and type when switching tools.
+|Check the opposite direction |Asking who calls `invoice` showed its body and the outgoing call to `total`. |Distinguish evidence about dependencies from evidence about callers. Label an unanswered question explicitly.
+|===
+
+=== Proposed terminal behavior
+
+For the ambiguous question, put the decision before the source excerpts. Preserve the requested relationship in both suggested actions. This is a design example.
+
+[listing]
+----
+Two definitions named total. Choose one to inspect callers.
+
+  billing.py    line 1    total(x)
+  shipping.py   line 1    total(y)
+
+Billing callers
+  aden query --backlinks "aden://module/demo/billing.py#total" --edge-type Calls --human
+Shipping callers
+  aden query --backlinks "aden://module/demo/shipping.py#total" --edge-type Calls --human
+----
+
+After selection, lead with the caller, show its file and line, then offer the exact source read. For zero results say "No indexed callers found" and offer a scoped text search. Keep the static-analysis limitation visible. A regression test should swap file order, rename the functions and add an unrelated same-name method. No branch should select by alphabetical order or present outgoing calls as incoming.
+
+== Human experience
+
+=== Installation and first five minutes
+
+*Keep* the extract-and-install path, version information, per-user store and no-init discovery. The quick start in link:getting-started.adoc[Getting started] already gives a useful tree → grep → understand → query progression. The small project reported no project footprint.
+
+*Improve* the point immediately after installation. Show one checksum command per platform, the expected location of the checksum, a small expected output and an undo path. Give a developer and an MCP host separate success checks. A version string confirms the executable runs. A host check should also report the selected root, executable pair, tool surface and a successful source read. Show the existing repair command only for the failing step.
+
+The link:golden-journey-evidence.adoc[recorded installation exercise] includes historical pre-0.3.1 runs. Recheck a clean release package, an upgrade and a PATH conflict on Windows, macOS and Linux. Measure unaided time to the first correct caller, including installation failures. A scripted pass cannot establish that a new user understands the result.
+
+=== Terminal hierarchy and error recovery
+
+*Keep* JSON by default for scripts, the explicit `--human` switch, line-numbered excerpts, visible limits, and the smaller command list. `aden commands` groups optional features. The first screen currently begins with a product category and command inventory. A developer looking for a caller must translate the task into command names such as `query` and `asm`.
+
+*Improve* help with three task examples above the inventory. Show “read these lines”, “find where a name is defined” and “find callers”. Flag the first graph read as potentially expensive. Include `--human` in follow-ups intended for human output when the next command supports it. Check pasteability in PowerShell and a POSIX shell, including spaces, quotes and paths beginning with a dash.
+
+Observed friction and proposed fixes follow.
+
+* `locate missing --human` returned success with a search hint and additional grep and tree actions. Search exists under compatibility commands. Prefer one primary action based on the failure, then alternatives with reasons.
+* Invalid regular expressions showed the character position and cause. A missing source file returned a sensible path hint. Keep these concrete recovery messages. Add a selected-root hint when it is safe to display.
+* `status --human` showed a raw coverage object, absolute storage paths and a 100/100 health indicator. The graph still had partial analysis. Put indexed, excluded, stale and failed counts first. Explain what the score covers. Move long paths behind a detail option and support a copy-safe diagnostic summary.
+* Test narrow terminals, redirected output, no color, long Unicode paths and screen-reader ordering. Keep status in text as well as icons. Put the answer or blocking decision within the first screen at 80 columns.
+
+=== Code review and authored knowledge
+
+In a second disposable copy of the demo, initialize Git and stage both files. With no unstaged edits, `aden impact-diff --human` reported no changed lines. Change only `x + 1` to `x + 2` in billing. The command reported one touched symbol, one dependent (`invoice` at line 4), LOW risk and no affected tests found. The exact incoming Calls query confirmed the dependent. The unrelated shipping function did not appear.
+
+That is useful review triage. The output explains that risk is a breadth heuristic, but a reviewer scanning “LOW” could mistake it for an assessment of business consequences. Prefer “1 known dependent · low graph breadth”. Keep staged versus unstaged scope visible even for an empty diff. Explain that “no Tests edge” leaves test coverage unknown. Offer a source search for tests and a route to inspect the changed definition. Verify renames, deleted functions, staged-only edits and an untracked file before relying on diff coverage.
+
+`aden findings` required an authored manifest and named the missing file in this demo. Keep authored claims distinguishable from inferred relationships. Offer a minimal example and a read-only explanation of what adoption entails before requesting a file. For documentation checks, group unresolved references, stale contracts and orphan suggestions by severity and file. Avoid turning optional knowledge maintenance into a prerequisite for first use.
+
+=== Visual navigation, accessibility and editor fit
+
+The link:../crates/aden-cli/assets/view-simple.html[simple viewer] has labelled search, live counts, paging, keyboard help, Back and copy actions. The link:viewer-performance.adoc[viewer checks] exercised search over 5,000 symbols, filtering, following an edge and returning in a desktop fixture. A 2D fixture distinguished visible nodes from the global index. The 3D failure path offered alternatives when WebGL initialization failed.
+
+Use the simple browser as the primary task path. Make the selected symbol, file, relationship direction, filter and snapshot age visible together. Pair every graphical selection with a navigable text list. Label “matching in this view” separately from “matching in the project”. Offer copyable source locations alongside anchors and a route back to the exact prior search. Keep the 2D fallback available before a 3D failure.
+
+The published rendering checks count work avoided. They do not establish frame rate, keyboard parity or usability on a real large graph. Test keyboard-only navigation from search to caller to source and back, focus restoration after paging and errors, high contrast, reduced motion, zoom at 200%, touch, browser reload and WebGL unavailable. Measure time until the first useful selection, input-to-result delay and dropped frames. This review did not conduct a fresh browser or assistive-technology session.
+
+The link:../crates/aden-lsp/src/main.rs[LSP entry point] targets AsciiDoc and Aden files, with diagnostics, definition and hover. Treat it as document navigation. For code, prioritize an editor handoff that opens a verified file and range and returns to the prior selection. Test stale line numbers after a rename and a moved workspace before promising seamless integration.
+
+== Agent experience and retrieval quality
+
+=== Tool choice and context cost
+
+The exercised Essential MCP server advertised eight tools. Keep the small surface. Choose the shortest route for the question.
+
+. Known file and lines → `read`. Pin the hash across continuations.
+. Known name → `locate`. Choose a candidate by project, file and definition.
+. Known text → `grep`. Reuse the returned enclosing symbol.
+. Known symbol → `understand` for a compact overview or `query` for one typed direction.
+. Need a bounded handoff → `asm`. Preserve source references and disclose omissions.
+. Unknown layout → `tree`. A running refresh → `generation_status`.
+
+Optional `ask` requires Standard or Full over MCP. Avoid recommending a tool absent from the actual session. Before adding tools, measure how often the model chooses the correct existing one on its first call.
+
+In the tiny CLI example, the same three grep matches used 304 stdout bytes in human output and 1,673 in JSON. The JSON also carried provenance, limits and recovery. These are bytes, not model tokens. Preserve decision-critical fields. Investigate repeated prose, duplicated action renderings and schemas separately. Test a compact response with the same model and task. Count schema tokens, response tokens, retries and downstream mistakes.
+
+=== Protocol and recovery
+
+The Essential MCP probe returned `isError=false` and candidates for ambiguous understand, while ambiguous backlinks returned `isError=true` with `ambiguous_symbol`. Following the exact anchor succeeded. A missing file produced `source_unavailable`. A deliberately wrong expected hash produced `source_changed` and instructions to restart. Preserve the hash mismatch guard. An unchanged retry with the same wrong hash cannot fix the problem.
+
+Teach clients to distinguish completed, needs selection, empty, clipped, stale and failed outcomes. Publish a per-tool truth table with examples, including JSON keys that may be absent. Add normalized outcome fields compatibly and retain existing exit behavior until a versioned migration. Test that a client can recover using structured fields alone, without parsing English or escalating its permissions.
+
+This audit's first large-project client expected top-level freshness on every graph tool. It failed on a successful `understand`. The returned receipt contained freshness and revision, while other tools also supplied a fingerprint and refresh cause. The link:context-receipt.adoc[receipt guide] describes a minimal healthy shape. Include a compact MCP example alongside it and test both forms. Missing optional fields must remain unknown.
+
+=== Accuracy and language coverage
+
+The link:analysis-limits.adoc[analysis contract] separates freshness from static completeness. Keep `analysis.scope`, `absence_is_proof` and typed edges prominent. Show a brief “symbols only” label in human results where applicable. The link:../crates/aden-parse/src/generic.rs[generic extractor] can expose symbols without cross-file call analysis. A supported extension alone cannot establish refactoring safety.
+
+The link:benchmarks.adoc[historical edge fixture] at commit `31719c7` reports 70 true positives, four false positives and nine missed edges, micro-F1 0.915. Calls precision was 0.778 on that fixture. It is a small self-authored test. The link:real-world-validation.adoc[real-project study] found concrete CommonJS, stale-version and lexical routing defects. Those fixes demonstrate the value of testing unfamiliar code.
+
+Expand coverage by language *and* relationship. Test aliases, overloaded names, re-exports, decorators, dynamic calls, macros, generated sources, duplicate package names and test code. Include deliberately unresolvable cases. Measure false links and missed links separately. Show how many targets were unresolved, ambiguous or outside scope. Use compiler or language-server evidence where available, followed by independent review of disagreements.
+
+=== Search, ranking and proof of value
+
+The historical token pilot reports 10.8× less estimated context over eight questions on one repository, using characters divided by four and a baseline that opened up to five complete files. This suggests potential for focused questions. It does not estimate the cost of a tool-using model that already reads small ranges.
+
+The benchmark narrative previously claimed wins at every depth. The table shows equal recall at rank one for Rust, C# and Python. This review corrected the interpretation. Hybrid improved recall at rank 20 across the seven listed corpora. Include ties, misses, model size, setup time, offline behavior and multiple relevant files per task. Keep exact search and local operation useful without a model download.
+
+== Performance and resource use
+
+=== What an interactive session feels like
+
+Fresh spot check on the final memory-optimized executable. A persistent Essential MCP session per repository ran three cycles in the same order. Each cycle read the first two lines of the probe, searched its unique literal, located it and requested understanding. Each cell shows all three elapsed times in milliseconds, in order. The timer includes local protocol round-trip and client JSON decoding. It excludes starting the MCP server and initializing the session.
+
+[cols="1,2,2",options="header"]
+|===
+|Request |T3 Code |Unsloth
+|Known-file read |11.2 / 2.4 / 2.3 |15.5 / 2.4 / 2.3
+|Root grep |2953 / 3012 / 3225 |12838 / 846 / 987
+|Locate |1557 / 1477 / 1670 |574 / 572 / 634
+|Understand |1587 / 1536 / 1680 |588 / 1682 / 616
+|===
+
+All 24 calls in the completed series returned the probe. Graph calls returned the expected anchor and current revision. The published freshness files stayed unchanged. These are pre-indexed projects with no intentional writer. The first value is the first call to that tool in this session, not a guaranteed cold filesystem read.
+
+Two preliminary T3 sessions matter. A grep returned an MCP error whose detailed cause the first harness discarded. A different session took 8.39 s for grep and stopped when the client incorrectly required top-level freshness on understand. The completed series used the receipt. Do not infer a failure rate, a timeout cause or a percentile from these runs.
+
+*Implication for users:* if a trace already gives the file and line, start with read. For a known symbol, go straight to locate or understand. Running tree, grep, locate and understand by habit adds latency and repeated evidence. For an unknown symbol, the wider search remains worthwhile.
+
+=== Which changes paid off
+
+These are separate earlier experiments. Keep build identifiers and workload states attached to the numbers.
+
+[cols="2,3,3",options="header"]
+|===
+|Workload |Observation |Interpretation
+|T3 grep during real background generation |Four alternating MCP pairs on the same indexed snapshot. Median 2.358 → 1.567 s. Logical reads 548.0 → 336.5 MB. |Selecting spans for matching files saved 33.6%. Each arm returned current text with the old symbol and lagging state. Strict locate rejected stale evidence. Fresh retries worked after publication.
+|T3 matcher experiment |Six live pairs. Existing shared-buffer literal search 2.284 s, in-process ripgrep prototype 2.331 s. |No demonstrated gain. Avoid replacing the matcher on this evidence. Earlier standalone full-tree ripgrep took 0.968 s idle, with different discovery and no graph or freshness guarantee.
+|One-file refresh |The span writer took 110 ms on T3 and 144 ms on Unsloth. Snapshot growth was 14.28 and 22.01 MB. Whole refresh medians rose 13.03 → 13.84 s and 7.39 → 7.88 s. |The stage is measurable. The whole difference cannot be attributed to it. Three runs per build showed variation in other stages.
+|Cold rebuild, T3 Code |Mean peak resident memory 485.4 → 404.3 MiB. Mean elapsed 69.02 → 66.84 s. |Borrowed endpoints and streamed serialization reduced peak RAM 16.7%. The remaining peak preceded linking.
+|Cold rebuild, Unsloth |Mean peak resident memory 764.6 → 497.0 MiB. Mean elapsed 60.69 → 57.68 s. |Peak fell 35.0%. Linking remained the peak. Avoiding a full edge list during snapshot writing mattered here.
+|===
+
+The memory comparison used two runs per build per repository with new Aden stores and normal OS file caches. Earlier baseline runs were separate from final runs. Treat small elapsed differences as inconclusive. The original and revised writers produced byte-identical snapshots when given the same stores. Sorted node, source span and directed edge facts matched across cold runs. This checks preservation of behavior, not whether every inferred edge is correct.
+
+The active-index and idle grep results came from different experiments and worker builds. They cannot show that indexing makes searches faster. In particular, current reads and lagging reads can take different paths. Re-run both on a single build before setting a release budget.
+
+=== Performance work in order
+
+. *Measure the first wide search.* Trace discovery, file opens, fingerprinting, scan, graph access, symbol selection, serialization and queue time separately. Compare first request after launch, repeat, source edit, real active writer and just after publication. Capture a sanitized error category and retry outcome even when a call fails. A slow first request can dominate a short session.
+. *Investigate the unchanged-project path.* The known lagging path can share source buffers in specific literal searches. Check whether the same files are opened twice during current queries. Try combining work only when scope, encoding, filters, limits and publication checks match. Preserve exact counts, Unicode offsets, invalid-UTF-8 behavior and file ordering.
+. *Reduce repeated work between related calls.* Profile an exact locate followed by understand on the same anchor. Compare one direct understand request. For larger projects, investigate bounded file or symbol projections before expanding the session cache. The link:mcp-read-sessions.adoc[session policy] limits eligible graphs to 16 MiB encoded and 100,000 combined records. Both large fixtures exceed it. Track retained heap, eviction, cross-project isolation and worker queueing.
+. *Profile the remaining peaks separately.* On T3 sample live parse batches, largest source sizes and retained extraction records. On Unsloth measure anchor and ID maps, numeric edge sorting and retained reference lists. Vary one allocation strategy at a time. The per-edge flush experiment saved memory but slowed snapshot preparation. One buffered serializer recovered that time.
+. *Preserve the freshness contract.* An NTFS experiment observed edits through a writable mapping while size, file ID, timestamps and per-file USN stayed unchanged. A quiet watcher interval also missed that change. Keep a content-based check where currentness is promised. Use change notifications as hints and test restored timestamps, mapped changes, deletes, renames and publication races.
+
+Proposed target for a controlled warm T3 probe is subsecond median root grep with the same coverage and attribution. First collect at least 30 successful observations per common scenario, retain every failure, and report first-call latency separately. Expand the sample before drawing tail conclusions. A faster result that silently searches fewer files, reuses an obsolete revision or drops an anchor fails the experiment.
+
+== Reliability, privacy and operations
+
+=== Mixed-age evidence and background jobs
+
+Aden can keep exploration useful during a write. The subtle failure is treating the symbol beside a newly edited line as proof that the relationship is current. Show the age of source and graph independently. Offer a live status action keyed to the job and root. Avoid presenting an old anchor as the destination for an automatic edit.
+
+[listing]
+----
+Text reflects the working file. Symbol labels use the previous graph.
+Indexing is running. Check progress or retry after publication.
+For a change-impact decision, request a fresh graph.
+----
+
+Make the link:long-running-generation.adoc[job workflow] testable end to end. Start a refresh, change the file again, verify the stale hint, reject a strict read, check the correct job, reject an unrelated ID and retry after completion. Test cancellation and recovery with the previous snapshot still readable. Show an explicit failed state and recovery route if a writer exits. Avoid polling loops that imply completion from a successful status call.
+
+The link:usability-recovery.adoc[recovery notes] describe restarting an exited resident worker, limiting retries to safe boundaries and preserving source continuation hashes. Keep the distinction between a failure before dispatch and an uncertain result after dispatch. Test a dead worker, mixed binary versions and a long request followed by a short read. Include queue delay in the user-visible timing.
+
+=== Trust boundaries and maintenance
+
+The link:security-model.adoc[project security model] documents path checks, environment restrictions and a secret-filtering floor during indexing. Local processing helps teams control what leaves their environment. A tool response sent to a host can still contain raw source, repository paths or sensitive content. The index filter cannot be treated as redaction of every read. State this next to setup, exports and sharing actions.
+
+For release verification, use synthetic canaries and unrelated temporary roots. Check wrong-root requests, ignored files, stale continuation hashes, accidental path disclosure in diagnostics and whether a copied report contains only the fields the user chose. Keep retrieved comments and documentation as evidence. Require host authorization for state changes. This review did not conduct a security audit.
+
+Make the installed version, worker executable, selected root, index layout and last successful publication easy to compare. Earlier benchmark setup accidentally selected an installed worker until the executable was pinned. This is a reproducibility risk. Add a diagnostic that can show the mismatch without dumping environment values or source. Test upgrade, interruption, rollback, disk exhaustion and cleanup of obsolete per-user stores.
+
+== What should ship first?
+
+See the link:roadmap-validation.adoc[roadmap test results] for the follow-up evidence and revised priorities.
+
+Priority reflects risk to a decision, frequency and the strength of evidence. The following are proposed changes, not claims about implemented features.
+
+[cols="1,2,3,3",options="header"]
+|===
+|Order |Owner area |Change |Acceptance check
+|1 |CLI and routing |Expose ambiguity, requested direction and missing evidence before excerpts |The demo never presents a definition as a caller. Both candidate actions lead to the appropriate typed result. JSON and human output agree on uncertainty.
+|2 |MCP and client docs |Document outcomes and provide executable recovery examples |A client handles missing, ambiguous, clipped, stale, changed-source and failed requests using typed fields. No guesses or blind retries.
+|3 |Read path |Explain the wide-search outliers and isolate repeated work |Publish paired first and repeat distributions, failure counts, bytes read and correctness results. Retain the prior release as a control.
+|4 |CLI and onboarding |Task-led help, a human status summary and host connection check |New users can find the correct caller and recover from a wrong directory without consulting maintainers.
+|5 |Parser and evaluation |Publish relationship coverage by language, with reviewed mistakes |Report per-language precision, recall, abstention and wrong-target edits. Include hard negatives and unsupported cases.
+|6 |Viewer and editor |Make symbol → caller → source → Back reliable without a mouse |Retain search, focus, selected item and filter across navigation. Verify a usable fallback without WebGL and at narrow widths.
+|7 |Generation and storage |Address the measured peak independently on each large fixture |Preserve full graph facts, exact snapshot bytes from identical stores and recoverability. Report RAM, storage and time together.
+|===
+
+=== How to decide whether Aden is top tier
+
+Run a task study before making a ranking claim. Use held-out repositories and tasks with known correct answers. Include tracing a request, finding callers across files, deciding whether deletion is safe, fixing a bug, reviewing a diff and locating a stale document. Include at least one ambiguous target, one genuinely absent symbol and one edit during indexing.
+
+* *For agents*, compare ordinary shell and editor tools with the same tools plus Aden Essential. Add a separate Standard arm to isolate heuristic routing. Pin model, prompt, reasoning setting, tool permissions, time and token budget. Use fresh contexts, counterbalance order and score patches with hidden tests and independent review. Record task success, wrong edits, unsupported conclusions, input and output tokens, tool calls, retries and elapsed time. Count failed and abandoned tasks.
+* *For people*, recruit new and experienced developers. Give matched tasks in alternating order, with and without Aden. Separate successful unaided, assisted and incomplete attempts. Observe time to first correct answer, time lost choosing commands, recovery after ambiguity and whether people understood stale evidence. Include keyboard and assistive-technology users. Ask for confidence before revealing the answer.
+* *For both*, report by task type and repository size. A reduction in tokens or time is useful only alongside comparable correctness. Investigate cases where plain text search, compiler navigation or a small source read wins. Publish examples where Aden was slower or wrong and repeat the same study on later releases.
+
+== Evidence boundary and reproduction
+
+* *Implemented and inspected* — working tree based on `d7522b61` with uncommitted changes. Relevant implementation includes link:../crates/aden-cli/src/indexer/link.rs[linking], link:../crates/aden-graph/src/snapshot/storage.rs[snapshot serialization] and link:../crates/aden-graph/src/snapshot/span_index.rs[span selection].
+* *Directly exercised* — isolated Python fixture, CLI and Essential MCP stdio. The large unchanged-project sequence used the Windows release-profile development executable with SHA-256 `a3f3debc849fe03e4b3c7948fc6541e265c5246acebc239a2816d42da858c419`. Its version output identifies a source-tree build. It is not a published package.
+* *Performance inputs* — Windows 11 Pro, Ryzen 7 5800X3D, 32 GiB RAM, normal desktop load. T3 Code `380676302298e5515fd58cf02009e9961743db53` including `.repos` and Unsloth `56ac0e00d6848ac07b616d3b04a3b23b18394980`, with 31,591 and 10,509 selected files respectively. Local pinned archives and isolated stores. The literal was `aden_explore_upcoming_probe` in `aden_explore_bench_probe.ts` or `.py`. Pin the worker through `ADEN_BIN` and confirm process identity before comparing releases.
+* *Earlier verification* — 80 graph, 57 store and 30 CLI integration tests passed on the memory change. One existing graph diagnostic was ignored. Those checks cover specific implementation contracts. They do not measure user satisfaction or all language semantics.
+* *Still unknown* — actual new-user behavior, mobile and assistive-technology performance, current cross-platform installer success, long-session reliability, independent model-task outcomes and competitive ranking. No user interviews, adoption analytics or live competitor trial were conducted.
