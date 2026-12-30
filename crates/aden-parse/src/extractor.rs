@@ -148,34 +148,134 @@ pub(crate) fn make_anchor(crate_name: &str, file_name: &str, symbol: &str) -> St
     format!("aden://module/{crate_name}/{file_name}#{symbol}")
 }
 
-/// Detect whether `p` is a project manifest root.
+const MANIFEST_FILES: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "go.mod",
+    "tsconfig.json",
+    "jsconfig.json",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+];
+
+fn is_manifest_filename(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        MANIFEST_FILES
+            .iter()
+            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+            || name.to_ascii_lowercase().ends_with(".gemspec")
+    }
+    #[cfg(not(windows))]
+    {
+        MANIFEST_FILES.contains(&name) || name.ends_with(".gemspec")
+    }
+}
+
+/// Detect whether `p` is a project manifest root in a single directory read.
 fn is_manifest_root(p: &Path) -> bool {
-    p.join("Cargo.toml").exists()
-        || p.join("package.json").exists()
-        || p.join("pyproject.toml").exists()
-        || p.join("setup.py").exists()
-        || p.join("setup.cfg").exists()
-        || p.join("go.mod").exists()
-        || p.join("tsconfig.json").exists()
-        || p.join("jsconfig.json").exists()
-        || p.join("pom.xml").exists()
-        || p.join("build.gradle").exists()
-        || p.join("build.gradle.kts").exists()
-        || p.join("Gemfile").exists()
-        || p.read_dir()
-            .ok()
-            .map(|mut d| {
-                d.any(|e| {
-                    e.ok()
-                        .and_then(|e| {
-                            let n = e.file_name();
-                            let s = n.to_string_lossy();
-                            (s.ends_with(".gemspec")).then_some(())
-                        })
-                        .is_some()
-                })
-            })
-            .unwrap_or(false)
+    let Ok(entries) = p.read_dir() else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if is_manifest_filename(name) && (name.ends_with(".gemspec") || entry.path().exists()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Request-scoped memoization for ancestor manifest/VCS checks during
+/// multi-directory project root inference (e.g. Python layout preparation).
+#[derive(Default)]
+pub struct ProjectRootCache {
+    manifest_dir: HashMap<PathBuf, Option<PathBuf>>,
+    git_dir: HashMap<PathBuf, Option<PathBuf>>,
+    canonical_dir: HashMap<PathBuf, PathBuf>,
+}
+
+impl ProjectRootCache {
+    fn canonical(&mut self, dir: &Path) -> PathBuf {
+        if let Some(hit) = self.canonical_dir.get(dir) {
+            return hit.clone();
+        }
+        let canon = cached_canonical_dir(dir);
+        self.canonical_dir.insert(dir.to_path_buf(), canon.clone());
+        canon
+    }
+
+    fn nearest_manifest(&mut self, dir: &Path) -> Option<PathBuf> {
+        let mut chain = Vec::new();
+        let mut found = None;
+        for ancestor in dir.ancestors() {
+            if let Some(hit) = self.manifest_dir.get(ancestor) {
+                found = hit.clone();
+                break;
+            }
+            if is_manifest_root(ancestor) {
+                found = Some(ancestor.to_path_buf());
+                self.manifest_dir
+                    .insert(ancestor.to_path_buf(), found.clone());
+                break;
+            }
+            chain.push(ancestor.to_path_buf());
+        }
+        for visited in chain {
+            self.manifest_dir.insert(visited, found.clone());
+        }
+        found
+    }
+
+    fn nearest_git(&mut self, dir: &Path) -> Option<PathBuf> {
+        let mut chain = Vec::new();
+        let mut found = None;
+        for ancestor in dir.ancestors() {
+            if let Some(hit) = self.git_dir.get(ancestor) {
+                found = hit.clone();
+                break;
+            }
+            if ancestor.join(".git").exists() {
+                found = Some(ancestor.to_path_buf());
+                self.git_dir.insert(ancestor.to_path_buf(), found.clone());
+                break;
+            }
+            chain.push(ancestor.to_path_buf());
+        }
+        for visited in chain {
+            self.git_dir.insert(visited, found.clone());
+        }
+        found
+    }
+
+    /// Equivalent to [`infer_project_root`] for a source file path, reusing
+    /// ancestor manifest, `.git`, and canonicalization results across files.
+    pub fn infer_project_root_for_file(&mut self, path: &Path) -> PathBuf {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(path);
+        if let Some(root) = self.nearest_manifest(parent) {
+            return self.canonical(&root);
+        }
+        if let Some(repo) = self.nearest_git(parent)
+            && let Ok(rel) = path.strip_prefix(&repo)
+            && rel.components().count() > 1
+            && let Some(std::path::Component::Normal(top)) = rel.components().next()
+        {
+            let root = repo.join(top);
+            return self.canonical(&root);
+        }
+        self.canonical(parent)
+    }
 }
 
 /// Infer the **project root directory** for `path` — the directory that
@@ -1574,6 +1674,83 @@ mod tests {
         let rel = project_relative_file(&path, &root);
 
         assert_eq!(rel, "src/commands/heal.rs");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_root_cache_matches_infer_project_root_across_layouts() {
+        let base = std::env::temp_dir().join(format!(
+            "aden_project_root_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // 1. Manifest root with sibling packages + a nested sub-package manifest.
+        let mono = base.join("mono");
+        fs::create_dir_all(mono.join("src/pkg_a")).unwrap();
+        fs::create_dir_all(mono.join("src/pkg_b")).unwrap();
+        fs::create_dir_all(mono.join("subpkg/mod")).unwrap();
+        fs::write(mono.join("pyproject.toml"), "[project]\nname='mono'\n").unwrap();
+        fs::write(
+            mono.join("subpkg/pyproject.toml"),
+            "[project]\nname='sub'\n",
+        )
+        .unwrap();
+        let f_a = mono.join("src/pkg_a/a.py");
+        let f_b = mono.join("src/pkg_b/b.py");
+        let f_sub = mono.join("subpkg/mod/c.py");
+        fs::write(&f_a, "x = 1\n").unwrap();
+        fs::write(&f_b, "y = 2\n").unwrap();
+        fs::write(&f_sub, "z = 3\n").unwrap();
+
+        // 2. Gemspec-only manifest root.
+        let gem = base.join("gem");
+        fs::create_dir_all(gem.join("lib")).unwrap();
+        fs::write(gem.join("demo.gemspec"), "").unwrap();
+        let f_gem = gem.join("lib/app.rb");
+        fs::write(&f_gem, "def hi; end\n").unwrap();
+
+        // 3. Manifest-less git repo (subdir vs root-level file).
+        let git_repo = base.join("git_only");
+        fs::create_dir_all(git_repo.join(".git")).unwrap();
+        fs::create_dir_all(git_repo.join("pkg/deep")).unwrap();
+        let f_git_sub = git_repo.join("pkg/deep/m.py");
+        let f_git_root = git_repo.join("top.py");
+        fs::write(&f_git_sub, "a = 1\n").unwrap();
+        fs::write(&f_git_root, "b = 2\n").unwrap();
+
+        // 4. Negative control: plain directory with no manifest or .git.
+        let plain = base.join("plain/inner");
+        fs::create_dir_all(&plain).unwrap();
+        let f_plain = plain.join("lonely.py");
+        fs::write(&f_plain, "c = 3\n").unwrap();
+
+        let mut cache = super::ProjectRootCache::default();
+        for file in [
+            &f_a,
+            &f_b,
+            &f_sub,
+            &f_gem,
+            &f_git_sub,
+            &f_git_root,
+            &f_plain,
+        ] {
+            assert_eq!(
+                cache.infer_project_root_for_file(file),
+                infer_project_root(file),
+                "mismatch for {}",
+                file.display()
+            );
+        }
+        assert_eq!(
+            cache.infer_project_root_for_file(&f_plain),
+            fs::canonicalize(&plain).unwrap()
+        );
+        assert_ne!(
+            cache.infer_project_root_for_file(&f_sub),
+            cache.infer_project_root_for_file(&f_a)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

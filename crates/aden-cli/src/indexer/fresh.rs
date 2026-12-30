@@ -257,7 +257,7 @@ fn stable_hex(parts: impl IntoIterator<Item = (String, Vec<u8>)>) -> String {
 /// fingerprinting; larger files stream on the main thread to bound peak RAM.
 const FINGERPRINT_INLINE_MAX_BYTES: u64 = 1024 * 1024;
 /// Number of files dispatched per parallel batch.
-const FINGERPRINT_BATCH_SIZE: usize = 32;
+const FINGERPRINT_BATCH_SIZE: usize = 128;
 
 enum FingerprintedBody {
     Loaded { meta_len: u64 },
@@ -354,18 +354,25 @@ fn fingerprint_sources(
     }
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     // C macro config fingerprints depend only on the source file's parent
-    // directory; resolve once per unique parent instead of per file.
-    let mut c_configs: std::collections::HashMap<&Path, String> = std::collections::HashMap::new();
+    // directory; resolve once per unique parent in parallel instead of per file.
+    let mut c_parents: Vec<(&Path, &Path)> = Vec::new();
+    let mut seen_c_parents: std::collections::HashSet<&Path> = std::collections::HashSet::new();
     for (source, _) in &sources {
         if matches!(source.extension().and_then(|e| e.to_str()), Some("c" | "h"))
             && let Some(parent) = source.parent()
-            && !c_configs.contains_key(parent)
+            && seen_c_parents.insert(parent)
         {
-            let config = aden_parse::macro_declarations::config_fingerprint(source)
-                .map_err(|_| std::io::Error::other("cannot fingerprint C macro configuration"))?;
-            c_configs.insert(parent, config);
+            c_parents.push((parent, source.as_path()));
         }
     }
+    let c_configs: std::collections::HashMap<&Path, String> = c_parents
+        .into_par_iter()
+        .map(|(parent, source)| {
+            let config = aden_parse::macro_declarations::config_fingerprint(source)
+                .map_err(|_| std::io::Error::other("cannot fingerprint C macro configuration"))?;
+            Ok((parent, config))
+        })
+        .collect::<std::io::Result<_>>()?;
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut pool: Vec<Vec<u8>> = (0..FINGERPRINT_BATCH_SIZE).map(|_| Vec::new()).collect();

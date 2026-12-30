@@ -19,6 +19,7 @@ pub(super) struct PythonImportConfigs {
 impl PythonImportConfigs {
     pub(super) fn prepare<'a>(&mut self, sources: impl IntoIterator<Item = &'a Path>) {
         let mut changed_projects = HashSet::new();
+        let mut root_cache = aden_parse::ProjectRootCache::default();
         for source in sources {
             let Some(directory) = python_directory(source) else {
                 continue;
@@ -26,7 +27,7 @@ impl PythonImportConfigs {
             let project = self
                 .directories
                 .entry(directory.to_path_buf())
-                .or_insert_with(|| aden_parse::infer_project_root(source));
+                .or_insert_with(|| root_cache.infer_project_root_for_file(source));
             let config = self.projects.entry(project.clone()).or_insert_with(|| {
                 PythonImportConfig::load(project).unwrap_or_else(|error| PythonImportConfig {
                     unreadable_manifest: Some(error.to_string()),

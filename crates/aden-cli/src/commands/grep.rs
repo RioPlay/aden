@@ -171,50 +171,52 @@ pub fn cmd_grep(
                 let batch_size = rayon::current_num_threads().max(1);
                 let mut total = 0usize;
                 let mut matches: Vec<Match> = Vec::new();
+                let literal_finder = (!regex && !ignore_case && !pattern.is_empty())
+                    .then(|| memchr::memmem::Finder::new(pattern.as_bytes()));
                 let scan_file = |rel_str: &str, reader: &mut dyn BufRead, last_eligible_line| {
                     let mut hits = Vec::new();
                     let mut count = 0usize;
                     let spans_for_file = LazyCell::new(|| spans_by_file.get(rel_str));
-                    let literal_skip =
-                        (!regex && !ignore_case && !pattern.is_empty()).then_some(pattern);
-                    let result = scan_utf8_lines(reader, literal_skip, |line, line_no| {
-                        let Some(found) = find_match(line) else {
-                            return;
-                        };
-                        let keep = line_no <= last_eligible_line && hits.len() < retained_limit;
-                        let enclosing = if symbol_only || exclude_tests {
-                            let span =
-                                spans_for_file.and_then(|spans| enclosing_symbol(spans, line_no));
-                            if symbol_only && span.is_none() {
+                    let result =
+                        scan_utf8_lines(reader, literal_finder.as_ref(), |line, line_no| {
+                            let Some(found) = find_match(line) else {
                                 return;
+                            };
+                            let keep = line_no <= last_eligible_line && hits.len() < retained_limit;
+                            let enclosing = if symbol_only || exclude_tests {
+                                let span = spans_for_file
+                                    .and_then(|spans| enclosing_symbol(spans, line_no));
+                                if symbol_only && span.is_none() {
+                                    return;
+                                }
+                                if exclude_tests
+                                    && span
+                                        .is_some_and(|sp| super::query::is_test_anchor(&sp.anchor))
+                                {
+                                    return;
+                                }
+                                span
+                            } else {
+                                None
+                            };
+                            count += 1;
+                            if keep {
+                                let preview = match_preview(line, &found);
+                                hits.push(Match {
+                                    file: rel_str.to_string(),
+                                    line: line_no,
+                                    text: line[preview.clone()].to_string(),
+                                    text_truncated: preview.start > 0 || preview.end < line.len(),
+                                    text_start_byte: preview.start,
+                                    text_end_byte: preview.end,
+                                    match_start_byte: found.start,
+                                    match_end_byte: found.end,
+                                    line_bytes: line.len(),
+                                    symbol: enclosing.map(|sp| short_name(&sp.anchor)),
+                                    anchor: enclosing.map(|sp| sp.anchor.clone()),
+                                });
                             }
-                            if exclude_tests
-                                && span.is_some_and(|sp| super::query::is_test_anchor(&sp.anchor))
-                            {
-                                return;
-                            }
-                            span
-                        } else {
-                            None
-                        };
-                        count += 1;
-                        if keep {
-                            let preview = match_preview(line, &found);
-                            hits.push(Match {
-                                file: rel_str.to_string(),
-                                line: line_no,
-                                text: line[preview.clone()].to_string(),
-                                text_truncated: preview.start > 0 || preview.end < line.len(),
-                                text_start_byte: preview.start,
-                                text_end_byte: preview.end,
-                                match_start_byte: found.start,
-                                match_end_byte: found.end,
-                                line_bytes: line.len(),
-                                symbol: enclosing.map(|sp| short_name(&sp.anchor)),
-                                anchor: enclosing.map(|sp| sp.anchor.clone()),
-                            });
-                        }
-                    });
+                        });
                     if result.is_err() {
                         // Match read_to_string: invalid UTF-8 or a read error drops
                         // all earlier hits and counts for this file.
@@ -958,7 +960,7 @@ fn scan_shared_source_bytes(
 /// crosses a buffer boundary is accumulated in one reusable allocation.
 fn scan_utf8_lines<R: BufRead + ?Sized>(
     reader: &mut R,
-    skip_literal: Option<&str>,
+    skip_literal: Option<&memchr::memmem::Finder<'_>>,
     mut visit: impl FnMut(&str, usize),
 ) -> io::Result<()> {
     let mut line_number = 1usize;
@@ -983,7 +985,7 @@ fn scan_utf8_lines<R: BufRead + ?Sized>(
         };
         let text = std::str::from_utf8(bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if skip_literal.is_some_and(|literal| !text.contains(literal)) {
+        if skip_literal.is_some_and(|finder| finder.find(text.as_bytes()).is_none()) {
             line_number += count_lines_like_str(text.as_bytes());
         } else {
             for line in text.lines() {
@@ -1315,7 +1317,8 @@ mod tests {
                 let mut reader =
                     BufReader::with_capacity(capacity, std::io::Cursor::new(marked.as_str()));
                 let mut lines = Vec::new();
-                scan_utf8_lines(&mut reader, Some("zzz-marker"), |line, number| {
+                let finder = memchr::memmem::Finder::new("zzz-marker".as_bytes());
+                scan_utf8_lines(&mut reader, Some(&finder), |line, number| {
                     if line.contains("zzz-marker") {
                         lines.push(number);
                     }
@@ -1331,7 +1334,8 @@ mod tests {
         let text = "zero\nneedle\n中\nneedle2";
         let mut reader = BufReader::with_capacity(2, std::io::Cursor::new(text));
         let mut matches = Vec::new();
-        scan_utf8_lines(&mut reader, Some("needle"), |line, line_number| {
+        let finder = memchr::memmem::Finder::new("needle".as_bytes());
+        scan_utf8_lines(&mut reader, Some(&finder), |line, line_number| {
             matches.push((line.to_string(), line_number));
         })
         .unwrap();
