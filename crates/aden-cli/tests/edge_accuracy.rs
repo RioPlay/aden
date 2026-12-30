@@ -1,6 +1,6 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Focused positive & negative regression fixtures for Rust call-edge accuracy:
+//! Focused positive and negative regression fixtures for call-edge accuracy:
 //! - External static type calls (`Vec::new`, `HashSet::new`) never hijack a
 //!   same-file method (`Widget::new`).
 //! - Generic impl calls (`Boxed::<i32>::new`) resolve to `Boxed<T>::new` while
@@ -9,6 +9,8 @@
 //!   Storage; Storage::open_read_only_pinned_revision(...)`) resolve to the
 //!   aliased crate across both fresh and incremental `gen`, while a same-name
 //!   decoy in an unrelated crate stays unlinked.
+//! - Python from-imports link through an unambiguous defining module and
+//!   respect parameters that shadow the imported names.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -62,7 +64,7 @@ fn run_gen(project: &Path, data: &Path) {
     );
 }
 
-fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<String> {
+fn query_backlinks(project: &Path, data: &Path, symbol: &str) -> serde_json::Value {
     let out = Command::new(env!("CARGO_BIN_EXE_aden"))
         .args([
             "query",
@@ -75,6 +77,7 @@ fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<
         ])
         .current_dir(project)
         .env("ADEN_DATA_DIR", data)
+        .env("ADEN_SKIP_AUTO_GEN", "1")
         .output()
         .unwrap();
     assert!(
@@ -83,7 +86,11 @@ fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<String> {
+    let val = query_backlinks(project, data, symbol);
     val["items"]
         .as_array()
         .unwrap()
@@ -96,6 +103,572 @@ fn direct_call_backlinks(project: &Path, data: &Path, symbol: &str) -> BTreeSet<
         })
         .filter_map(|item| item["anchor"].as_str().map(str::to_string))
         .collect()
+}
+
+#[test]
+fn python_from_import_links_only_unshadowed_callers_to_unique_modules() {
+    let (project, data) = scaffold_files(
+        "python-from-import",
+        &[
+            ("pyproject.toml", "[project]\nname = 'alias-fixture'\n"),
+            ("helpers.py", "def target(): pass\n"),
+            ("decoy.py", "def target(): pass\ndef run(): pass\n"),
+            ("overlap.py", "def choose(): pass\n"),
+            ("overlap/__init__.py", "def choose(): pass\n"),
+            (
+                "app.py",
+                "from helpers import target as run\n\
+                 from helpers import target\n\
+                 from overlap import choose\n\n\
+                 def first(): return run()\n\
+                 def shadowed_alias(run): return run()\n\
+                 def sibling(): return run()\n\
+                 def plain(): return target()\n\
+                 def shadowed_plain(target): return target()\n\
+                 def ambiguous(): return choose()\n",
+            ),
+            (
+                "rebound.py",
+                "from helpers import target as run\n\
+                 from decoy import target as run\n\
+                 def rebound(): return run()\n",
+            ),
+            (
+                "conditional.py",
+                concat!(
+                    "from helpers import target as run\n",
+                    "if enabled:\n    from decoy import target as run\n",
+                    "def conditional(): return run()\n",
+                ),
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+
+    let real = direct_call_backlinks(&project, &data, "aden://module/project/helpers.py#target");
+    assert_eq!(
+        real,
+        BTreeSet::from([
+            "aden://module/project/app.py#first".to_string(),
+            "aden://module/project/app.py#sibling".to_string(),
+            "aden://module/project/app.py#plain".to_string(),
+        ]),
+    );
+    for decoy in ["target", "run"] {
+        let anchor = format!("aden://module/project/decoy.py#{decoy}");
+        assert!(direct_call_backlinks(&project, &data, &anchor).is_empty());
+    }
+    for file in ["overlap.py", "overlap"] {
+        let anchor = format!("aden://module/project/{file}#choose");
+        assert!(direct_call_backlinks(&project, &data, &anchor).is_empty());
+    }
+}
+
+#[test]
+fn python_relative_from_imports_link_inside_the_callers_package() {
+    let (project, data) = scaffold_files(
+        "python-relative-from-import",
+        &[
+            ("pyproject.toml", "[project]\nname = 'relative-fixture'\n"),
+            ("helpers.py", "def target(): pass\n"),
+            ("src/pkg.py", "def package_target(): pass\n"),
+            (
+                "src/pkg/__init__.py",
+                "from .helpers import target\n\
+                 def package_target(): pass\n\
+                 def from_initializer(): return target()\n",
+            ),
+            ("src/pkg/helpers.py", "def target(): pass\n"),
+            (
+                "src/pkg/app.py",
+                concat!(
+                    "from .helpers import target as run\n",
+                    "from . import package_target\n",
+                    "def sibling(): return run()\n",
+                    "def shadowed_parameter(run): return run()\n",
+                    "def shadowed_local():\n    run = lambda: None\n    return run()\n",
+                    "def from_package(): return package_target()\n",
+                ),
+            ),
+            ("src/pkg/nested/__init__.py", ""),
+            (
+                "src/pkg/nested/app.py",
+                "from ..helpers import target\ndef parent(): return target()\n",
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/pkg/helpers.py#target"
+        ),
+        BTreeSet::from([
+            "aden://module/project/src/pkg#from_initializer".to_string(),
+            "aden://module/project/src/pkg/app.py#sibling".to_string(),
+            "aden://module/project/src/pkg/nested/app.py#parent".to_string(),
+        ]),
+    );
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/pkg#package_target"
+        ),
+        BTreeSet::from(["aden://module/project/src/pkg/app.py#from_package".to_string()]),
+    );
+    for anchor in [
+        "aden://module/project/helpers.py#target",
+        "aden://module/project/src/pkg.py#package_target",
+    ] {
+        assert!(direct_call_backlinks(&project, &data, anchor).is_empty());
+    }
+}
+
+fn check_python_import_root_change(
+    initial_config: &str,
+    updated_config: &str,
+    original: &str,
+    updated: &str,
+) {
+    let original_helpers = format!("{original}/helpers.py");
+    let updated_helpers = format!("{updated}/helpers.py");
+    let app = format!("{original}/app.py");
+    let (project, data) = scaffold_files(
+        "python-import-root",
+        &[
+            ("pyproject.toml", initial_config),
+            (&original_helpers, "def target(): pass\n"),
+            (&updated_helpers, "def target(): pass\n"),
+            ("decoy/helpers.py", "def target(): pass\n"),
+            (
+                &app,
+                "from pkg.helpers import target as absolute\n\
+                 from .helpers import target as relative\n\
+                 def use_absolute(): return absolute()\n\
+                 def use_relative(): return relative()\n\
+                 def shadowed(absolute): return absolute()\n",
+            ),
+        ],
+    );
+    let abs_caller = format!("aden://module/project/{app}#use_absolute");
+    let rel_caller = format!("aden://module/project/{app}#use_relative");
+    let original_anchor = format!("aden://module/project/{original_helpers}#target");
+    let updated_anchor = format!("aden://module/project/{updated_helpers}#target");
+    let decoy = "aden://module/project/decoy/helpers.py#target";
+
+    let git = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        git.status.success(),
+        "{}",
+        String::from_utf8_lossy(&git.stderr)
+    );
+    run_gen(&project, &data);
+    assert_eq!(
+        direct_call_backlinks(&project, &data, &original_anchor),
+        BTreeSet::from([abs_caller.clone(), rel_caller.clone()]),
+    );
+    assert!(direct_call_backlinks(&project, &data, &updated_anchor).is_empty());
+    assert!(direct_call_backlinks(&project, &data, decoy).is_empty());
+
+    // Both targets and the calling file stay byte-for-byte identical.
+    let config = std::fs::OpenOptions::new()
+        .write(true)
+        .open(project.join("pyproject.toml"))
+        .unwrap();
+    let original_mtime = config.metadata().unwrap().modified().unwrap();
+    std::fs::write(project.join("pyproject.toml"), updated_config).unwrap();
+    config.set_modified(original_mtime).unwrap();
+    assert_eq!(
+        query_backlinks(&project, &data, &original_anchor)["freshness"],
+        "lagging",
+    );
+    run_gen(&project, &data);
+    assert_eq!(
+        query_backlinks(&project, &data, &original_anchor)["freshness"],
+        "current",
+    );
+    assert_eq!(
+        direct_call_backlinks(&project, &data, &original_anchor),
+        BTreeSet::from([rel_caller]),
+    );
+    assert_eq!(
+        direct_call_backlinks(&project, &data, &updated_anchor),
+        BTreeSet::from([abs_caller]),
+    );
+    assert!(direct_call_backlinks(&project, &data, decoy).is_empty());
+}
+
+#[test]
+fn python_src_layout_relinks_when_the_search_root_changes() {
+    check_python_import_root_change(
+        "[project]\nname = 'src-layout'\n",
+        "[tool.setuptools.packages.find]\nwhere = ['alt']\n",
+        "src/pkg",
+        "alt/pkg",
+    );
+}
+
+#[test]
+fn python_package_dir_mapping_relinks_when_a_named_package_moves() {
+    check_python_import_root_change(
+        "[tool.setuptools.package-dir]\n'' = 'src'\npkg = 'lib/old'\n",
+        "[tool.setuptools.package-dir]\n'' = 'src'\npkg = 'lib/new'\n",
+        "lib/old",
+        "lib/new",
+    );
+}
+
+#[test]
+fn python_imports_deduplicate_bindings_and_follow_static_reexports() {
+    let (project, data) = scaffold_files(
+        "python-reexports",
+        &[
+            ("pyproject.toml", "[project]\nname = 'reexports'\n"),
+            (
+                "pkg/__init__.py",
+                concat!(
+                    "from __future__ import annotations\n",
+                    "from .helpers import (\n    target as public,  # * is documentation\n)\n",
+                    "import logging\n",
+                    "def other(): pass\n",
+                    "log = logging.getLogger(__name__)\n",
+                    "log.addHandler(logging.NullHandler())\n",
+                    "MAJOR, MINOR = 1, 0\n",
+                    "if TYPE_CHECKING:\n    from typing import Any\n",
+                    "__author__ = 'example'\n",
+                    "__all__ = ['public']\n",
+                    "__version__ = '1.0'\n",
+                ),
+            ),
+            (
+                "pkg/helpers.py",
+                "def target(): pass\ndef alternate(): pass\n",
+            ),
+            ("decoy.py", "def missing(): pass\n"),
+            (
+                "pkg/app.py",
+                concat!(
+                    "from pkg import public\n",
+                    "from .absent import missing\n",
+                    "def first():\n    from pkg.helpers import target\n    return target()\n",
+                    "def second():\n    from pkg.helpers import target\n    return target()\n",
+                    "def reexport(): return public()\n",
+                    "def unresolved(): return missing()\n",
+                ),
+            ),
+            (
+                "pkg/retry.py",
+                concat!(
+                    "try:\n    from pkg.helpers import target\n",
+                    "except ImportError:\n    from pkg.helpers import target\n",
+                    "def call_after_retry(): return target()\n",
+                ),
+            ),
+        ],
+    );
+    let target = "aden://module/project/pkg/helpers.py#target";
+    let alternate = "aden://module/project/pkg/helpers.py#alternate";
+    let via_reexport = "aden://module/project/pkg/app.py#reexport".to_owned();
+    let repeated = BTreeSet::from([
+        "aden://module/project/pkg/app.py#first".to_owned(),
+        "aden://module/project/pkg/app.py#second".to_owned(),
+        "aden://module/project/pkg/retry.py#call_after_retry".to_owned(),
+    ]);
+    run_gen(&project, &data);
+    let mut initial = repeated.clone();
+    initial.insert(via_reexport.clone());
+    assert_eq!(direct_call_backlinks(&project, &data, target), initial);
+    assert!(direct_call_backlinks(&project, &data, alternate).is_empty());
+    assert!(
+        direct_call_backlinks(&project, &data, "aden://module/project/decoy.py#missing").is_empty()
+    );
+
+    std::fs::write(
+        project.join("pkg/__init__.py"),
+        "from .helpers import alternate as public\n",
+    )
+    .unwrap();
+    run_gen(&project, &data);
+    assert_eq!(direct_call_backlinks(&project, &data, target), repeated);
+    assert_eq!(
+        direct_call_backlinks(&project, &data, alternate),
+        BTreeSet::from([via_reexport]),
+    );
+    std::fs::write(
+        project.join("pkg/__init__.py"),
+        "import sys\nfrom .helpers import alternate as public\nsys.modules[__name__].__dict__.update(public=None)\n",
+    )
+    .unwrap();
+    run_gen(&project, &data);
+    assert!(direct_call_backlinks(&project, &data, alternate).is_empty());
+}
+
+#[test]
+fn python_explicit_uv_and_hatch_roots_take_precedence_over_stale_src() {
+    for (backend, layout) in [
+        ("uv_build", "[tool.uv.build-backend]\nmodule-root = 'lib'\n"),
+        (
+            "hatchling.build",
+            "[tool.hatch.build.targets.wheel]\npackages = ['lib/pkg']\n",
+        ),
+        (
+            "hatchling.build",
+            "[tool.hatch.build.targets.wheel]\nonly-include = ['lib/pkg']\nsources = ['lib']\n",
+        ),
+    ] {
+        let config = format!("[build-system]\nbuild-backend = '{backend}'\n");
+        let (project, data) = scaffold_files(
+            backend,
+            &[
+                ("pyproject.toml", &config),
+                ("lib/pkg/helpers.py", "def target(): pass\n"),
+                ("src/pkg/helpers.py", "def target(): pass\n"),
+                (
+                    "app.py",
+                    "from pkg.helpers import target\ndef entry(): return target()\n",
+                ),
+            ],
+        );
+        let caller = BTreeSet::from(["aden://module/project/app.py#entry".to_owned()]);
+        let src = "aden://module/project/src/pkg/helpers.py#target";
+        let lib = "aden://module/project/lib/pkg/helpers.py#target";
+        run_gen(&project, &data);
+        assert_eq!(direct_call_backlinks(&project, &data, src), caller);
+        assert!(direct_call_backlinks(&project, &data, lib).is_empty());
+
+        std::fs::write(project.join("pyproject.toml"), config + layout).unwrap();
+        run_gen(&project, &data);
+        assert_eq!(direct_call_backlinks(&project, &data, lib), caller);
+        assert!(direct_call_backlinks(&project, &data, src).is_empty());
+    }
+}
+
+#[test]
+fn python_root_imports_ignore_an_unrelated_src_directory() {
+    let (project, data) = scaffold_files(
+        "python-flat-project",
+        &[
+            ("package.json", "{}"),
+            ("src/lib.rs", "pub fn other_language() {}"),
+            ("__init__.py", ""),
+            ("helpers.py", "def target(): pass\n"),
+            (
+                "app.py",
+                concat!(
+                    "from helpers import target as absolute\n",
+                    "from .helpers import target as relative\n",
+                    "def root_absolute(): return absolute()\n",
+                    "def root_relative(): return relative()\n",
+                ),
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+    assert_eq!(
+        direct_call_backlinks(&project, &data, "aden://module/project/helpers.py#target"),
+        BTreeSet::from([
+            "aden://module/project/app.py#root_absolute".to_owned(),
+            "aden://module/project/app.py#root_relative".to_owned(),
+        ]),
+    );
+}
+
+#[test]
+fn python_hatch_poetry_and_legacy_setup_import_roots_link_exactly() {
+    for (label, config_file, config) in [
+        (
+            "hatch",
+            "pyproject.toml",
+            "[build-system]\nbuild-backend = 'hatchling.build'\n",
+        ),
+        (
+            "uv",
+            "pyproject.toml",
+            "[build-system]\nbuild-backend = 'uv_build'\n",
+        ),
+        (
+            "poetry-inferred",
+            "pyproject.toml",
+            "[build-system]\nbuild-backend = 'poetry.core.masonry.api'\n",
+        ),
+        (
+            "flit",
+            "pyproject.toml",
+            "[build-system]\nbuild-backend = 'flit_core.buildapi'\n",
+        ),
+        (
+            "poetry",
+            "pyproject.toml",
+            "[tool.poetry]\npackages = [{include = 'pkg', from = 'src'}]\n",
+        ),
+        (
+            "legacy-setup",
+            "setup.py",
+            "from setuptools import setup\nsetup(package_dir={'': 'src'})\n",
+        ),
+    ] {
+        let decoy_file = if matches!(label, "poetry" | "legacy-setup") {
+            "pkg/helpers.py"
+        } else {
+            "decoy.py"
+        };
+        let decoy = format!("aden://module/project/{decoy_file}#target");
+        let (project, data) = scaffold_files(
+            label,
+            &[
+                (config_file, config),
+                ("src/pkg/helpers.py", "def target(): pass\n"),
+                (decoy_file, "def target(): pass\n"),
+                (
+                    "app.py",
+                    "from pkg.helpers import target\ndef entry(): return target()\n",
+                ),
+            ],
+        );
+        run_gen(&project, &data);
+        assert_eq!(
+            direct_call_backlinks(
+                &project,
+                &data,
+                "aden://module/project/src/pkg/helpers.py#target"
+            ),
+            BTreeSet::from(["aden://module/project/app.py#entry".to_owned()]),
+            "{label}",
+        );
+        assert!(
+            direct_call_backlinks(&project, &data, &decoy).is_empty(),
+            "{label}"
+        );
+        if label == "legacy-setup" {
+            std::fs::write(
+                project.join(config_file),
+                "from setuptools import setup\nsetup(package_dir={'': '.'})\n",
+            )
+            .unwrap();
+            run_gen(&project, &data);
+            assert!(
+                direct_call_backlinks(
+                    &project,
+                    &data,
+                    "aden://module/project/src/pkg/helpers.py#target"
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                direct_call_backlinks(
+                    &project,
+                    &data,
+                    "aden://module/project/pkg/helpers.py#target"
+                ),
+                BTreeSet::from(["aden://module/project/app.py#entry".to_owned()]),
+            );
+        }
+    }
+}
+
+#[test]
+fn python_scripts_link_sibling_imports_before_same_name_root_modules() {
+    let (project, data) = scaffold_files(
+        "python-script",
+        &[
+            ("pyproject.toml", "[project]\nname = 'fixture'\n"),
+            ("scripts/helpers.py", "def target(): pass\n"),
+            ("helpers.py", "def target(): pass\n"),
+            ("a/scripts/helpers.py", "def target(): pass\n"),
+            (
+                "a/scripts/app.py",
+                "from helpers import target\ndef nested(): return target()\n",
+            ),
+            ("tools/helpers.py", "def target(): pass\n"),
+            ("tools/local.py", "def lone(): pass\n"),
+            (
+                "tools/app.py",
+                "from helpers import target\nfrom local import lone\ndef tool(): return target()\ndef use_lone(): return lone()\n",
+            ),
+            (
+                "scripts/app.py",
+                "from helpers import target\ndef entry(): return target()\n",
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/scripts/helpers.py#target"
+        ),
+        BTreeSet::from(["aden://module/project/scripts/app.py#entry".to_owned()]),
+    );
+    assert!(
+        direct_call_backlinks(&project, &data, "aden://module/project/helpers.py#target")
+            .is_empty()
+    );
+    for path in ["a/scripts", "tools"] {
+        let anchor = format!("aden://module/project/{path}/helpers.py#target");
+        assert!(direct_call_backlinks(&project, &data, &anchor).is_empty());
+    }
+    assert_eq!(
+        direct_call_backlinks(&project, &data, "aden://module/project/tools/local.py#lone"),
+        BTreeSet::from(["aden://module/project/tools/app.py#use_lone".to_owned()]),
+    );
+}
+
+#[test]
+fn python_inferred_src_resolves_each_module_and_rejects_duplicate_locations() {
+    let (project, data) = scaffold_files(
+        "python-inferred-src",
+        &[
+            ("pyproject.toml", "[project]\nname = 'fixture'\n"),
+            ("src/tool.py", "def tool(): pass\n"),
+            ("pkg/helpers.py", "def target(): pass\n"),
+            ("tests/helpers.py", "def target(): pass\n"),
+            (
+                "tests/test_a.py",
+                "from tests.helpers import target\ndef use_test_helper(): return target()\n",
+            ),
+            (
+                "app.py",
+                "from pkg.helpers import target\ndef use_flat_helper(): return target()\n",
+            ),
+            ("decoy.py", "def target(): pass\n"),
+        ],
+    );
+    let flat = "aden://module/project/pkg/helpers.py#target";
+    let tests = "aden://module/project/tests/helpers.py#target";
+    run_gen(&project, &data);
+    assert_eq!(
+        direct_call_backlinks(&project, &data, flat),
+        BTreeSet::from(["aden://module/project/app.py#use_flat_helper".to_owned()]),
+    );
+    let test_caller =
+        BTreeSet::from(["aden://module/project/tests/test_a.py#use_test_helper".to_owned()]);
+    assert_eq!(direct_call_backlinks(&project, &data, tests), test_caller);
+    assert!(
+        direct_call_backlinks(&project, &data, "aden://module/project/decoy.py#target").is_empty()
+    );
+
+    let competing = project.join("src/pkg/helpers.py");
+    std::fs::create_dir_all(competing.parent().unwrap()).unwrap();
+    std::fs::write(competing, "def target(): pass\n").unwrap();
+    run_gen(&project, &data);
+    assert!(direct_call_backlinks(&project, &data, flat).is_empty());
+    assert!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/pkg/helpers.py#target"
+        )
+        .is_empty()
+    );
+    assert_eq!(direct_call_backlinks(&project, &data, tests), test_caller);
 }
 
 #[test]

@@ -186,7 +186,7 @@ fn is_manifest_root(p: &Path) -> bool {
 /// This is the canonical half of anchor construction: the project root lets us
 /// compute project-root-relative file paths, eliminating basename collisions
 /// between files like `src/commands/heal.rs` and `src/util/heal.rs`.
-pub(crate) fn infer_project_root(path: &Path) -> std::path::PathBuf {
+pub fn infer_project_root(path: &Path) -> std::path::PathBuf {
     infer_project_name_and_root(path).1
 }
 

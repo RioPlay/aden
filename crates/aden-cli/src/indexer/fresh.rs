@@ -266,6 +266,7 @@ enum FingerprintedBody {
 
 struct FingerprintedEntry<'a> {
     c_config: Option<String>,
+    python_config: Option<&'a str>,
     relative: &'a str,
     body: FingerprintedBody,
 }
@@ -275,17 +276,34 @@ struct FingerprintedEntry<'a> {
 /// Files are read in bounded parallel batches using recycled per-slot buffers,
 /// and files larger than 1 MiB stream on the main thread so peak RAM stays bounded.
 pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
+    source_fingerprint_with_python(
+        root,
+        &mut super::python_imports::PythonImportConfigs::default(),
+    )
+}
+
+pub(super) fn source_fingerprint_with_python(
+    root: &Path,
+    python_imports: &mut super::python_imports::PythonImportConfigs,
+) -> std::io::Result<String> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
     let sources = discover_source_files_with_relative(root)
         .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?;
-    fingerprint_sources(sources, |_, _, _| {}, &mut trace)
+    fingerprint_sources(sources, |_, _, _| {}, &mut trace, python_imports)
 }
 
 fn fingerprint_sources(
     mut sources: Vec<(PathBuf, String)>,
     visit: impl Fn(&Path, &str, Option<&[u8]>) + Sync,
     trace: &mut crate::read_trace::Span,
+    python_imports: &mut super::python_imports::PythonImportConfigs,
 ) -> std::io::Result<String> {
+    python_imports.prepare(sources.iter().map(|(path, _)| path.as_path()));
+    if let Some(error) = python_imports.unreadable_manifest() {
+        return Err(std::io::Error::other(format!(
+            "cannot read Python layout: {error}"
+        )));
+    }
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -332,6 +350,9 @@ fn fingerprint_sources(
                     };
                     Ok(FingerprintedEntry {
                         c_config,
+                        python_config: python_imports
+                            .for_source(source)
+                            .map(|(_, config)| config.fingerprint.as_str()),
                         relative: relative.as_str(),
                         body,
                     })
@@ -340,7 +361,7 @@ fn fingerprint_sources(
             .collect::<std::io::Result<Vec<_>>>()?;
 
         for (entry, slot_buf) in batch.into_iter().zip(pool[..chunk.len()].iter_mut()) {
-            if let Some(config) = entry.c_config {
+            if let Some(config) = entry.c_config.as_deref().or(entry.python_config) {
                 hash.write_len(config.len() as u64);
                 hash.write(config.as_bytes());
             }
@@ -685,7 +706,13 @@ pub(crate) fn scan_lagging_sources(
 ) -> Option<(String, Vec<PathBuf>)> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
     let (sources, grep_only) = crate::util::discover_grep_fingerprint_sources(path).ok()?;
-    let fingerprint = fingerprint_sources(sources, visit, &mut trace).ok()?;
+    let fingerprint = fingerprint_sources(
+        sources,
+        visit,
+        &mut trace,
+        &mut super::python_imports::PythonImportConfigs::default(),
+    )
+    .ok()?;
     Some((fingerprint, grep_only))
 }
 

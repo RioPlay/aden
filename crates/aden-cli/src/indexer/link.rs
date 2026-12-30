@@ -198,6 +198,9 @@ fn resolve_callee<'a, I: NameLookup<'a> + ?Sized>(
     if callee.starts_with("aden://module/") {
         return resolve_anchor_target(callee, name_index);
     }
+    if let Some(import) = callee.strip_prefix("py-import:") {
+        return resolve_python_import(import, caller, name_index);
+    }
     let caller_file = anchor_file(caller);
     let caller_crate = module_from_anchor(caller);
     let pick = |cands: &[&'a str]| pick_local(cands, caller_file, caller_crate);
@@ -272,6 +275,44 @@ fn resolve_callee<'a, I: NameLookup<'a> + ?Sized>(
         return Some(r);
     }
     None
+}
+
+/// Resolve a Python from-import that generation qualified against the project layout.
+fn resolve_python_import<'a, I: NameLookup<'a> + ?Sized>(
+    import: &str,
+    caller: &str,
+    name_index: &I,
+) -> Option<&'a str> {
+    let (project, _) = anchor_file(caller)?.split_once('/')?;
+    let (path, symbol) = import.split_once('#')?;
+    let package = match path.strip_suffix('/') {
+        Some("") => format!("{project}/__init__.py"),
+        Some(dir) => format!("{project}/{dir}"),
+        None => format!("{project}/{path}"),
+    };
+    find_python_import(&package, !path.ends_with('/'), symbol, name_index)
+}
+
+fn find_python_import<'a, I: NameLookup<'a> + ?Sized>(
+    package: &str,
+    allow_module_file: bool,
+    symbol: &str,
+    name_index: &I,
+) -> Option<&'a str> {
+    let module_file = allow_module_file.then(|| format!("{package}.py"));
+    let mut matches = name_index
+        .get_cands(symbol)?
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            anchor_file(candidate)
+                .is_some_and(|file| file == package || module_file.as_deref() == Some(file))
+                && candidate
+                    .rsplit_once('#')
+                    .is_some_and(|(_, fragment)| fragment == symbol)
+        });
+    let target = matches.next()?;
+    matches.next().is_none().then_some(target)
 }
 
 const TS_EXTENSIONS: [&str; 6] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
