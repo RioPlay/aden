@@ -78,7 +78,8 @@ use std::path::PathBuf;
 /// 34: Rebuild static re-exports and imports with additional layout and sibling support.
 /// 35: Rebuild Python calls after explicit backend roots and initializer mutability checks.
 /// 36: Rebuild calls after current-module access and Hatch source-prefix resolution.
-pub const GEN_LOGIC_VERSION: u32 = 36;
+/// 37: Rebuild C calls using declaration, definition and file-local linkage evidence.
+pub const GEN_LOGIC_VERSION: u32 = 37;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]

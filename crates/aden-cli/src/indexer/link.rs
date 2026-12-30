@@ -1,6 +1,7 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use aden_parse::c_resolver::{C_FUNCTION_ROLE_ATTR, C_LOCAL_HEADERS_ATTR, CFunctionRole};
 use aden_store::{GraphStorage, StoreError};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -723,6 +724,174 @@ fn resolve_callee_with_files<'a, I: NameLookup<'a> + ?Sized>(
     Ok(resolve_callee(callee, caller, name_index))
 }
 
+#[derive(Default)]
+struct CLinkEvidence {
+    role: Option<CFunctionRole>,
+    start_byte: Option<usize>,
+    file: String,
+    headers: Vec<String>,
+}
+
+/// Retain only the C linkage facts from a candidate document.
+fn load_c_link_evidence<'a>(
+    storage: &impl GraphStorage,
+    cache: &mut HashMap<&'a str, CLinkEvidence>,
+    anchor: &'a str,
+) -> Result<(), StoreError> {
+    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(anchor) {
+        let evidence =
+            storage
+                .get_document(anchor)?
+                .map_or_else(CLinkEvidence::default, |mut doc| {
+                    let file = doc.attributes.remove("source_file").unwrap_or_default();
+                    let headers = doc
+                        .attributes
+                        .get(C_LOCAL_HEADERS_ATTR)
+                        .into_iter()
+                        .flat_map(|paths| paths.lines())
+                        .filter_map(|header| c_header_path(&file, header))
+                        .collect();
+                    CLinkEvidence {
+                        role: (doc.node_type == aden_core::NodeType::Function).then(|| {
+                            CFunctionRole::from_attribute(
+                                doc.attributes
+                                    .get(C_FUNCTION_ROLE_ATTR)
+                                    .map_or("", String::as_str),
+                            )
+                        }),
+                        start_byte: doc.source_span.map(|span| span.start_byte),
+                        file,
+                        headers,
+                    }
+                });
+        entry.insert(evidence);
+    }
+    Ok(())
+}
+
+/// Interpret a direct quoted include relative to the indexed source file.
+fn c_header_path(file: &str, include: &str) -> Option<String> {
+    let mut parts: Vec<_> = file
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.split('/').collect())
+        .unwrap_or_default();
+    for part in include.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn c_source_file(anchor: &str) -> Option<&str> {
+    let file = anchor_file(anchor)?;
+    is_c_path(file).then_some(file)
+}
+
+pub(super) fn is_c_path(file: &str) -> bool {
+    file.ends_with(".c") || file.ends_with(".h")
+}
+
+/// Prefer a caller-local symbol. Promote an external declaration only when the
+/// indexed project has one ordinary matching definition and no conflicting evidence.
+fn resolve_c_call<'a>(
+    storage: &impl GraphStorage,
+    cache: &mut HashMap<&'a str, CLinkEvidence>,
+    caller: &'a str,
+    candidates: &[&'a str],
+    fallback: Option<&'a str>,
+) -> Result<Option<&'a str>, StoreError> {
+    let Some(caller_file) = c_source_file(caller) else {
+        return Ok(fallback);
+    };
+    if let [candidate] = candidates {
+        if c_source_file(candidate).is_some_and(|file| file != caller_file && file.ends_with(".c"))
+        {
+            load_c_link_evidence(storage, cache, candidate)?;
+            if matches!(
+                cache[candidate].role,
+                Some(CFunctionRole::Internal | CFunctionRole::PossiblyInternal)
+            ) {
+                return Ok(None);
+            }
+        }
+        return Ok(fallback);
+    }
+    let c_files: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter_map(|anchor| c_source_file(anchor).map(|file| (anchor, file)))
+        .collect();
+    if c_files.is_empty() {
+        return Ok(fallback);
+    }
+    load_c_link_evidence(storage, cache, caller)?;
+    for (anchor, _) in &c_files {
+        load_c_link_evidence(storage, cache, anchor)?;
+    }
+    let caller_evidence = &cache[caller];
+    let functions: Vec<_> = c_files
+        .into_iter()
+        .filter_map(|(anchor, file)| cache[anchor].role.map(|role| (anchor, file, role)))
+        .collect();
+    let local = functions.iter().find(|(_, file, _)| *file == caller_file);
+    let local_anchor = local.map(|(anchor, _, _)| *anchor);
+    if local.is_some_and(|(_, _, role)| *role != CFunctionRole::Declaration) {
+        return Ok(local_anchor);
+    }
+    let mut visible_headers = functions.iter().filter(|(anchor, file, _)| {
+        file.ends_with(".h") && caller_evidence.headers.contains(&cache[*anchor].file)
+    });
+    let visible_header = visible_headers.next();
+    if visible_headers.next().is_some() {
+        return Ok(local_anchor);
+    }
+    let visible_declaration = match visible_header {
+        Some(&(header, _, CFunctionRole::Declaration)) => Some(header),
+        Some(&(header, _, CFunctionRole::Internal)) => return Ok(local_anchor.or(Some(header))),
+        Some(_) => return Ok(local_anchor),
+        None => None,
+    };
+    let known_declaration = local_anchor.or(visible_declaration);
+    if functions.iter().any(|(_, _, role)| {
+        matches!(
+            role,
+            CFunctionRole::Uncertain | CFunctionRole::PossiblyInternal
+        )
+    }) {
+        return Ok(known_declaration);
+    }
+    let mut bodies = functions.iter().filter(|(anchor, _, role)| {
+        *role == CFunctionRole::Definition
+            && !functions.iter().any(|(header, file, header_role)| {
+                *header_role == CFunctionRole::Internal
+                    && file.ends_with(".h")
+                    && cache[*anchor].headers.contains(&cache[*header].file)
+            })
+    });
+    let Some(&(body, _, _)) = bodies.next() else {
+        return Ok(known_declaration);
+    };
+    if bodies.next().is_some() {
+        return Ok(known_declaration);
+    }
+    let declared_here = local_anchor.is_some_and(|anchor| {
+        cache[anchor]
+            .start_byte
+            .zip(caller_evidence.start_byte)
+            .is_some_and(|(declaration, caller)| declaration < caller)
+    });
+    if declared_here || visible_declaration.is_some() {
+        Ok(Some(body))
+    } else {
+        Ok(known_declaration)
+    }
+}
+
 /// Disambiguate candidate anchors by locality: a unique candidate wins
 /// outright; among several, prefer the caller's own file, then its crate;
 /// otherwise give up (no edge beats a wrong edge). Extracted from
@@ -1408,19 +1577,37 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         Ok(target)
     };
     let mut callee_stats = CalleeStats::default();
+    let mut c_link_evidence = HashMap::new();
+    // Pinned stores can contain owners outside this generation's cache and
+    // cannot replace all affected outgoing C edges safely.
+    let link_c = std::env::var_os("ADEN_STORE").is_none();
     for (anchor, callees) in link_records {
         for callee in callees {
-            let mut resolved = resolve_callee_with_files(
-                callee,
-                anchor,
-                &name_index,
-                &ts_files,
-                &mut is_callable,
-            )?;
-            if resolved.is_none() {
-                resolved =
-                    resolve_type_alias_callee(callee, anchor, &name_index, &mut lookup_type_alias)?;
-            }
+            let resolved = if link_c && c_source_file(anchor).is_some() && is_plain_ident(callee) {
+                resolve_c_call(
+                    storage,
+                    &mut c_link_evidence,
+                    anchor,
+                    name_index.get_cands(callee).unwrap_or_default(),
+                    resolve_callee(callee, anchor, &name_index),
+                )?
+            } else {
+                match resolve_callee_with_files(
+                    callee,
+                    anchor,
+                    &name_index,
+                    &ts_files,
+                    &mut is_callable,
+                )? {
+                    Some(target) => Some(target),
+                    None => resolve_type_alias_callee(
+                        callee,
+                        anchor,
+                        &name_index,
+                        &mut lookup_type_alias,
+                    )?,
+                }
+            };
             match resolved {
                 Some(target) if target != anchor.as_str() => {
                     callee_stats.resolved += 1;

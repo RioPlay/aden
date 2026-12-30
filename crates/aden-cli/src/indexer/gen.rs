@@ -12,7 +12,7 @@ mod bounded;
 #[path = "bounded_diagnostic.rs"]
 mod bounded_diagnostic;
 
-use crate::indexer::link::{EdgeRecords, link_include_edges, link_store_edges};
+use crate::indexer::link::{EdgeRecords, is_c_path, link_include_edges, link_store_edges};
 use crate::indexer::merge::{slim_doc_for_store, write_merge_proposals};
 use crate::types::{FileDispositionEntry, GenCacheEntry};
 use crate::util::{
@@ -1474,16 +1474,23 @@ fn cmd_gen_inner(
         // calls from several files; clearing it is safe only if every owner
         // participated and the linker can replay all their contributions.
         // A pinned store may also contain owners outside this project's cache.
-        if existing_store && !recovery.is_empty() && std::env::var_os("ADEN_STORE").is_none() {
+        let relink_c = pending_recovery
+            || recovery.keys().any(|key| is_c_path(key))
+            || stale_anchors.iter().any(|anchor| {
+                anchor
+                    .rsplit_once('#')
+                    .is_some_and(|(file, _)| is_c_path(file))
+            });
+        if existing_store
+            && (!recovery.is_empty() || relink_c)
+            && std::env::var_os("ADEN_STORE").is_none()
+        {
             let mut refreshed: std::collections::HashSet<&str> = recovery
                 .keys()
                 .filter_map(|key| cache.entries.get(key))
                 .flat_map(|entry| entry.anchors.iter().map(String::as_str))
                 .collect();
             if !refreshed.is_empty() {
-                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
-                store_mutated = true;
-                // Keep each storage transaction bounded even on a forced reparse.
                 for (key, entry) in &cache.entries {
                     if !recovery.contains_key(key) {
                         for anchor in &entry.anchors {
@@ -1491,6 +1498,35 @@ fn cmd_gen_inner(
                         }
                     }
                 }
+            }
+            if relink_c {
+                // A changed or removed C declaration can invalidate a binding
+                // in an unchanged file. Replay the parser's saved callee facts
+                // against the newly indexed candidates.
+                for (key, entry) in &cache.entries {
+                    if !is_c_path(key) || recovery.contains_key(key) {
+                        continue;
+                    }
+                    for anchor in &entry.anchors {
+                        let Some(callees) = storage.get_document(anchor)?.and_then(|mut doc| {
+                            doc.attributes
+                                .remove(aden_parse::c_resolver::C_DIRECT_CALLEES_ATTR)
+                        }) else {
+                            continue;
+                        };
+                        refreshed.insert(anchor);
+                        link_records
+                            .push((anchor.clone(), callees.lines().map(str::to_owned).collect()));
+                        if crate::commands::query::is_test_source_path(key) {
+                            test_anchors.insert(anchor.clone());
+                        }
+                    }
+                }
+            }
+            if !refreshed.is_empty() {
+                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                store_mutated = true;
+                // Keep each storage transaction bounded even on a forced reparse.
                 let mut batch = Vec::with_capacity(256);
                 for anchor in refreshed {
                     batch.push(anchor);

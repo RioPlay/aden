@@ -24,6 +24,13 @@ follow a value to its target, so after `run = target` a call to `run()` does
 not count as a call to `target`. Identify the value passed or assigned when
 investigating a runtime target.
 
+For C, the per-project graph can link a call through a file-scope declaration
+or a directly quoted header to a unique indexed external definition. The
+extractor keeps declarations in other files navigable and prefers a function
+body over redeclarations at the same anchor. Linkage inferred from source
+does not establish which objects a particular build links. Conditional or
+competing definitions and indirect calls remain partial.
+
 [[macro-api-mappings]]
 == Opt-in C macro API mappings
 
