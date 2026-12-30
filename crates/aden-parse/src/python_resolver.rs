@@ -425,6 +425,11 @@ fn extract_import_from_statement<'a>(
 /// named like namespace builtins, including qualified calls and calls with arguments.
 /// General control flow, including top-level try blocks and type-checking else blocks, is opaque.
 pub fn static_package_reexports(source: &str) -> Result<Vec<(String, String)>> {
+    // Re-exports can only originate from an `import` statement; skip tree-sitter
+    // setup for empty or comment-only package initializers.
+    if !source.contains("import") {
+        return Ok(Vec::new());
+    }
     let language =
         crate::get_ts_language("python").map_err(|e| aden_core::Error::Parse(e.to_string()))?;
     let Some(tree) = crate::tree_sitter_common::parse_with_ts_language(&language, source)

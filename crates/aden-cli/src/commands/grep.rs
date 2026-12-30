@@ -248,54 +248,54 @@ pub fn cmd_grep(
                     let directory = normalized_search_scope(&scope, &root)?;
                     (None, discover_source_files_scoped(&directory, &root)?)
                 };
-                let scan = crate::read_trace::span(crate::read_trace::Stage::GrepScan);
-                for file_batch in files.chunks(batch_size) {
-                    // Once the page is full, its last key is an immutable cutoff for this batch.
-                    // Later paths, and same-path lines at/after the cutoff, cannot enter
-                    // the stable global top-K.
-                    let cutoff = if retained_limit > 0 && matches.len() == retained_limit {
-                        matches.last().map(|hit| (hit.file.as_str(), hit.line))
-                    } else {
-                        None
-                    };
-                    let per_file: Vec<(usize, Vec<Match>)> = file_batch
-                        .par_iter()
-                        .map(|file| {
-                            let rel_str = relative_root
-                                .relative_to(file)
-                                .map(|rel| normalize_sep(&rel))
-                                .unwrap_or_else(|| {
-                                    let rel = file.strip_prefix(&root).unwrap_or(file);
-                                    normalize_sep(rel)
-                                });
-                            if exclude_tests && is_test_path(&rel_str) {
-                                return (0, Vec::new());
-                            }
-                            let last_eligible_line = match cutoff {
-                                Some((file, _)) if rel_str.as_str() > file => 0,
-                                Some((file, line)) if rel_str == file => line - 1,
-                                _ => usize::MAX,
-                            };
-                            let Ok(file_handle) = std::fs::File::open(file) else {
-                                return (0, Vec::new());
-                            };
-                            let mut reader =
-                                BufReader::with_capacity(GREP_SCAN_BUFFER_BYTES, file_handle);
-                            scan_file(&rel_str, &mut reader, last_eligible_line)
-                        })
-                        .collect();
-                    let previous_len = matches.len();
-                    for (count, hits) in per_file {
-                        total += count;
-                        matches.extend(hits);
-                    }
-                    if matches.len() != previous_len {
-                        matches.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
-                        matches.truncate(retained_limit);
+                if !files.is_empty() {
+                    let _scan = crate::read_trace::span(crate::read_trace::Stage::GrepScan);
+                    for file_batch in files.chunks(batch_size) {
+                        // Once the page is full, its last key is an immutable cutoff for this batch.
+                        // Later paths, and same-path lines at/after the cutoff, cannot enter
+                        // the stable global top-K.
+                        let cutoff = if retained_limit > 0 && matches.len() == retained_limit {
+                            matches.last().map(|hit| (hit.file.as_str(), hit.line))
+                        } else {
+                            None
+                        };
+                        let per_file: Vec<(usize, Vec<Match>)> = file_batch
+                            .par_iter()
+                            .map(|file| {
+                                let rel_str = relative_root
+                                    .relative_to(file)
+                                    .map(|rel| normalize_sep(&rel))
+                                    .unwrap_or_else(|| {
+                                        let rel = file.strip_prefix(&root).unwrap_or(file);
+                                        normalize_sep(rel)
+                                    });
+                                if exclude_tests && is_test_path(&rel_str) {
+                                    return (0, Vec::new());
+                                }
+                                let last_eligible_line = match cutoff {
+                                    Some((file, _)) if rel_str.as_str() > file => 0,
+                                    Some((file, line)) if rel_str == file => line.saturating_sub(1),
+                                    _ => usize::MAX,
+                                };
+                                let Ok(file_handle) = std::fs::File::open(file) else {
+                                    return (0, Vec::new());
+                                };
+                                let mut reader =
+                                    BufReader::with_capacity(GREP_SCAN_BUFFER_BYTES, file_handle);
+                                scan_file(&rel_str, &mut reader, last_eligible_line)
+                            })
+                            .collect();
+                        let previous_len = matches.len();
+                        for (count, hits) in per_file {
+                            total += count;
+                            matches.extend(hits);
+                        }
+                        if matches.len() != previous_len {
+                            matches.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
+                            matches.truncate(retained_limit);
+                        }
                     }
                 }
-
-                drop(scan);
 
                 // Ordinary hits need attribution only after file validation and global top-K.
                 // Symbol-only mode already resolved spans while scanning. A normal search
@@ -896,37 +896,30 @@ fn scan_shared_source_bytes(
     pattern: &str,
     scan: &(impl Fn(&str, &mut dyn BufRead, usize) -> (usize, Vec<Match>) + Sync),
     limit: usize,
-) -> Option<(String, SharedSourceScan)> {
-    use crate::indexer::fresh::{can_scan_lagging_sources, scan_lagging_sources};
+) -> Option<(
+    crate::indexer::fresh::SharedScanObservation,
+    SharedSourceScan,
+)> {
+    use crate::indexer::fresh::scan_shared_sources;
 
-    if !can_scan_lagging_sources(root) {
-        return None;
-    }
     let needle = memchr::memmem::Finder::new(pattern.as_bytes());
     let scanned = std::sync::Mutex::new(SharedSourceScan::default());
-    let (fingerprint, grep_only) = scan_lagging_sources(root, |path, relative, bytes| {
-        let Some(bytes) = bytes else {
-            scanned.lock().unwrap().remaining.push(path.to_path_buf());
-            return;
-        };
-        // A literal absent from the bytes cannot match a UTF-8 line. Files
-        // with potential hits still use the usual line and UTF-8 validation.
-        if needle.find(bytes).is_none() {
+    let last_eligible_for = |relative: &str| {
+        let scanned = scanned.lock().unwrap();
+        match scanned
+            .matches
+            .last()
+            .filter(|_| scanned.matches.len() == limit)
+        {
+            Some(hit) if relative > hit.file.as_str() => 0,
+            Some(hit) if relative == hit.file => hit.line.saturating_sub(1),
+            _ => usize::MAX,
+        }
+    };
+    let fold_hits = |count: usize, matches: Vec<Match>| {
+        if count == 0 && matches.is_empty() {
             return;
         }
-        let last_eligible_line = {
-            let scanned = scanned.lock().unwrap();
-            match scanned
-                .matches
-                .last()
-                .filter(|_| scanned.matches.len() == limit)
-            {
-                Some(hit) if relative > hit.file.as_str() => 0,
-                Some(hit) if relative == hit.file => hit.line - 1,
-                _ => usize::MAX,
-            }
-        };
-        let (count, matches) = scan(relative, &mut io::Cursor::new(bytes), last_eligible_line);
         let mut scanned = scanned.lock().unwrap();
         scanned.total += count;
         if !matches.is_empty() {
@@ -936,10 +929,28 @@ fn scan_shared_source_bytes(
                 .sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
             scanned.matches.truncate(limit);
         }
-    })?;
+    };
+    let (observation, grep_only) = scan_shared_sources(
+        root,
+        |_path, relative, bytes| {
+            // A literal absent from the bytes cannot match a UTF-8 line. Files
+            // with potential hits still use the usual line and UTF-8 validation.
+            if needle.find(bytes).is_none() {
+                return;
+            }
+            let last_eligible_line = last_eligible_for(relative);
+            let (count, matches) = scan(relative, &mut io::Cursor::new(bytes), last_eligible_line);
+            fold_hits(count, matches);
+        },
+        |_path, relative, reader| {
+            let last_eligible_line = last_eligible_for(relative);
+            let (count, matches) = scan(relative, reader, last_eligible_line);
+            fold_hits(count, matches);
+        },
+    )?;
     let mut scanned = scanned.into_inner().unwrap();
     scanned.remaining.extend(grep_only);
-    Some((fingerprint, scanned))
+    Some((observation, scanned))
 }
 
 /// Visit UTF-8 lines without retaining a complete file. Complete lines in the
@@ -1054,7 +1065,7 @@ fn bounded_json_observed(
     total: usize,
     limit: usize,
     hint: Option<&str>,
-    fingerprint: Option<String>,
+    fingerprint: Option<crate::indexer::fresh::SharedScanObservation>,
 ) -> (serde_json::Value, super::generate::ReadObservation) {
     let page: Vec<_> = matches
         .iter()
