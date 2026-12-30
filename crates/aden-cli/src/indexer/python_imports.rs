@@ -36,10 +36,8 @@ impl PythonImportConfigs {
             });
             let initializer = source.file_name().is_some_and(|name| name == "__init__.py")
                 && self.initializers.insert(source.to_path_buf());
-            let relative = source.strip_prefix(project.as_path()).map_or_else(
-                |_| crate::util::project_relative(project, source),
-                Path::to_path_buf,
-            );
+            let relative = lexical_project_relative(project, source)
+                .unwrap_or_else(|| crate::util::project_relative(project, source));
             if relative.is_relative() {
                 let relative = crate::util::normalize_sep(&relative);
                 if config.python_files.insert(relative.clone()) {
@@ -85,6 +83,38 @@ impl PythonImportConfigs {
 
 fn python_directory(source: &Path) -> Option<&Path> {
     (source.extension()?.to_str()? == "py").then_some(source.parent()?)
+}
+
+/// Project roots are canonicalized, but discovery can supply ordinary drive
+/// paths. Compare both spellings before falling back to filesystem resolution.
+fn lexical_project_relative(project: &Path, source: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = source.strip_prefix(project) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let project = aden_paths::strip_verbatim(project);
+        let source = aden_paths::strip_verbatim(source);
+        source.strip_prefix(project).ok().map(Path::to_path_buf)
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn python_paths_accept_mixed_windows_prefixes_without_broadening_scope() {
+    let project = Path::new(r"\\?\C:\workspace\project");
+    let source = Path::new(r"C:\workspace\project\pkg\task.py");
+    assert!(source.strip_prefix(project).is_err());
+    assert_eq!(
+        lexical_project_relative(project, source).as_deref(),
+        Some(Path::new(r"pkg\task.py"))
+    );
+    assert_eq!(
+        lexical_project_relative(project, Path::new(r"C:\workspace\project-other\task.py")),
+        None
+    );
 }
 
 #[derive(Default)]
