@@ -53,6 +53,23 @@ symbol resolution, graph traversal, or other commands. Current recognized marker
 allow that format-only check to avoid a database open; they establish neither
 store integrity nor graph freshness.
 
+== Warm literal grep on a 384-file fixture
+
+On 30 December 2026, a Windows development build returned the same anchored
+hit and graph revision in six CLI requests on an unchanged Python fixture.
+Each request fingerprinted 384 files and 3,082,381 source bytes once.
+Windows process counters showed about 6.21 MB in 1,562 to 1,563 logical reads
+for project-wide grep, including with automatic generation disabled.
+Grep scoped to the file with the hit took about 3.13 MB in 801 logical reads.
+Three project-wide Standard MCP repeats took about 6.21 MB in 1,568 reads each
+across the server and resident worker. The CLI trace was unavailable in the
+successful MCP response and server stderr.
+
+These are logical transfers, including cached reads and pipes. The difference
+between the file and project scopes is consistent with a separate text scan
+after accounting for the full source fingerprint. The fixture does not
+establish the cost of either phase on larger repositories.
+
 == Batching known ranges
 
 A batch with repeated ranges from one file reuses that file's observed
