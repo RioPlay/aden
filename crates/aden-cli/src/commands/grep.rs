@@ -243,9 +243,12 @@ pub fn cmd_grep(
                 } else if scope.is_file() {
                     (None, vec![scope.clone()])
                 } else {
+                    let _discovery =
+                        crate::read_trace::span(crate::read_trace::Stage::GrepDiscovery);
                     let directory = normalized_search_scope(&scope, &root)?;
                     (None, discover_source_files_scoped(&directory, &root)?)
                 };
+                let scan = crate::read_trace::span(crate::read_trace::Stage::GrepScan);
                 for file_batch in files.chunks(batch_size) {
                     // Once the page is full, its last key is an immutable cutoff for this batch.
                     // Later paths, and same-path lines at/after the cutoff, cannot enter
@@ -291,6 +294,8 @@ pub fn cmd_grep(
                         matches.truncate(retained_limit);
                     }
                 }
+
+                drop(scan);
 
                 // Ordinary hits need attribution only after file validation and global top-K.
                 // Symbol-only mode already resolved spans while scanning. A normal search

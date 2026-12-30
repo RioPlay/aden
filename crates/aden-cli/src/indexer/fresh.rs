@@ -287,8 +287,11 @@ pub(super) fn source_fingerprint_with_python(
     python_imports: &mut super::python_imports::PythonImportConfigs,
 ) -> std::io::Result<String> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
-    let sources = discover_source_files_with_relative(root)
-        .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?;
+    let sources = {
+        let _discovery = crate::read_trace::span(crate::read_trace::Stage::FingerprintDiscovery);
+        discover_source_files_with_relative(root)
+            .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?
+    };
     fingerprint_sources(sources, |_, _, _| {}, &mut trace, python_imports)
 }
 
@@ -298,7 +301,10 @@ fn fingerprint_sources(
     trace: &mut crate::read_trace::Span,
     python_imports: &mut super::python_imports::PythonImportConfigs,
 ) -> std::io::Result<String> {
-    python_imports.prepare(sources.iter().map(|(path, _)| path.as_path()));
+    {
+        let _layout = crate::read_trace::span(crate::read_trace::Stage::FingerprintLayout);
+        python_imports.prepare(sources.iter().map(|(path, _)| path.as_path()));
+    }
     if let Some(error) = python_imports.unreadable_manifest() {
         return Err(std::io::Error::other(format!(
             "cannot read Python layout: {error}"
@@ -705,7 +711,10 @@ pub(crate) fn scan_lagging_sources(
     visit: impl Fn(&Path, &str, Option<&[u8]>) + Sync,
 ) -> Option<(String, Vec<PathBuf>)> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
-    let (sources, grep_only) = crate::util::discover_grep_fingerprint_sources(path).ok()?;
+    let (sources, grep_only) = {
+        let _discovery = crate::read_trace::span(crate::read_trace::Stage::FingerprintDiscovery);
+        crate::util::discover_grep_fingerprint_sources(path).ok()?
+    };
     let fingerprint = fingerprint_sources(
         sources,
         visit,

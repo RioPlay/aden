@@ -115,6 +115,26 @@ fn spans_are_loaded_only_for_results_that_use_symbols() {
 }
 
 #[test]
+fn grep_trace_distinguishes_text_work_from_fingerprinting() {
+    let fixture = Fixture::new();
+    assert!(fixture.run(&["gen", "."], false, false).status.success());
+
+    for (scope, discovery_calls) in [(".", 1), ("lib.rs", 0)] {
+        let args = ["grep", "trace_fixture", scope, "--json"];
+        let plain = fixture.run(&args, false, false);
+        let traced = fixture.run(&args, true, false);
+        let stages = &trace(&traced)["stages"];
+        assert!(plain.status.success());
+        assert!(plain.stderr.is_empty());
+        assert_eq!(plain.stdout, traced.stdout);
+        assert_eq!(stages["grep_discovery"]["calls"], discovery_calls);
+        assert_eq!(stages["grep_scan"]["calls"], 1);
+        assert_eq!(stages["fingerprint_discovery"]["calls"], 1);
+        assert_eq!(stages["fingerprint_layout"]["calls"], 1);
+    }
+}
+
+#[test]
 fn disabled_trace_leaves_source_output_and_stderr_unchanged() {
     let fixture = Fixture::new();
     let plain = fixture.run(&["read", "lib.rs"], false, false);
