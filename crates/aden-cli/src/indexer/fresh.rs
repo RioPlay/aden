@@ -336,10 +336,65 @@ pub(super) fn source_fingerprint_with_python(
     )
 }
 
+fn read_fingerprint_chunk<'a>(
+    chunk: &'a [(PathBuf, String)],
+    pool: &mut [Vec<u8>],
+    c_configs: &'a std::collections::HashMap<&'a Path, String>,
+    python_imports: &'a super::python_imports::PythonImportConfigs,
+    visit_inline: &(impl Fn(&Path, &str, &[u8]) + Sync),
+) -> std::io::Result<Vec<FingerprintedEntry<'a>>> {
+    chunk
+        .par_iter()
+        .zip(pool[..chunk.len()].par_iter_mut())
+        .map(
+            |((source, relative), slot_buf)| -> std::io::Result<FingerprintedEntry<'a>> {
+                slot_buf.clear();
+                let c_config =
+                    if matches!(source.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
+                        source
+                            .parent()
+                            .and_then(|parent| c_configs.get(parent))
+                            .map(String::as_str)
+                    } else {
+                        None
+                    };
+
+                // A source we cannot read cannot authoritatively match an old manifest.
+                // Propagate the error so every caller fails closed rather than hashing a
+                // stable synthetic error marker as if it were indexed content.
+                let mut reader = std::fs::File::open(source)?;
+                let meta_len = reader.metadata()?.len();
+                let body = if meta_len <= FINGERPRINT_INLINE_MAX_BYTES {
+                    // Reserve meta_len + 1 so read_to_end's final EOF probe never
+                    // triggers a 2 * meta_len geometric reallocation.
+                    slot_buf.reserve((meta_len as usize).saturating_add(1));
+                    reader.read_to_end(slot_buf)?;
+                    visit_inline(source, relative, slot_buf);
+                    FingerprintedBody::Loaded { meta_len }
+                } else {
+                    FingerprintedBody::Stream {
+                        meta_len,
+                        file: reader,
+                    }
+                };
+                Ok(FingerprintedEntry {
+                    c_config,
+                    python_config: python_imports
+                        .for_source(source)
+                        .map(|(_, config)| config.fingerprint.as_str()),
+                    source: source.as_path(),
+                    relative: relative.as_str(),
+                    body,
+                })
+            },
+        )
+        .collect()
+}
+
 fn fingerprint_sources(
     mut sources: Vec<(PathBuf, String)>,
     visit_inline: impl Fn(&Path, &str, &[u8]) + Sync,
-    mut visit_stream: impl FnMut(&Path, &str, &mut dyn std::io::BufRead),
+    mut visit_stream: impl FnMut(&Path, &str, &mut dyn std::io::BufRead) + Send,
     trace: &mut crate::read_trace::Span,
     python_imports: &mut super::python_imports::PythonImportConfigs,
 ) -> std::io::Result<String> {
@@ -375,91 +430,79 @@ fn fingerprint_sources(
         .collect::<std::io::Result<_>>()?;
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
-    let mut pool: Vec<Vec<u8>> = (0..FINGERPRINT_BATCH_SIZE).map(|_| Vec::new()).collect();
-    for chunk in sources.chunks(FINGERPRINT_BATCH_SIZE) {
-        let batch: Vec<FingerprintedEntry<'_>> = chunk
-            .par_iter()
-            .zip(pool[..chunk.len()].par_iter_mut())
-            .map(
-                |((source, relative), slot_buf)| -> std::io::Result<FingerprintedEntry<'_>> {
-                    slot_buf.clear();
-                    let c_config =
-                        if matches!(source.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
-                            source
-                                .parent()
-                                .and_then(|parent| c_configs.get(parent))
-                                .map(String::as_str)
-                        } else {
-                            None
-                        };
-
-                    // A source we cannot read cannot authoritatively match an old manifest.
-                    // Propagate the error so every caller fails closed rather than hashing a
-                    // stable synthetic error marker as if it were indexed content.
-                    let mut reader = std::fs::File::open(source)?;
-                    let meta_len = reader.metadata()?.len();
-                    let body = if meta_len <= FINGERPRINT_INLINE_MAX_BYTES {
-                        // Reserve meta_len + 1 so read_to_end's final EOF probe never
-                        // triggers a 2 * meta_len geometric reallocation.
-                        slot_buf.reserve((meta_len as usize).saturating_add(1));
-                        reader.read_to_end(slot_buf)?;
-                        visit_inline(source, relative, slot_buf);
-                        FingerprintedBody::Loaded { meta_len }
-                    } else {
-                        FingerprintedBody::Stream {
-                            meta_len,
-                            file: reader,
+    let mut hash_batch =
+        |batch: Vec<FingerprintedEntry<'_>>, pool: &mut [Vec<u8>]| -> std::io::Result<()> {
+            let len = batch.len();
+            for (entry, slot_buf) in batch.into_iter().zip(pool[..len].iter_mut()) {
+                if let Some(config) = entry.c_config.or(entry.python_config) {
+                    hash.write_len(config.len() as u64);
+                    hash.write(config.as_bytes());
+                }
+                hash.write_len(entry.relative.len() as u64);
+                hash.write(entry.relative.as_bytes());
+                trace.scanned_file();
+                match entry.body {
+                    FingerprintedBody::Loaded { meta_len } => {
+                        hash.write_len(meta_len);
+                        hash.write(slot_buf);
+                        trace.scanned_bytes(slot_buf.len());
+                        if slot_buf.capacity() > 128 * 1024 {
+                            slot_buf.clear();
+                            slot_buf.shrink_to(64 * 1024);
                         }
-                    };
-                    Ok(FingerprintedEntry {
-                        c_config,
-                        python_config: python_imports
-                            .for_source(source)
-                            .map(|(_, config)| config.fingerprint.as_str()),
-                        source: source.as_path(),
-                        relative: relative.as_str(),
-                        body,
-                    })
+                    }
+                    FingerprintedBody::Stream { meta_len, file } => {
+                        hash.write_len(meta_len);
+                        let mut hashing = HashingReader {
+                            inner: file,
+                            hash: &mut hash,
+                            bytes_read: 0,
+                            eof: false,
+                        };
+                        {
+                            let mut buffered =
+                                std::io::BufReader::with_capacity(64 * 1024, &mut hashing);
+                            visit_stream(entry.source, entry.relative, &mut buffered);
+                        }
+                        hashing.finish_hashing(&mut buffer)?;
+                        trace.scanned_bytes(hashing.bytes_read);
+                    }
+                }
+            }
+            Ok(())
+        };
+    let mut chunks = sources.chunks(FINGERPRINT_BATCH_SIZE);
+    if let Some(first) = chunks.next() {
+        let mut pool_a: Vec<Vec<u8>> = (0..first.len()).map(|_| Vec::new()).collect();
+        let mut pending = read_fingerprint_chunk(
+            first,
+            &mut pool_a,
+            &c_configs,
+            python_imports,
+            &visit_inline,
+        )?;
+        let mut pool_b: Vec<Vec<u8>> = Vec::new();
+        for next_chunk in chunks {
+            if pool_b.len() < next_chunk.len() {
+                pool_b.resize_with(next_chunk.len(), Vec::new);
+            }
+            let (hash_res, next_res) = rayon::join(
+                || hash_batch(pending, &mut pool_a),
+                || {
+                    read_fingerprint_chunk(
+                        next_chunk,
+                        &mut pool_b,
+                        &c_configs,
+                        python_imports,
+                        &visit_inline,
+                    )
                 },
-            )
-            .collect::<std::io::Result<Vec<_>>>()?;
-
-        for (entry, slot_buf) in batch.into_iter().zip(pool[..chunk.len()].iter_mut()) {
-            if let Some(config) = entry.c_config.or(entry.python_config) {
-                hash.write_len(config.len() as u64);
-                hash.write(config.as_bytes());
-            }
-            hash.write_len(entry.relative.len() as u64);
-            hash.write(entry.relative.as_bytes());
-            trace.scanned_file();
-            match entry.body {
-                FingerprintedBody::Loaded { meta_len } => {
-                    hash.write_len(meta_len);
-                    hash.write(slot_buf);
-                    trace.scanned_bytes(slot_buf.len());
-                    if slot_buf.capacity() > 128 * 1024 {
-                        slot_buf.clear();
-                        slot_buf.shrink_to(64 * 1024);
-                    }
-                }
-                FingerprintedBody::Stream { meta_len, file } => {
-                    hash.write_len(meta_len);
-                    let mut hashing = HashingReader {
-                        inner: file,
-                        hash: &mut hash,
-                        bytes_read: 0,
-                        eof: false,
-                    };
-                    {
-                        let mut buffered =
-                            std::io::BufReader::with_capacity(64 * 1024, &mut hashing);
-                        visit_stream(entry.source, entry.relative, &mut buffered);
-                    }
-                    hashing.finish_hashing(&mut buffer)?;
-                    trace.scanned_bytes(hashing.bytes_read);
-                }
-            }
+            );
+            hash_res?;
+            pending = next_res?;
+            std::mem::swap(&mut pool_a, &mut pool_b);
         }
+        hash_batch(pending, &mut pool_a)?;
     }
     Ok(hash.finish_hex())
 }
@@ -771,7 +814,7 @@ pub(crate) struct SharedScanObservation {
 pub(crate) fn scan_shared_sources(
     path: &Path,
     visit_inline: impl Fn(&Path, &str, &[u8]) + Sync,
-    visit_stream: impl FnMut(&Path, &str, &mut dyn std::io::BufRead),
+    visit_stream: impl FnMut(&Path, &str, &mut dyn std::io::BufRead) + Send,
 ) -> Option<(SharedScanObservation, Vec<PathBuf>)> {
     let expected_revision = published_revision(path);
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
