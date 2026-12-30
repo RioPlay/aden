@@ -41,7 +41,7 @@ verification cost. Keep the simpler path available for smaller questions.
 For example, an incorrect caller can misdirect a change even on a fresh graph.
 Test shadowing and aliases before optimizing the cost of serving that answer.
 For a text lookup, compare a direct search with the cost and benefit of adding
-symbol evidence. See link:../roadmap-validation.adoc[the companion workflow tests]
+symbol evidence. See link:../companion-assessment.adoc[the companion workflow assessment]
 for examples and <<program-scorecard>> for outcome measures.
 
 These objectives guide selection within the existing dependencies. The dated

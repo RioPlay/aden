@@ -193,7 +193,7 @@ fixture and 10.8× less estimated context on eight Aden repository questions
 against a baseline that opened up to five whole files. Hybrid retrieval
 improved recall at rank 20 on all seven measured corpora. At rank one it
 improved four and tied three. See the [benchmark methods](docs/benchmarks.adoc)
-and [companion workflow validation](docs/roadmap-validation.adoc) for the
+and [companion assessment](docs/companion-assessment.adoc) for the
 workloads and remaining gaps.
 
 ## Documentation

@@ -260,7 +260,14 @@ Make the installed version, worker executable, selected root, index layout and l
 
 == What should ship first?
 
-See the link:roadmap-validation.adoc[roadmap test results] for the follow-up evidence and revised priorities.
+The December follow-up put caller accuracy on the same priority as presentation.
+The six-language fixture exposed shadowed callbacks, missed aliases and C calls
+that reached prototypes instead of implementations. Later fixes addressed
+several of those cases. Retain the remaining alias cases and the successful
+MCP recovery journeys as regression controls. The viewer still needed focus
+restoration after following a caller. See link:read-path-performance.adoc[read
+path measurements] for later work on repeated search. The full historical
+fixture results and rebuild measurements are retained in Git at `adae6c2`.
 
 Priority reflects risk to a decision, frequency and the strength of evidence. The following are proposed changes, not claims about implemented features.
 
