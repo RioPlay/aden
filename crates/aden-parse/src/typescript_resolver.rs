@@ -16,9 +16,8 @@
 use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
-use crate::shadowing::ts_shadowed_calls;
+use crate::shadowing::{TsCallBindings, ts_call_bindings};
 use aden_core::{Block, Document, NodeType, Parameter, Result};
-use std::collections::HashSet;
 use std::path::Path;
 
 /// Deep TypeScript / JavaScript extractor.
@@ -63,9 +62,19 @@ impl LanguageExtractor for TypeScriptResolver {
         let mut imports: Vec<TsImport> = Vec::new();
         walk_program(tree.root_node(), source, &mut symbols, &mut imports);
 
-        let shadowed = ts_shadowed_calls(
+        let resolve_const_aliases =
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ts")
+                        || ext.eq_ignore_ascii_case("tsx")
+                        || ext.eq_ignore_ascii_case("mts")
+                        || ext.eq_ignore_ascii_case("cts")
+                });
+        let call_bindings = ts_call_bindings(
             tree.root_node(),
             source,
+            resolve_const_aliases,
             |name| {
                 imports
                     .iter()
@@ -76,6 +85,11 @@ impl LanguageExtractor for TypeScriptResolver {
                     symbol.name == name
                         && matches!(symbol.node.kind(), "arrow_function" | "function_expression")
                 })
+            },
+            |node| {
+                symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == NodeType::Function && symbol.node == node)
             },
         );
 
@@ -88,7 +102,7 @@ impl LanguageExtractor for TypeScriptResolver {
                 &file_source,
                 &symbols,
                 &imports,
-                &shadowed,
+                &call_bindings,
                 make_anchor(&proj_name, file_name, &sym.name),
             ) {
                 docs.push(doc);
@@ -621,7 +635,7 @@ fn emit_ts_symbol<'a>(
     file_source: &CodeSource<'_>,
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
     anchor: String,
 ) -> Option<Document> {
     let span = node_to_span(sym.node, file_source.path);
@@ -746,7 +760,7 @@ fn emit_ts_symbol<'a>(
         all_symbols,
         imports,
         enclosing_class,
-        shadowed,
+        call_bindings,
     );
     if !calls.is_empty() {
         let call_rows: Vec<Vec<String>> = calls
@@ -819,7 +833,7 @@ fn resolve_ts_call_sites<'a>(
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
     enclosing_class: Option<&str>,
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
 ) -> Vec<TsCallSite> {
     let mut calls = Vec::new();
     enum Step<'a> {
@@ -831,7 +845,8 @@ fn resolve_ts_call_sites<'a>(
         let node = match step {
             Step::Visit(node) => node,
             Step::Call(func) => {
-                let callee = resolve_ts_callee(func, source, imports, enclosing_class, shadowed);
+                let callee =
+                    resolve_ts_callee(func, source, imports, enclosing_class, call_bindings);
                 if callee.len() >= 2 && !is_ts_std_noise(&callee) {
                     let line = func.start_position().row + 1;
                     calls.push(TsCallSite { callee, line });
@@ -882,7 +897,7 @@ fn resolve_ts_callee(
     source: &str,
     imports: &[TsImport],
     enclosing_class: Option<&str>,
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
 ) -> String {
     while node.kind() == "call_expression" {
         let Some(func) = node.child_by_field_name("function") else {
@@ -893,8 +908,11 @@ fn resolve_ts_callee(
     match node.kind() {
         "identifier" => {
             let name = node_text(node, source);
-            if shadowed.contains(&node.start_byte()) {
+            if call_bindings.shadowed.contains(&node.start_byte()) {
                 return String::new();
+            }
+            if let Some(target) = call_bindings.aliases.get(&node.start_byte()) {
+                return target.clone();
             }
             // Try import resolution
             for imp in imports {

@@ -987,3 +987,161 @@ pub fn call_ambiguous() {
         "ambiguous bare SharedAlias must NOT guess crate-b; got {other_callers:?}"
     );
 }
+
+#[test]
+fn typescript_const_function_alias_links_only_immutable_in_scope_same_file_callers() {
+    let worker_ts = r#"
+export function runTask(): number {
+    return 42;
+}
+
+export function run(): number {
+    return 0;
+}
+
+const topRun = runTask;
+
+const earlyConstRun = constTask;
+export const constTask = (): number => 7;
+const lateConstRun = constTask;
+
+export function direct(): number {
+    return runTask();
+}
+
+export function directDecoyRun(): number {
+    return run();
+}
+
+export function viaAlias(): number {
+    const run = runTask;
+    return run();
+}
+
+export function viaTopLevelAlias(): number {
+    return topRun();
+}
+
+export function viaConstArrowAlias(): number {
+    const run = constTask;
+    return run();
+}
+
+export function viaLateTopLevelConstAlias(): number {
+    return lateConstRun();
+}
+
+export function shadowedParam(runTask: () => number): number {
+    return runTask();
+}
+
+export function mutableLetAlias(): number {
+    let run = runTask;
+    return run();
+}
+
+export function mutableVarAlias(): number {
+    var run = runTask;
+    return run();
+}
+
+export function chainedAlias(): number {
+    const first = runTask;
+    const second = first;
+    return second();
+}
+
+export function callBeforeAlias(): number {
+    const out = run();
+    const run = runTask;
+    return out;
+}
+
+export function shadowedAliasBlock(other: () => number): number {
+    const run = runTask;
+    {
+        const run = other;
+        run();
+    }
+    return 0;
+}
+
+export function shadowedTargetParam(runTask: () => number): number {
+    const run = runTask;
+    return run();
+}
+
+export function shadowedTargetLater(): number {
+    const run = runTask;
+    const runTask = (): number => 1;
+    return run();
+}
+
+export function earlyTopLevelConstAlias(): number {
+    return earlyConstRun();
+}
+"#;
+    let decoy_ts = r#"
+export function runTask(): number {
+    return -1;
+}
+
+export function run(): number {
+    return -2;
+}
+"#;
+    let (project, data) = scaffold_files(
+        "ts-const-alias",
+        &[
+            ("package.json", "{\"name\":\"ts-const-alias\"}\n"),
+            ("worker.ts", worker_ts),
+            ("decoy.ts", decoy_ts),
+        ],
+    );
+    run_gen(&project, &data);
+
+    let run_task_callers =
+        direct_call_backlinks(&project, &data, "aden://module/project/worker.ts#runTask");
+    assert_eq!(
+        run_task_callers,
+        BTreeSet::from([
+            "aden://module/project/worker.ts#direct".to_string(),
+            "aden://module/project/worker.ts#viaAlias".to_string(),
+            "aden://module/project/worker.ts#viaTopLevelAlias".to_string(),
+        ]),
+        "worker.ts#runTask callers mismatch"
+    );
+
+    let const_task_callers =
+        direct_call_backlinks(&project, &data, "aden://module/project/worker.ts#constTask");
+    assert_eq!(
+        const_task_callers,
+        BTreeSet::from([
+            "aden://module/project/worker.ts#viaConstArrowAlias".to_string(),
+            "aden://module/project/worker.ts#viaLateTopLevelConstAlias".to_string(),
+        ]),
+        "worker.ts#constTask callers mismatch"
+    );
+
+    let worker_run_callers =
+        direct_call_backlinks(&project, &data, "aden://module/project/worker.ts#run");
+    assert_eq!(
+        worker_run_callers,
+        BTreeSet::from(["aden://module/project/worker.ts#directDecoyRun".to_string()]),
+        "same-file decoy worker.ts#run must only be called by directDecoyRun"
+    );
+
+    let decoy_run_task_callers =
+        direct_call_backlinks(&project, &data, "aden://module/project/decoy.ts#runTask");
+    assert!(
+        decoy_run_task_callers.is_empty(),
+        "cross-file decoy decoy.ts#runTask must have no callers; got {decoy_run_task_callers:?}"
+    );
+
+    let decoy_run_callers =
+        direct_call_backlinks(&project, &data, "aden://module/project/decoy.ts#run");
+    assert!(
+        decoy_run_callers.is_empty(),
+        "cross-file decoy decoy.ts#run must have no callers; got {decoy_run_callers:?}"
+    );
+}
