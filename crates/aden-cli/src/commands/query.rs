@@ -4283,6 +4283,7 @@ pub fn cmd_ask(
         alt_candidates,
         relevance,
         routing_note,
+        ambiguous_route,
         evidence_routed,
         precise_definition_routed,
         exact_symbol_routed,
@@ -4302,6 +4303,7 @@ pub fn cmd_ask(
             Vec::new(),
             None,
             None,
+            false,
             false,
             false,
             false,
@@ -4325,6 +4327,7 @@ pub fn cmd_ask(
                 guide.score as f32,
             )])),
             None,
+            false,
             false,
             false,
             false,
@@ -4726,37 +4729,51 @@ pub fn cmd_ask(
         };
         // Decide the honest low-confidence note here, where we know whether the
         // alternates are a genuine near-tie or the deliberate overview bypass.
-        let routing_note = if operation_confidence == Some("ambiguous") && !evidence_routed {
-            Some(
+        let (routing_note, ambiguous_route) = if operation_confidence == Some("ambiguous")
+            && !evidence_routed
+        {
+            (Some(
                 "// note: routing ambiguous — the requested operation is not uniquely supported by the retrieved candidates."
                     .to_string(),
-            )
+            ), true)
         } else if operation_confidence == Some("clear") || alts.is_empty() {
-            None
+            (None, false)
         } else if evidence_routed {
-            Some(format!(
-                "// note: evidence-role routing selected {} distinct source facets.",
-                alts.len() + 1
-            ))
+            (
+                Some(format!(
+                    "// note: evidence-role routing selected {} distinct source facets.",
+                    alts.len() + 1
+                )),
+                false,
+            )
         } else if usage_promoted {
-            Some(
-                "// note: usage intent selected documentation; showing supporting evidence."
-                    .to_string(),
+            (
+                Some(
+                    "// note: usage intent selected documentation; showing supporting evidence."
+                        .to_string(),
+                ),
+                false,
             )
         } else if overview_promoted {
-            Some(format!(
-                "// note: overview routing chose a prose doc over {} in-band result(s) \
+            (
+                Some(format!(
+                    "// note: overview routing chose a prose doc over {} in-band result(s) \
                  (an intentional pick, not a tie); showing it plus shallow alternates. Pin a \
                  specific anchor with --from <anchor>.",
-                alts.len()
-            ))
+                    alts.len()
+                )),
+                false,
+            )
         } else {
-            Some(format!(
-                "// note: routing ambiguous — {} near-tie candidate(s); showing the primary plus \
+            (
+                Some(format!(
+                    "// note: routing ambiguous — {} near-tie candidate(s); showing the primary plus \
                  shallow alternates at a reduced budget. Re-run with --explain for scores, or pin \
                  with --from <anchor>.",
-                alts.len()
-            ))
+                    alts.len()
+                )),
+                true,
+            )
         };
         // Forward the search relevance into assembly frontier ordering: the same
         // hybrid (dense+BM25) scores that routed the seed now break structural
@@ -4773,6 +4790,7 @@ pub fn cmd_ask(
             alts,
             Some(relevance),
             routing_note,
+            ambiguous_route,
             evidence_routed,
             exact_routed && is_definition_lookup(question),
             exact_routed,
@@ -5426,7 +5444,13 @@ pub fn cmd_ask(
             strict_serialized_response(&strict_body, effective_budget)
         );
     } else if !explain {
-        // Outcome-only default: internal routing and arbitration are invisible.
+        if ambiguous_route && !resolved_alts.is_empty() {
+            println!("Ambiguous target. Inspect the candidate anchors and pin one with --from.");
+            for anchor in std::iter::once(&primary_anchor).chain(&resolved_alts) {
+                println!("  - {anchor}");
+            }
+            println!();
+        }
         print!("{}", assembled);
     } else {
         // Explain mode shows context with routing metadata and receipts.

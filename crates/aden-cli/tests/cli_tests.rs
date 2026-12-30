@@ -430,6 +430,43 @@ fn test_ask_returns_context() {
 }
 
 #[test]
+fn ask_human_warns_before_showing_ambiguous_caller_targets() {
+    let fixture = temp_project::TempProject::new();
+    std::fs::write(
+        fixture.path().join("billing.py"),
+        "def total(x): return x + 1\ndef invoice(x): return total(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path().join("shipping.py"),
+        "def total(x): return x + 2\n",
+    )
+    .unwrap();
+    fixture.publish_graph();
+
+    let ask = |args: &[&str]| {
+        let output = fixture.command().arg("ask").args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let question = "who calls total?";
+    let json: serde_json::Value = serde_json::from_str(&ask(&[question, "--json"])).unwrap();
+    assert_eq!(json["routing_confidence"], "ambiguous");
+    let primary = json["anchor"].as_str().unwrap();
+    let alternate = json["supporting_anchors"][0].as_str().unwrap();
+    let human = ask(&[question, "--human"]);
+    let (notice, _) = human.split_once("\n\n").unwrap();
+    assert!(notice.starts_with("Ambiguous target."), "{human}");
+    assert!(
+        notice.contains(primary) && notice.contains(alternate),
+        "{human}"
+    );
+
+    let pinned = ask(&[question, "--from", primary, "--human"]);
+    assert!(!pinned.contains("Ambiguous target."), "{pinned}");
+}
+
+#[test]
 fn class_members_remain_reachable_without_becoming_aggregate_callers() {
     for (filename, source) in [
         (
