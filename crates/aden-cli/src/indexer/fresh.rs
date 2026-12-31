@@ -266,6 +266,7 @@ enum FingerprintedBody {
 
 struct FingerprintedEntry<'a> {
     c_config: Option<String>,
+    ts_config: Option<&'a str>,
     relative: &'a str,
     body: FingerprintedBody,
 }
@@ -278,14 +279,19 @@ pub(crate) fn source_fingerprint(root: &Path) -> std::io::Result<String> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
     let sources = discover_source_files_with_relative(root)
         .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?;
-    fingerprint_sources(sources, |_, _, _| {}, &mut trace)
+    fingerprint_sources(root, sources, |_, _, _| {}, &mut trace)
 }
 
 fn fingerprint_sources(
+    root: &Path,
     mut sources: Vec<(PathBuf, String)>,
     visit: impl Fn(&Path, &str, Option<&[u8]>) + Sync,
     trace: &mut crate::read_trace::Span,
 ) -> std::io::Result<String> {
+    let ts_configs = super::link::TsConfigFingerprints::load(
+        root,
+        sources.iter().map(|(path, _)| path.as_path()),
+    )?;
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hash = StableFnv::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -332,6 +338,7 @@ fn fingerprint_sources(
                     };
                     Ok(FingerprintedEntry {
                         c_config,
+                        ts_config: ts_configs.for_source(source),
                         relative: relative.as_str(),
                         body,
                     })
@@ -340,7 +347,7 @@ fn fingerprint_sources(
             .collect::<std::io::Result<Vec<_>>>()?;
 
         for (entry, slot_buf) in batch.into_iter().zip(pool[..chunk.len()].iter_mut()) {
-            if let Some(config) = entry.c_config {
+            if let Some(config) = entry.c_config.as_deref().or(entry.ts_config) {
                 hash.write_len(config.len() as u64);
                 hash.write(config.as_bytes());
             }
@@ -685,7 +692,8 @@ pub(crate) fn scan_lagging_sources(
 ) -> Option<(String, Vec<PathBuf>)> {
     let mut trace = crate::read_trace::span(crate::read_trace::Stage::Fingerprint);
     let (sources, grep_only) = crate::util::discover_grep_fingerprint_sources(path).ok()?;
-    let fingerprint = fingerprint_sources(sources, visit, &mut trace).ok()?;
+    let paths = FreshnessPaths::new(path);
+    let fingerprint = fingerprint_sources(&paths.root, sources, visit, &mut trace).ok()?;
     Some((fingerprint, grep_only))
 }
 

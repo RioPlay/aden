@@ -518,26 +518,62 @@ fn load_tsconfig_paths(
     depth: usize,
     seen: &mut Vec<PathBuf>,
 ) -> Option<TsConfigPaths> {
-    if depth > MAX_TSCONFIG_EXTENDS_DEPTH {
-        return None;
-    }
     let canonical_root = std::fs::canonicalize(project_root).ok()?;
-    let canonical_cfg = std::fs::canonicalize(config_path).ok()?;
-    if !canonical_cfg.starts_with(&canonical_root) || seen.contains(&canonical_cfg) {
-        return None;
+    load_tsconfig_paths_checked(config_path, &canonical_root, depth, seen)
+        .ok()
+        .flatten()
+}
+
+fn load_tsconfig_paths_checked(
+    config_path: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    seen: &mut Vec<PathBuf>,
+) -> std::io::Result<Option<TsConfigPaths>> {
+    if depth > MAX_TSCONFIG_EXTENDS_DEPTH {
+        return Ok(None);
     }
-    let meta = std::fs::metadata(&canonical_cfg).ok()?;
+    let canonical_cfg = match std::fs::canonicalize(config_path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !canonical_cfg.starts_with(canonical_root) || seen.contains(&canonical_cfg) {
+        return Ok(None);
+    }
+    let meta = match std::fs::metadata(&canonical_cfg) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if meta.len() as usize > MAX_TSCONFIG_BYTES {
-        return None;
+        return Ok(None);
     }
     seen.push(canonical_cfg.clone());
 
-    let raw = std::fs::read_to_string(&canonical_cfg).ok()?;
+    let raw = match std::fs::read_to_string(&canonical_cfg) {
+        Ok(raw) => raw,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let cleaned = strip_jsonc(raw.trim_start_matches('\u{feff}'));
-    let parsed: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return Ok(None);
+    };
 
-    let cfg_dir_abs = canonical_cfg.parent()?;
-    let cfg_dir_rel = project_relative_dir(cfg_dir_abs, &canonical_root)?;
+    let Some(cfg_dir_abs) = canonical_cfg.parent() else {
+        return Ok(None);
+    };
+    let Some(cfg_dir_rel) = project_relative_dir(cfg_dir_abs, canonical_root) else {
+        return Ok(None);
+    };
 
     let mut parent_cfg = None;
     if let Some(extends) = parsed.get("extends").and_then(|v| v.as_str())
@@ -551,7 +587,8 @@ fn load_tsconfig_paths(
             with_json.is_file().then_some(with_json)
         };
         if let Some(parent_path) = candidate {
-            parent_cfg = load_tsconfig_paths(&parent_path, project_root, depth + 1, seen);
+            parent_cfg =
+                load_tsconfig_paths_checked(&parent_path, canonical_root, depth + 1, seen)?;
         }
     }
 
@@ -612,16 +649,41 @@ fn load_tsconfig_paths(
     };
 
     if paths.is_empty() && explicit_base_url.is_none() {
-        return None;
+        return Ok(None);
     }
-    Some(TsConfigPaths {
+    Ok(Some(TsConfigPaths {
         paths_base_dir,
         explicit_base_url,
         paths,
-    })
+    }))
 }
 
 impl TsConfigPaths {
+    fn fingerprint(&self) -> String {
+        use std::fmt::Write;
+        let mut buf = String::new();
+        let _ = write!(
+            buf,
+            "b:{}:{}",
+            self.paths_base_dir.len(),
+            self.paths_base_dir
+        );
+        match &self.explicit_base_url {
+            Some(base) => {
+                let _ = write!(buf, "|u:1:{}:{}", base.len(), base);
+            }
+            None => buf.push_str("|u:0"),
+        }
+        let _ = write!(buf, "|p:{}", self.paths.len());
+        for (pattern, targets) in &self.paths {
+            let _ = write!(buf, "|k:{}:{}:{}", pattern.len(), pattern, targets.len());
+            for target in targets {
+                let _ = write!(buf, "|t:{}:{}", target.len(), target);
+            }
+        }
+        aden_core::hash_source(&buf)
+    }
+
     fn map_specifier(&self, specifier: &str) -> Vec<(String, String)> {
         let mut mapped = Vec::new();
         // Match first (most specific) rule in `paths`.
@@ -657,6 +719,102 @@ impl TsConfigPaths {
             mapped.push((base_url.clone(), specifier.to_string()));
         }
         mapped
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TsConfigFingerprints {
+    by_parent: HashMap<PathBuf, String>,
+}
+
+fn is_ts_js_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ts_file_stem(name).is_some())
+}
+
+impl TsConfigFingerprints {
+    /// Resolve effective tsconfig/jsconfig path-alias fingerprints per TS/JS
+    /// source directory under `project_root`. Directories with no applicable
+    /// `paths` / `baseUrl` config are omitted so non-TS and unconfigured repos
+    /// pay zero invalidation overhead.
+    pub(super) fn load<'a>(
+        project_root: &Path,
+        sources: impl IntoIterator<Item = &'a Path>,
+    ) -> std::io::Result<Self> {
+        let mut parents: Vec<&Path> = Vec::new();
+        let mut seen_parents: HashSet<&Path> = HashSet::new();
+        for source in sources {
+            if is_ts_js_path(source)
+                && let Some(parent) = source.parent()
+                && seen_parents.insert(parent)
+            {
+                parents.push(parent);
+            }
+        }
+        if parents.is_empty() {
+            return Ok(Self::default());
+        }
+        let canonical_root = match std::fs::canonicalize(project_root) {
+            Ok(root) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut parsed_configs: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut by_parent: HashMap<PathBuf, String> = HashMap::new();
+        for parent in parents {
+            let lookup_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let canonical_parent = match std::fs::canonicalize(lookup_dir) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !canonical_parent.starts_with(&canonical_root) {
+                continue;
+            }
+            let mut cur = canonical_parent.as_path();
+            loop {
+                let candidate = ["tsconfig.json", "jsconfig.json"]
+                    .into_iter()
+                    .map(|name| cur.join(name))
+                    .find(|p| p.is_file());
+                if let Some(cfg_path) = candidate {
+                    let fp = if let Some(cached) = parsed_configs.get(&cfg_path) {
+                        cached.clone()
+                    } else {
+                        let mut seen = Vec::new();
+                        let loaded =
+                            load_tsconfig_paths_checked(&cfg_path, &canonical_root, 0, &mut seen)?
+                                .map(|cfg| cfg.fingerprint());
+                        parsed_configs.insert(cfg_path, loaded.clone());
+                        loaded
+                    };
+                    if let Some(fp) = fp {
+                        by_parent.insert(parent.to_path_buf(), fp);
+                    }
+                    break;
+                }
+                if cur == canonical_root {
+                    break;
+                }
+                let Some(next) = cur.parent() else {
+                    break;
+                };
+                cur = next;
+            }
+        }
+        Ok(Self { by_parent })
+    }
+
+    pub(super) fn for_source(&self, source: &Path) -> Option<&str> {
+        if !is_ts_js_path(source) {
+            return None;
+        }
+        self.by_parent.get(source.parent()?).map(String::as_str)
     }
 }
 

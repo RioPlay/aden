@@ -559,3 +559,157 @@ fn typescript_tsconfig_paths_and_barrel_reexports_link_unambiguous_callers_only(
         );
     }
 }
+
+fn query_backlinks_normal(project: &Path, data: &Path, symbol: &str) -> serde_json::Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args([
+            "query",
+            "--backlinks",
+            symbol,
+            "--edge-type",
+            "Calls",
+            "--depth",
+            "1",
+            "--format",
+            "json",
+        ])
+        .current_dir(project)
+        .env("ADEN_DATA_DIR", data)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "normal aden query failed for {symbol}:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn extract_callers(json: &serde_json::Value) -> BTreeSet<String> {
+    json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["depth"].as_u64() == Some(1))
+        .filter_map(|item| item["anchor"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn typescript_tsconfig_only_edit_refreshes_callers_and_stays_stable_when_unchanged() {
+    let tsconfig_v1 = r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@lib/*": ["src/v1/*"]
+    }
+  }
+}
+"#;
+    let tsconfig_v2 = r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@lib/*": ["src/v2/*"]
+    }
+  }
+}
+"#;
+    let (project, data) = scaffold_files(
+        "ts-tsconfig-refresh",
+        &[
+            ("package.json", "{\"name\":\"ts-tsconfig-refresh\"}\n"),
+            ("tsconfig.json", tsconfig_v1),
+            (
+                "src/v1/helper.ts",
+                "export function compute(): number { return 1; }\n",
+            ),
+            (
+                "src/v2/helper.ts",
+                "export function compute(): number { return 2; }\n",
+            ),
+            (
+                "src/app.ts",
+                "import { compute } from '@lib/helper';\nexport function runApp(): number { return compute(); }\n",
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+
+    let v1_anchor = "aden://module/project/src/v1/helper.ts#compute";
+    let v2_anchor = "aden://module/project/src/v2/helper.ts#compute";
+    let app_anchor = "aden://module/project/src/app.ts#runApp";
+
+    // 1. Old alias resolves before edit.
+    let before_v1 = query_backlinks_normal(&project, &data, v1_anchor);
+    assert_eq!(before_v1["freshness"], "current");
+    assert_eq!(before_v1["context_receipt"]["refresh_cause"], "none");
+    assert_eq!(
+        extract_callers(&before_v1),
+        BTreeSet::from([app_anchor.to_string()])
+    );
+    let before_v2 = query_backlinks_normal(&project, &data, v2_anchor);
+    assert!(extract_callers(&before_v2).is_empty());
+    let rev_before = before_v1["context_receipt"]["graph_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Config-only edit (no TS source touched, no manual `aden gen`):
+    //    normal CLI lookup detects staleness, refreshes, links v2, and clears v1.
+    std::fs::write(project.join("tsconfig.json"), tsconfig_v2).unwrap();
+
+    let after_v2 = query_backlinks_normal(&project, &data, v2_anchor);
+    assert_eq!(after_v2["freshness"], "current");
+    assert_eq!(after_v2["index_stale"], false);
+    assert_eq!(
+        after_v2["context_receipt"]["refresh_cause"],
+        "source_changed"
+    );
+    assert_eq!(
+        extract_callers(&after_v2),
+        BTreeSet::from([app_anchor.to_string()]),
+        "config-only edit must link new alias target"
+    );
+    let rev_after = after_v2["context_receipt"]["graph_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(rev_before, rev_after);
+
+    let after_v1 = query_backlinks_normal(&project, &data, v1_anchor);
+    assert_eq!(after_v1["freshness"], "current");
+    assert_eq!(after_v1["context_receipt"]["refresh_cause"], "none");
+    assert!(
+        extract_callers(&after_v1).is_empty(),
+        "old alias target must not retain stale caller edge"
+    );
+
+    // 3. Unchanged config stays stable: subsequent lookup does not refresh,
+    //    and explicit `aden gen` skips all unchanged files.
+    let stable_v2 = query_backlinks_normal(&project, &data, v2_anchor);
+    assert_eq!(stable_v2["freshness"], "current");
+    assert_eq!(stable_v2["context_receipt"]["refresh_cause"], "none");
+    assert_eq!(
+        stable_v2["context_receipt"]["graph_revision"].as_str(),
+        Some(rev_after.as_str())
+    );
+
+    let noop_gen = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args(["gen", "."])
+        .current_dir(&project)
+        .env("ADEN_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(noop_gen.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&noop_gen.stdout),
+        String::from_utf8_lossy(&noop_gen.stderr)
+    );
+    assert!(
+        combined.contains("Stored 0 contracts."),
+        "unchanged config must not force re-index; output:\n{combined}"
+    );
+}

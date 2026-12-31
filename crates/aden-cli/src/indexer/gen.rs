@@ -796,6 +796,10 @@ fn cmd_gen_inner(
                 aden_parse::macro_declarations::config_fingerprint(p).map(|hash| (p.clone(), hash))
             })
             .collect::<aden_core::Result<_>>()?;
+        let ts_configs = super::link::TsConfigFingerprints::load(
+            &root,
+            sources.iter().map(|path| path.as_path()),
+        )?;
 
         sources.sort();
         // Retain compact link records across batches, but drain full documents
@@ -967,7 +971,11 @@ fn cmd_gen_inner(
                         }
                     };
 
-                    let source_digest = if let Some(config) = macro_config_fingerprints.get(src_path) {
+                    let config_fingerprint = macro_config_fingerprints
+                        .get(src_path)
+                        .map(String::as_str)
+                        .or_else(|| ts_configs.for_source(src_path));
+                    let source_digest = if let Some(config) = config_fingerprint {
                         aden_core::hash_source(&format!("{}:{config}", aden_core::hash_source(&source)))
                     } else {
                         aden_core::stable_hash(source.as_bytes())
