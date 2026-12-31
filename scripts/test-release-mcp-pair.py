@@ -3,6 +3,7 @@
 """Smoke the installed Aden pair without Cargo, the build tree, or MCP setup."""
 
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -107,15 +108,46 @@ def read_over_mcp(command, project, data, version):
             reader.join(timeout=5)
 
 
+# Check both files before starting either process. Two builds can share a version.
+def pair_digests(directory, names):
+    result = {}
+    for name in names:
+        path = directory / name
+        if not path.is_file():
+            raise SystemExit(f"Missing executable in {directory.name}: {name}")
+        digest = sha256()
+        with path.open("rb") as binary:
+            for block in iter(lambda: binary.read(1024 * 1024), b""):
+                digest.update(block)
+        result[name] = digest.digest()
+    return result
+
+
+def check_pair(directory, expected):
+    actual = pair_digests(directory, expected)
+    for name in expected:
+        if actual[name] != expected[name]:
+            raise SystemExit(f"Installed {name} differs from the reference build")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("install_dir", type=Path)
     parser.add_argument("version")
+    parser.add_argument("--reference-dir", type=Path,
+                        help="compare both installed files with a trusted build of the same target")
     args = parser.parse_args()
     suffix = ".exe" if os.name == "nt" else ""
     installed = args.install_dir.resolve()
     cli = installed / f"aden{suffix}"
     bridge = installed / f"aden-mcp{suffix}"
+    reference = None
+    if args.reference_dir is not None:
+        source = args.reference_dir.resolve()
+        if source == installed:
+            parser.error("reference and installation must be separate directories")
+        reference = pair_digests(source, (cli.name, bridge.name))
+        check_pair(installed, reference)
     for executable in (cli, bridge):
         output = subprocess.check_output([executable, "--version"], text=True, timeout=20)
         expected = f"{executable.stem} {args.version}"
@@ -141,6 +173,9 @@ def main():
                 or not source.get("source_hash")
             ):
                 raise SystemExit(f"{label} MCP did not return the requested source evidence: {source}")
+    if reference is not None:
+        check_pair(installed, reference)
+        print("Both installed files match the reference build")
     print(f"Installed Aden {args.version} CLI and both MCP entry points passed the source smoke")
 
 

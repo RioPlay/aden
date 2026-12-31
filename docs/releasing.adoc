@@ -87,6 +87,12 @@ toolchain. The release workflow additionally executes each bundle on a native,
 post-transfer runner and requires installed Rust and Go parses to succeed.
 Run `python3 scripts/test-release-mcp-pair.py <install-dir> <version>` to verify
 the installed pair's versions and MCP source reads locally (`python` on Windows).
+When rebuilding the same version, add `--reference-dir <trusted-build-dir>`
+to compare the installed CLI and standalone server with the intended binaries
+for that platform. The check compares both files before launching either one
+and again after the source reads. Use a separate, trusted directory containing
+the exact files intended for installation. Already running servers may still
+use a previous build.
 
 For an optional read-only cross-project check, `scripts/test-upstream-gauntlet.py`
 uses Python, Go, Rust, and TypeScript repositories under `~/Projects/upstream`.
