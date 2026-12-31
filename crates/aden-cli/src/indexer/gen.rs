@@ -12,7 +12,9 @@ mod bounded;
 #[path = "bounded_diagnostic.rs"]
 mod bounded_diagnostic;
 
-use crate::indexer::link::{EdgeRecords, is_c_path, link_include_edges, link_store_edges};
+use crate::indexer::link::{
+    EdgeRecords, is_c_path, link_include_edges, link_store_edges_with_root,
+};
 use crate::indexer::merge::{slim_doc_for_store, write_merge_proposals};
 use crate::types::{FileDispositionEntry, GenCacheEntry};
 use crate::util::{
@@ -1678,7 +1680,7 @@ fn cmd_gen_inner(
             trace.count("cochange_pairs", cochange.len());
             super::generation_job::checkpoint("linking", None, None)?;
             trace.stage("linking");
-            let callee_stats = match link_store_edges(
+            let callee_stats = match link_store_edges_with_root(
                 &storage,
                 EdgeRecords {
                     calls: &link_records,
@@ -1694,6 +1696,7 @@ fn cmd_gen_inner(
                     cochange: &cochange,
                     test_anchors: &test_anchors,
                 },
+                Some(&root),
             ) {
                 Ok(stats) => stats,
                 Err(e) => {

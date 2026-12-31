@@ -823,6 +823,38 @@ export function viaLocalConst() {
 }
 
 #[test]
+fn ts_barrel_reexports_emit_module_attribute_and_skip_type_only_exports() {
+    let src = r#"
+export { runTask, helper as runHelper, type TypeOnly } from './worker';
+export * from './wild';
+export * as ns from './ns';
+export type { Ignored } from './types';
+export type * from './more-types';
+"#;
+    let docs = crate::typescript_resolver::TypeScriptResolver::new()
+        .extract_documents(src, Path::new("src/index.ts"))
+        .unwrap();
+    let module_doc = docs
+        .iter()
+        .find(|d| d.node_type == aden_core::NodeType::Module)
+        .expect("pure barrel file should emit a Module document");
+    let raw = module_doc
+        .attributes
+        .get(crate::typescript_resolver::TS_REEXPORTS_ATTR)
+        .expect("Module document should carry ts_reexports");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "*\t./wild\t*",
+            "ns\t./ns\t*",
+            "runHelper\t./worker\thelper",
+            "runTask\t./worker\trunTask",
+        ]
+    );
+}
+
+#[test]
 fn python_self_method_call_emits_self_prefix() {
     // `self.prepare()` must emit `self.prepare` so the linker re-qualifies it to
     // `Command.prepare` (the zero-FP self path). End-to-end this is what gives
