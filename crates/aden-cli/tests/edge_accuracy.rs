@@ -414,3 +414,148 @@ pub fn call_ambiguous() {
         "ambiguous bare SharedAlias must NOT guess crate-b; got {other_callers:?}"
     );
 }
+
+#[test]
+fn typescript_tsconfig_paths_and_barrel_reexports_link_unambiguous_callers_only() {
+    let tsconfig_base = r#"{
+  // Base config with JSONC comment and trailing comma
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "~/*": ["./src/*"],
+    },
+  },
+}
+"#;
+    let tsconfig = r#"{
+  /* Child config inheriting paths from base */
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "strict": true,
+  },
+}
+"#;
+    let (project, data) = scaffold_files(
+        "ts-tsconfig-barrel",
+        &[
+            ("package.json", "{\"name\":\"ts-tsconfig-barrel\"}\n"),
+            ("tsconfig.base.json", tsconfig_base),
+            ("tsconfig.json", tsconfig),
+            (
+                "src/worker.ts",
+                "export function runTask(): number { return 42; }\n",
+            ),
+            (
+                "src/wild.ts",
+                "export function wildTask(): number { return 7; }\n",
+            ),
+            (
+                "src/ns.ts",
+                "export function nsTask(): number { return 9; }\n",
+            ),
+            (
+                "src/dup_a.ts",
+                "export function collide(): number { return 1; }\n",
+            ),
+            (
+                "src/dup_b.ts",
+                "export function collide(): number { return 2; }\n",
+            ),
+            ("src/cycle_a.ts", "export * from './cycle_b';\n"),
+            ("src/cycle_b.ts", "export * from './cycle_a';\n"),
+            (
+                "src/local_wins_decoy.ts",
+                "export function shadowedByBarrel(): number { return 0; }\n",
+            ),
+            (
+                "decoy/worker.ts",
+                "export function runTask(): number { return -1; }\n",
+            ),
+            (
+                "src/reexport.ts",
+                "export { runTask as aliasedRun } from './worker';\n",
+            ),
+            (
+                "src/index.ts",
+                concat!(
+                    "export { runTask } from './worker';\n",
+                    "export { aliasedRun } from './reexport';\n",
+                    "export * from './wild';\n",
+                    "export * as ns from './ns';\n",
+                    "export * from './dup_a';\n",
+                    "export * from './dup_b';\n",
+                    "export * from './cycle_a';\n",
+                    "export * from './local_wins_decoy';\n",
+                    "export type { runTask as typeOnlyTask } from '../decoy/worker';\n",
+                    "export function shadowedByBarrel(): number { return 100; }\n",
+                ),
+            ),
+            (
+                "src/app.ts",
+                concat!(
+                    "import { runTask, aliasedRun, wildTask, ns, collide, shadowedByBarrel } from '@/index';\n",
+                    "import { runTask as tildeRun } from '~/worker';\n",
+                    "import { missingCycle } from '@/cycle_a';\n",
+                    "\n",
+                    "export function callViaBarrel(): number { return runTask(); }\n",
+                    "export function callViaAliasedBarrel(): number { return aliasedRun(); }\n",
+                    "export function callViaTildeAlias(): number { return tildeRun(); }\n",
+                    "export function callViaWildcardBarrel(): number { return wildTask(); }\n",
+                    "export function callViaNamespaceBarrel(): number { return ns.nsTask(); }\n",
+                    "export function callViaAmbiguousWildcard(): number { return collide(); }\n",
+                    "export function callViaCyclicWildcard(): number { return missingCycle(); }\n",
+                    "export function callLocalWinsBarrel(): number { return shadowedByBarrel(); }\n",
+                ),
+            ),
+        ],
+    );
+    run_gen(&project, &data);
+
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/worker.ts#runTask"
+        ),
+        BTreeSet::from([
+            "aden://module/project/src/app.ts#callViaAliasedBarrel".to_string(),
+            "aden://module/project/src/app.ts#callViaBarrel".to_string(),
+            "aden://module/project/src/app.ts#callViaTildeAlias".to_string(),
+        ]),
+        "src/worker.ts#runTask callers mismatch"
+    );
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/wild.ts#wildTask"
+        ),
+        BTreeSet::from(["aden://module/project/src/app.ts#callViaWildcardBarrel".to_string()]),
+    );
+    assert_eq!(
+        direct_call_backlinks(&project, &data, "aden://module/project/src/ns.ts#nsTask"),
+        BTreeSet::from(["aden://module/project/src/app.ts#callViaNamespaceBarrel".to_string()]),
+    );
+    assert_eq!(
+        direct_call_backlinks(
+            &project,
+            &data,
+            "aden://module/project/src/index.ts#shadowedByBarrel"
+        ),
+        BTreeSet::from(["aden://module/project/src/app.ts#callLocalWinsBarrel".to_string()]),
+    );
+    // Negative controls: decoys and ambiguous wildcard collisions must NOT link.
+    for decoy in [
+        "aden://module/project/decoy/worker.ts#runTask",
+        "aden://module/project/src/dup_a.ts#collide",
+        "aden://module/project/src/dup_b.ts#collide",
+        "aden://module/project/src/local_wins_decoy.ts#shadowedByBarrel",
+    ] {
+        let callers = direct_call_backlinks(&project, &data, decoy);
+        assert!(
+            callers.is_empty(),
+            "expected no callers for {decoy}; got {callers:?}"
+        );
+    }
+}

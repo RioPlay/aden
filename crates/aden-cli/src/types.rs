@@ -69,7 +69,8 @@ use std::path::PathBuf;
 /// 26: Reparse JavaScript and TypeScript calls shadowed by parameter bindings.
 /// 27: Reparse Python, Go, JavaScript and TypeScript calls shadowed by local
 ///     values, lambda parameters or an enclosing function.
-pub const GEN_LOGIC_VERSION: u32 = 27;
+/// 28: Reparse TypeScript/JavaScript barrel re-exports and tsconfig path aliases.
+pub const GEN_LOGIC_VERSION: u32 = 28;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]
