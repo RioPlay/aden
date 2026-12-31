@@ -823,13 +823,14 @@ def main() -> None:
     repository_states = {str(repo): repository_identity(repo) for repo in {repo for _, repo, _ in prepared}}
     records = []
     abort_remaining = False
-    for task, repo, revision in prepared:
+    for task_number, (task, repo, revision) in enumerate(prepared, start=1):
         if abort_remaining:
             break
         for run in range(1, args.runs + 1):
             if abort_remaining:
                 break
-            for condition in conditions:
+            ordered_conditions = conditions[::-1] if (task_number + run) % 2 else conditions
+            for condition in ordered_conditions:
                 print(f"[agent-bench] {task['id']} {condition} run {run}", file=sys.stderr)
                 state_before = repository_identity(repo)
                 try:

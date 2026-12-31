@@ -68,6 +68,10 @@ python3 scripts/agent_bench.py --protocol agent-usage-v1 --runs 1 --json usage-v
 
 Use `--runs 3` for comparison-quality results.
 
+In paired runs, baseline starts the first task's first trial. The starting arm
+alternates across repetitions of a task and across tasks in selected corpus
+order. JSON records are listed in execution order.
+
 JSON report schema 2 records protocol, exact per-run prompts and SHA-256 hashes,
 answer schema/version/hash, requested model/settings, harness and corpus hashes,
 source revisions, tracked dirty patches, untracked-file hashes, and resolved

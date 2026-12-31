@@ -185,19 +185,24 @@ class AgentBenchTests(unittest.TestCase):
             source.write_text("after\n", encoding="utf-8")
             (repo / "untracked.txt").write_text("new input", encoding="utf-8")
             tasks_path = root / "tasks.json"
+            task = {"id": "fixture", "repository": "fixture", "category": "lookup",
+                    "question": "What changed?", "required_facts": [{"id": "fact", "any_of": ["after"]}]}
             tasks_path.write_text(json.dumps({
                 "schema_version": 1,
                 "repositories": {"fixture": {"default_path": str(repo)}},
-                "tasks": [{"id": "fixture", "repository": "fixture", "category": "lookup",
-                           "question": "What changed?", "required_facts": [{"id": "fact", "any_of": ["after"]}]}],
+                "tasks": [task, {**task, "id": "other"}],
             }), encoding="utf-8")
-            (root / "fixture.aden.1.json").write_text(json.dumps({"answer": "after", "evidence": []}), encoding="utf-8")
-            # The second run has no fixture answer, exercising the runner's failure path.
+            answer = json.dumps({"answer": "after", "evidence": []})
+            for task_id in ("fixture", "other"):
+                for run in (1, 2):
+                    (root / f"{task_id}.baseline.{run}.json").write_text(answer, encoding="utf-8")
+                (root / f"{task_id}.aden.1.json").write_text(answer, encoding="utf-8")
+            # The second Aden run for each task has no fixture answer.
             report_path = root / "report.json"
             markdown_path = root / "report.md"
             subprocess.run([
                 sys.executable, str(ROOT / "scripts/agent_bench.py"), "--tasks", str(tasks_path),
-                "--engine", "fixture", "--fixture-dir", str(root), "--condition", "aden",
+                "--engine", "fixture", "--fixture-dir", str(root),
                 "--protocol", bench.NEUTRAL_PROTOCOL, "--json", str(report_path), "--model", "fixture-model",
                 "--runs", "2", "--md", str(markdown_path),
             ], capture_output=True, encoding="utf-8", check=True, timeout=30)
@@ -208,17 +213,24 @@ class AgentBenchTests(unittest.TestCase):
             self.assertIsNone(report["model_settings"]["effective_settings"])
             self.assertEqual(report["answer_schema"]["definition"], bench.ANSWER_SCHEMA)
             self.assertIn("aden", report["binaries"])
-            record = report["records"][0]
+            records = report["records"]
+            record = records[1]
             self.assertFalse(report["aborted"])
-            self.assertEqual(len(report["records"]), 2)
-            self.assertIn("error", report["records"][1])
+            self.assertEqual([(row["task_id"], row["run"], row["condition"]) for row in records], [
+                ("fixture", 1, "baseline"), ("fixture", 1, "aden"),
+                ("fixture", 2, "aden"), ("fixture", 2, "baseline"),
+                ("other", 1, "aden"), ("other", 1, "baseline"),
+                ("other", 2, "baseline"), ("other", 2, "aden"),
+            ])
+            self.assertIn("error", records[2])
+            self.assertIn("error", records[7])
             summary = report["summary"]["aden"]
-            self.assertEqual(summary["attempted_runs"], 2)
-            self.assertEqual(summary["runs"], 1)
-            self.assertEqual(summary["errors"], 1)
+            self.assertEqual(summary["attempted_runs"], 4)
+            self.assertEqual(summary["runs"], 2)
+            self.assertEqual(summary["errors"], 2)
             self.assertEqual(summary["grounded_completion"], 1)
             self.assertEqual(summary["grounded_completion_all_attempts"], 0.5)
-            self.assertIn("| aden | 2 | 1 | 50.0% |", markdown_path.read_text(encoding="utf-8"))
+            self.assertIn("| aden | 4 | 2 | 50.0% |", markdown_path.read_text(encoding="utf-8"))
             self.assertTrue(record["repository_guard"]["unchanged"])
             self.assertEqual(record["prompt"]["sha256"], bench.sha256_bytes(record["prompt"]["text"].encode()))
             state = report["repositories"][record["repository_identity"]]
