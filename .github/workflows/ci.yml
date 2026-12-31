@@ -5,17 +5,93 @@ on:
     branches: [main, codex/release-readiness]
   pull_request:
     branches: [main]
+  # Nightly: run the full required build and the cross-platform matrix even when
+  # no push or PR triggered them, so platform regressions surface within a day
+  # without gating every pull request.
+  schedule:
+    - cron: "17 6 * * *" # 06:17 UTC daily
 
 permissions:
   contents: read
 
 concurrency:
   group: lean-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded runs on pull requests; never cancel a push or nightly run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect code changes
+    # Only platform-contracts consumes this, and that job never runs on pull
+    # requests, so skip the detection on PRs instead of burning a runner on it.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed paths
+        id: filter
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Nightly and manual runs always validate everything; only push/PR
+          # events use the filter. A change counts as "code" when it touches
+          # anything a docs-only change cannot: Rust sources, manifests, cargo
+          # build config, benches, the VS Code extension, or the workflow itself.
+          # Everything else (docs, AsciiDoc, markdown, Python/JS roadmap tooling)
+          # is not code and skips the heavy jobs. Fail-safe: if detection itself
+          # errors, validate everything rather than silently skipping it.
+          code_re='^(crates/|src/|benches/|\.cargo/|Cargo\.toml|Cargo\.lock|rust-toolchain|editors/|\.github/)'
+          rust=true
+          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "pull_request" ]]; then
+            changed=""
+            diff_ok=false
+            if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+              base="origin/${{ github.base_ref }}"
+              git fetch --no-tags --depth=1 origin \
+                "${{ github.base_ref }}:refs/remotes/${base}" >/dev/null 2>&1 || true
+              if changed="$(git diff --name-only "${base}...HEAD" 2>/dev/null)"; then
+                diff_ok=true
+              fi
+            else
+              before="${{ github.event.before }}"
+              after="${{ github.event.after }}"
+              if [[ "$before" =~ ^0*$ ]]; then
+                # New branch or force-push: no reliable baseline; validate fully.
+                if changed="$(git ls-files 2>/dev/null)"; then
+                  diff_ok=true
+                fi
+              elif changed="$(git diff --name-only "$before" "$after" 2>/dev/null)"; then
+                diff_ok=true
+              fi
+            fi
+            if [[ "$diff_ok" == true ]]; then
+              if [[ -z "$changed" ]]; then
+                rust=false
+              elif grep -qE "$code_re" <<< "$changed"; then
+                rust=true
+              else
+                rust=false
+              fi
+            fi
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
   platform-contracts:
     name: MCP/path contracts (${{ matrix.os }})
+    needs: changes
+    # Cross-platform matrix is a safety net, not a PR gate. Run it nightly and on
+    # pushes that land code on main; skip pull requests and docs-only changes.
+    if: >-
+      needs.changes.outputs.rust == 'true' &&
+      (github.event_name == 'schedule' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -90,6 +166,9 @@ jobs:
 
   build:
     name: Build shipped binaries
+    # This job is the required status check on main. It always runs so the check
+    # is always reported; docs-only changes skip the heavy steps below but the
+    # job still succeeds, keeping the merge gate intact without burning minutes.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -98,10 +177,56 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Detect whether shipped code changed
+        id: code
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Same contract as the `changes` job, computed locally so this required
+          # job never depends on another job's result. Nightly and manual runs
+          # validate everything. Fail-safe: if detection errors, validate
+          # everything so the required check can never be blocked by a false skip.
+          code_re='^(crates/|src/|benches/|\.cargo/|Cargo\.toml|Cargo\.lock|rust-toolchain|editors/|\.github/)'
+          rust=true
+          if [[ "${{ github.event_name }}" == "push" || "${{ github.event_name }}" == "pull_request" ]]; then
+            changed=""
+            diff_ok=false
+            if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+              base="origin/${{ github.base_ref }}"
+              git fetch --no-tags --depth=1 origin \
+                "${{ github.base_ref }}:refs/remotes/${base}" >/dev/null 2>&1 || true
+              if changed="$(git diff --name-only "${base}...HEAD" 2>/dev/null)"; then
+                diff_ok=true
+              fi
+            else
+              before="${{ github.event.before }}"
+              after="${{ github.event.after }}"
+              if [[ "$before" =~ ^0*$ ]]; then
+                if changed="$(git ls-files 2>/dev/null)"; then
+                  diff_ok=true
+                fi
+              elif changed="$(git diff --name-only "$before" "$after" 2>/dev/null)"; then
+                diff_ok=true
+              fi
+            fi
+            if [[ "$diff_ok" == true ]]; then
+              if [[ -z "$changed" ]]; then
+                rust=false
+              elif grep -qE "$code_re" <<< "$changed"; then
+                rust=true
+              else
+                rust=false
+              fi
+            fi
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
       - name: Setup Rust 1.90
+        if: steps.code.outputs.rust == 'true'
         uses: dtolnay/rust-toolchain@0176485ebe2f605bde554dd99f804beeaf7db3e2 # 1.90.0
 
       - name: Cache Cargo
+        if: steps.code.outputs.rust == 'true'
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
 
       - name: Maintainer identity hygiene
@@ -111,6 +236,7 @@ jobs:
         run: bash scripts/check-identity-hygiene.sh --all
 
       - name: Verify parser build & vendored asset contracts
+        if: steps.code.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -123,13 +249,17 @@ jobs:
           bash scripts/test-release-bundle.sh
 
       - name: Build shipped binaries
+        if: steps.code.outputs.rust == 'true'
         run: cargo build --locked --release -p aden-cli -p aden-mcp
 
       # Keep the complete workspace regression suite in the required status check.
+      # It runs whenever shipped code changed; docs-only changes skip it.
       - name: Run workspace regression tests
+        if: steps.code.outputs.rust == 'true'
         run: cargo test --locked --workspace --no-fail-fast
 
       - name: Smoke release binary contracts
+        if: steps.code.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
