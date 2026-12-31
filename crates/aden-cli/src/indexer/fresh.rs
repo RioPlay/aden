@@ -267,6 +267,7 @@ enum FingerprintedBody {
 struct FingerprintedEntry<'a> {
     c_config: Option<&'a str>,
     python_config: Option<&'a str>,
+    ts_config: Option<&'a str>,
     source: &'a Path,
     relative: &'a str,
     body: FingerprintedBody,
@@ -328,6 +329,7 @@ pub(super) fn source_fingerprint_with_python(
             .map_err(|e| std::io::Error::other(format!("source discovery failed: {e}")))?
     };
     fingerprint_sources(
+        root,
         sources,
         |_, _, _| {},
         |_, _, _| {},
@@ -341,6 +343,7 @@ fn read_fingerprint_chunk<'a>(
     pool: &mut [Vec<u8>],
     c_configs: &'a std::collections::HashMap<&'a Path, String>,
     python_imports: &'a super::python_imports::PythonImportConfigs,
+    ts_configs: &'a super::link::TsConfigFingerprints,
     visit_inline: &(impl Fn(&Path, &str, &[u8]) + Sync),
 ) -> std::io::Result<Vec<FingerprintedEntry<'a>>> {
     chunk
@@ -382,6 +385,7 @@ fn read_fingerprint_chunk<'a>(
                     python_config: python_imports
                         .for_source(source)
                         .map(|(_, config)| config.fingerprint.as_str()),
+                    ts_config: ts_configs.for_source(source),
                     source: source.as_path(),
                     relative: relative.as_str(),
                     body,
@@ -392,6 +396,7 @@ fn read_fingerprint_chunk<'a>(
 }
 
 fn fingerprint_sources(
+    root: &Path,
     mut sources: Vec<(PathBuf, String)>,
     visit_inline: impl Fn(&Path, &str, &[u8]) + Sync,
     mut visit_stream: impl FnMut(&Path, &str, &mut dyn std::io::BufRead) + Send,
@@ -407,6 +412,10 @@ fn fingerprint_sources(
             "cannot read Python layout: {error}"
         )));
     }
+    let ts_configs = super::link::TsConfigFingerprints::load(
+        root,
+        sources.iter().map(|(path, _)| path.as_path()),
+    )?;
     sources.sort_by(|a, b| a.0.cmp(&b.0));
     // C macro config fingerprints depend only on the source file's parent
     // directory; resolve once per unique parent in parallel instead of per file.
@@ -434,7 +443,11 @@ fn fingerprint_sources(
         |batch: Vec<FingerprintedEntry<'_>>, pool: &mut [Vec<u8>]| -> std::io::Result<()> {
             let len = batch.len();
             for (entry, slot_buf) in batch.into_iter().zip(pool[..len].iter_mut()) {
-                if let Some(config) = entry.c_config.or(entry.python_config) {
+                if let Some(config) = entry
+                    .c_config
+                    .or(entry.python_config)
+                    .or(entry.ts_config)
+                {
                     hash.write_len(config.len() as u64);
                     hash.write(config.as_bytes());
                 }
@@ -479,6 +492,7 @@ fn fingerprint_sources(
             &mut pool_a,
             &c_configs,
             python_imports,
+            &ts_configs,
             &visit_inline,
         )?;
         let mut pool_b: Vec<Vec<u8>> = Vec::new();
@@ -494,6 +508,7 @@ fn fingerprint_sources(
                         &mut pool_b,
                         &c_configs,
                         python_imports,
+                        &ts_configs,
                         &visit_inline,
                     )
                 },
@@ -822,7 +837,9 @@ pub(crate) fn scan_shared_sources(
         let _discovery = crate::read_trace::span(crate::read_trace::Stage::FingerprintDiscovery);
         crate::util::discover_grep_fingerprint_sources(path).ok()?
     };
+    let paths = FreshnessPaths::new(path);
     let fingerprint = fingerprint_sources(
+        &paths.root,
         sources,
         visit_inline,
         visit_stream,

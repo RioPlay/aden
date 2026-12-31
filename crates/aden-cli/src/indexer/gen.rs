@@ -801,6 +801,10 @@ fn cmd_gen_inner(
             })
             .collect::<aden_core::Result<_>>()?;
         python_imports.prepare(sources.iter().map(|path| path.as_path()));
+        let ts_configs = super::link::TsConfigFingerprints::load(
+            &root,
+            sources.iter().map(|path| path.as_path()),
+        )?;
 
         sources.sort();
         // Retain compact link records across batches, but drain full documents
@@ -975,7 +979,9 @@ fn cmd_gen_inner(
                     let python_config = python_imports.for_source(src_path);
                     let config_fingerprint = macro_config_fingerprints
                         .get(src_path)
-                        .or_else(|| python_config.map(|(_, config)| &config.fingerprint));
+                        .map(String::as_str)
+                        .or_else(|| python_config.map(|(_, config)| config.fingerprint.as_str()))
+                        .or_else(|| ts_configs.for_source(src_path));
                     let source_digest = if let Some(config) = config_fingerprint {
                         aden_core::hash_source(&format!("{}:{config}", aden_core::hash_source(&source)))
                     } else {
