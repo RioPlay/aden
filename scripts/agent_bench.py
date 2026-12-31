@@ -677,21 +677,25 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError("cannot aggregate different benchmark transports")
     by_condition: dict[str, Any] = {}
     for condition in CONDITIONS:
-        rows = [row for row in records if row["condition"] == condition and not row.get("error")]
+        attempts = [row for row in records if row["condition"] == condition]
+        rows = [row for row in attempts if not row.get("error")]
+        grounded = sum(row["score"]["grounded_complete"] for row in rows)
         observed_calls = [row["telemetry"]["counts"]["tool_calls"] for row in rows
                           if row.get("telemetry", {}).get("observed") is True
                           and row["telemetry"].get("complete") is True
                           and row["telemetry"].get("counts", {}).get("tool_calls") is not None]
         by_condition[condition] = {
+            "attempted_runs": len(attempts),
             "runs": len(rows),
-            "grounded_completion": round(sum(row["score"]["grounded_complete"] for row in rows) / len(rows), 4) if rows else None,
+            "grounded_completion": round(grounded / len(rows), 4) if rows else None,
+            "grounded_completion_all_attempts": round(grounded / len(attempts), 4) if attempts else None,
             "mean_fact_recall": round(sum(row["score"]["fact_recall"] for row in rows) / len(rows), 4) if rows else None,
             "mean_evidence_recall": round(sum(row["score"]["evidence_recall"] for row in rows) / len(rows), 4) if rows else None,
             "median_wall_ms": sorted(row["wall_ms"] for row in rows)[len(rows) // 2] if rows else None,
             "mean_tool_calls": round(sum(observed_calls) / len(observed_calls), 2) if observed_calls else None,
             "observed_tool_call_runs": len(observed_calls),
             "method_compliance": round(sum(row["method_compliant"] for row in rows) / len(rows), 4) if rows else None,
-            "errors": sum(1 for row in records if row["condition"] == condition and row.get("error")),
+            "errors": len(attempts) - len(rows),
         }
     return by_condition
 
@@ -708,8 +712,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"Transport: `{report.get('transport', 'cli')}`  ",
         "Protocol results are separate experiments; do not pool legacy and agent-usage runs.",
         "",
-        "| Condition | Successful runs | Grounded completion | Fact recall | Evidence recall | Method compliance | Median wall | Tool calls | Errors |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Condition | Attempts | Scored runs | Grounded completion (all attempts) | Fact recall | Evidence recall | Method compliance | Median wall | Tool calls | Errors |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for condition in CONDITIONS:
         row = report["summary"][condition]
@@ -717,7 +721,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         wall = "—" if row["median_wall_ms"] is None else f"{row['median_wall_ms']} ms"
         calls = "—" if row["mean_tool_calls"] is None else str(row["mean_tool_calls"])
         lines.append(
-            f"| {condition} | {row['runs']} | {percent(row['grounded_completion'])} | "
+            f"| {condition} | {row['attempted_runs']} | {row['runs']} | "
+            f"{percent(row['grounded_completion_all_attempts'])} | "
             f"{percent(row['mean_fact_recall'])} | {percent(row['mean_evidence_recall'])} | "
             f"{percent(row['method_compliance'])} | {wall} | {calls} | {row['errors']} |"
         )

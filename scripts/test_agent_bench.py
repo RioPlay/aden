@@ -118,6 +118,14 @@ class AgentBenchTests(unittest.TestCase):
         self.assertEqual(summary["mean_tool_calls"], 0)
         self.assertEqual(summary["observed_tool_call_runs"], 1)
 
+    def test_completion_distinguishes_all_errors_from_no_attempts(self) -> None:
+        summary = bench.aggregate([{"condition": "aden", "error": "timeout"}])
+        self.assertEqual(summary["aden"]["attempted_runs"], 1)
+        self.assertEqual(summary["aden"]["grounded_completion_all_attempts"], 0)
+        self.assertIsNone(summary["aden"]["grounded_completion"])
+        self.assertEqual(summary["baseline"]["attempted_runs"], 0)
+        self.assertIsNone(summary["baseline"]["grounded_completion_all_attempts"])
+
     def test_mcp_transport_is_neutral_and_isolated(self) -> None:
         prompt = bench.prompt_for({"question": "Explain target"}, "aden", bench.NEUTRAL_PROTOCOL, transport="mcp")
         self.assertIn("configured isolated Aden MCP tools", prompt)
@@ -184,12 +192,15 @@ class AgentBenchTests(unittest.TestCase):
                            "question": "What changed?", "required_facts": [{"id": "fact", "any_of": ["after"]}]}],
             }), encoding="utf-8")
             (root / "fixture.aden.1.json").write_text(json.dumps({"answer": "after", "evidence": []}), encoding="utf-8")
+            # The second run has no fixture answer, exercising the runner's failure path.
             report_path = root / "report.json"
+            markdown_path = root / "report.md"
             subprocess.run([
                 sys.executable, str(ROOT / "scripts/agent_bench.py"), "--tasks", str(tasks_path),
                 "--engine", "fixture", "--fixture-dir", str(root), "--condition", "aden",
                 "--protocol", bench.NEUTRAL_PROTOCOL, "--json", str(report_path), "--model", "fixture-model",
-            ], capture_output=True, text=True, check=True)
+                "--runs", "2", "--md", str(markdown_path),
+            ], capture_output=True, encoding="utf-8", check=True, timeout=30)
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(report["schema_version"], bench.REPORT_SCHEMA_VERSION)
             self.assertEqual(report["protocol"], bench.NEUTRAL_PROTOCOL)
@@ -199,6 +210,15 @@ class AgentBenchTests(unittest.TestCase):
             self.assertIn("aden", report["binaries"])
             record = report["records"][0]
             self.assertFalse(report["aborted"])
+            self.assertEqual(len(report["records"]), 2)
+            self.assertIn("error", report["records"][1])
+            summary = report["summary"]["aden"]
+            self.assertEqual(summary["attempted_runs"], 2)
+            self.assertEqual(summary["runs"], 1)
+            self.assertEqual(summary["errors"], 1)
+            self.assertEqual(summary["grounded_completion"], 1)
+            self.assertEqual(summary["grounded_completion_all_attempts"], 0.5)
+            self.assertIn("| aden | 2 | 1 | 50.0% |", markdown_path.read_text(encoding="utf-8"))
             self.assertTrue(record["repository_guard"]["unchanged"])
             self.assertEqual(record["prompt"]["sha256"], bench.sha256_bytes(record["prompt"]["text"].encode()))
             state = report["repositories"][record["repository_identity"]]

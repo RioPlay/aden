@@ -77,6 +77,11 @@ named file arguments are fingerprinted; transitive dependencies are not captured
 Repository state is captured before the read-only trials. Reports from the two
 protocols have distinct labels and cannot be pooled by the aggregate function.
 
+The Markdown grounded completion rate uses all recorded attempts, including
+errors. JSON reports expose this rate as `grounded_completion_all_attempts`
+alongside `attempted_runs`. The `runs` and `grounded_completion` fields describe
+scored runs. A condition with zero attempts has no all-attempt completion rate.
+
 ## Multiple providers
 
 Use the provider-neutral command engine for Anthropic, OpenAI, Google, local,
