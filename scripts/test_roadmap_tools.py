@@ -131,6 +131,62 @@ class RoadmapValidatorTests(unittest.TestCase):
         closed_issue = {"state": "CLOSED", "labels": [{"name": "aden-program"}], "assignees": []}
         self.assertTrue(reconciler.validate_live(packet, closed_issue))
 
+    def test_optional_issues_do_not_collide(self) -> None:
+        # Two packets without a GitHub issue share no coordination resource.
+        packets = {
+            "OE-101": {"status": "proposed", "depends-on": "none", "unlocks": "none", "issue": "none"},
+            "OE-102": {"status": "proposed", "depends-on": "none", "unlocks": "none", "issue": "none"},
+        }
+        errors = validator.validate_graph(packets)
+        self.assertFalse(any("shares issue" in error for error in errors))
+
+    def test_optional_issue_packet_still_validates_dependencies(self) -> None:
+        # Skipping the issue collision must not skip dependency validation.
+        packets = {
+            "OE-101": {"status": "proposed", "depends-on": "AP-999", "unlocks": "none", "issue": "none"},
+        }
+        errors = validator.validate_graph(packets)
+        self.assertTrue(any("unknown dependency AP-999" in error for error in errors))
+
+    def test_index_flags_done_packet_under_live_heading(self) -> None:
+        packets = {"AP-000": {"status": "done"}}
+        index = "== Active packet\n\n* <<ap-000>> — thing\n"
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertTrue(any("presents AP-000 as live work" in error for error in errors))
+
+    def test_index_flags_live_packet_under_completed_heading(self) -> None:
+        packets = {"AP-000": {"status": "ready"}}
+        index = "== Completed packets\n\n* <<ap-000>> — thing\n"
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertTrue(any("presents AP-000 as completed work" in error for error in errors))
+
+    def test_index_flags_dangling_packet_reference(self) -> None:
+        packets = {"AP-000": {"status": "done"}}
+        index = "== Completed packets\n\n* <<ap-999>> — typo\n"
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertTrue(any("dangling packet reference" in error for error in errors))
+
+    def test_index_ignores_document_anchors(self) -> None:
+        packets = {"AP-000": {"status": "done"}}
+        index = "== Completed packets\n\n* <<ap-000>> — thing\n\nSee <<program-scorecard>>.\n"
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertEqual(errors, [])
+
+    def test_index_flags_orphan_packet(self) -> None:
+        packets = {"AP-000": {"status": "done"}, "AP-111": {"status": "done"}}
+        index = "== Completed packets\n\n* <<ap-000>> — thing\n"
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertTrue(any("AP-111 is not referenced" in error for error in errors))
+
+    def test_index_consistency_passes_when_aligned(self) -> None:
+        packets = {"AP-000": {"status": "done"}, "OE-101": {"status": "proposed"}}
+        index = (
+            "== Completed packets\n\n* <<ap-000>> — thing\n\n"
+            "== Milestone 2: outcome evaluation (proposed)\n\n* <<oe-101,harness>>\n"
+        )
+        errors = validator.validate_index_consistency(packets, index)
+        self.assertEqual(errors, [])
+
     def test_authority_metadata_rejects_missing_supersession(self) -> None:
         historical = Path(self.tmp.name) / "ISSUES.md"
         historical.write_text(
