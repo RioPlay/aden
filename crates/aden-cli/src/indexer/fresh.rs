@@ -443,11 +443,7 @@ fn fingerprint_sources(
         |batch: Vec<FingerprintedEntry<'_>>, pool: &mut [Vec<u8>]| -> std::io::Result<()> {
             let len = batch.len();
             for (entry, slot_buf) in batch.into_iter().zip(pool[..len].iter_mut()) {
-                if let Some(config) = entry
-                    .c_config
-                    .or(entry.python_config)
-                    .or(entry.ts_config)
-                {
+                if let Some(config) = entry.c_config.or(entry.python_config).or(entry.ts_config) {
                     hash.write_len(config.len() as u64);
                     hash.write(config.as_bytes());
                 }

@@ -1394,7 +1394,10 @@ fn typescript_tsconfig_only_edit_refreshes_callers_and_stays_stable_when_unchang
     let after_v2 = query_backlinks_normal(&project, &data, v2_anchor);
     assert_eq!(after_v2["freshness"], "current");
     assert_eq!(after_v2["index_stale"], false);
-    assert_eq!(after_v2["context_receipt"]["refresh_cause"], "source_changed");
+    assert_eq!(
+        after_v2["context_receipt"]["refresh_cause"],
+        "source_changed"
+    );
     assert_eq!(
         extract_callers(&after_v2),
         BTreeSet::from([app_anchor.to_string()]),
