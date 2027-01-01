@@ -369,12 +369,12 @@ fn has_static(node: tree_sitter::Node<'_>, source: &str) -> bool {
 /// Recognize the conventional outer #ifndef / #define header guard.
 fn is_header_guard(node: tree_sitter::Node<'_>, source: &str) -> bool {
     if node.kind() != "preproc_ifdef"
-        || !node
+        || node
             .parent()
-            .is_some_and(|parent| parent.kind() == "translation_unit")
-        || !node
+            .is_none_or(|parent| parent.kind() != "translation_unit")
+        || node
             .child(0)
-            .is_some_and(|directive| directive.kind() == "#ifndef")
+            .is_none_or(|directive| directive.kind() != "#ifndef")
         || node.child_by_field_name("alternative").is_some()
     {
         return false;
