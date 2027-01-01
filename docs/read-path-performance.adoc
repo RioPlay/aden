@@ -27,6 +27,12 @@ argument parsing but excludes external process startup and transport overhead.
 Measured stages are `fingerprint`, `refresh`, `ensure_fresh`, `index_load`,
 `index_build`, `root_resolve`, `store_resolve`, `store_compatibility`,
 `manifest_load`, `anchor_resolve`, `graph_load`, and `source_spans`.
+`grep_discovery` counts directory discovery for a separate text scan.
+`grep_scan` measures scanning and collecting matches from those files or a
+single-file scope. When grep shares source buffers with an active refresh read,
+that work is included in `fingerprint` instead. `fingerprint_discovery` and
+`fingerprint_layout` measure source discovery and Python import-layout
+preparation within the inclusive fingerprint time.
 `root_resolve` measures the CLI root wrapper; it does not count
 internal resolutions performed by `aden_paths`. Store and manifest stages
 include any internal path resolution. A zero count means that stage did not
@@ -52,6 +58,37 @@ classify an unknown engine-format marker. It does not count database opens by
 symbol resolution, graph traversal, or other commands. Current recognized markers
 allow that format-only check to avoid a database open; they establish neither
 store integrity nor graph freshness.
+
+== Ripgrep latency target
+
+Target ripgrep's median and 90th-percentile latency or better for warm
+project-wide literal searches. Measure optimized binaries from the caller
+on the same machine and file set, using sparse and dense queries across a
+mixed-size fixture and a real repository. Alternate the execution order
+and record CLI and resident MCP timings separately.
+
+A speedup must preserve the exact match count, returned locations and
+verified graph receipt. Exercise a same-size edit with its timestamp restored,
+including an edit in a file larger than the fingerprint buffer threshold.
+Report plain text scanning separately from graph-aware search so a faster
+text-only request cannot pass the graph-aware gate.
+
+== Warm literal grep on a 384-file fixture
+
+On 30 December 2026, a Windows development build returned the same anchored
+hit and graph revision in six CLI requests on an unchanged Python fixture.
+Each request fingerprinted 384 files and 3,082,381 source bytes once.
+Windows process counters showed about 6.21 MB in 1,562 to 1,563 logical reads
+for project-wide grep, including with automatic generation disabled.
+Grep scoped to the file with the hit took about 3.13 MB in 801 logical reads.
+Three project-wide Standard MCP repeats took about 6.21 MB in 1,568 reads each
+across the server and resident worker. The CLI trace was unavailable in the
+successful MCP response and server stderr.
+
+These are logical transfers, including cached reads and pipes. The difference
+between the file and project scopes is consistent with a separate text scan
+after accounting for the full source fingerprint. The fixture does not
+establish the cost of either phase on larger repositories.
 
 == Batching known ranges
 

@@ -52,6 +52,28 @@ REQUIRED = {
 }
 REPOSITORY_STATES = {"proposed", "ready", "done", "invalidated", "abandoned"}
 SATISFIES_DEPENDENCY = {"done"}
+# Terminal repository states. A packet in one of these is finished work and must
+# not be presented as something still to do.
+TERMINAL_STATES = {"done", "invalidated", "abandoned"}
+INDEX = ROOT / "docs" / "roadmap" / "index.adoc"
+# Section headings that present packets as work still to be done. A terminal
+# packet listed under one of these is program drift: the index is the program's
+# statement of what remains, so it must not claim finished packets are live.
+LIVE_HEADING = re.compile(
+    r"\b(active|next|locked|ready|upcoming|planned|current)\b", re.IGNORECASE
+)
+# Section headings that present packets as finished work. The inverse drift (a
+# live packet listed as completed) is caught by the same cross-check.
+COMPLETED_HEADING = re.compile(
+    r"\b(completed|done|landed|shipped|terminal|abandoned|invalidated|historical|closed)\b",
+    re.IGNORECASE,
+)
+SECTION_HEADING = re.compile(r"^==\s+(.*?)\s*$")
+XREF = re.compile(r"<<([a-z0-9-]+)(?:,[^>\n]+)?>>")
+# Packet anchors look like ap-000, ap-101a, dx-101, oe-102. Used to flag a
+# packet-shaped cross-reference that resolves to no packet (a typo) without
+# flagging document anchors such as <<philosophy>> or <<program-scorecard>>.
+PACKET_SHAPE = re.compile(r"^[a-z]{2}-\d{3}[a-z]?$")
 ATTR = re.compile(r"^:([a-z0-9-]+):\s*(.*?)\s*$")
 MARKDOWN_METADATA = re.compile(r"^<!--\s*([a-z0-9-]+):\s*(.*?)\s*-->\s*$")
 AS_OF = re.compile(r"^\d{4}-\d{2}-\d{2}@[0-9a-f]{40}$")
@@ -181,11 +203,15 @@ def validate_graph(packets: dict[str, dict[str, str]]) -> list[str]:
     errors: list[str] = []
     issues: dict[str, str] = {}
     for packet_id, attrs in packets.items():
-        issue = attrs["issue"]
-        if issue in issues:
-            errors.append(f"{packet_id}: shares issue with {issues[issue]}")
-        else:
-            issues[issue] = packet_id
+        issue = attrs["issue"].strip()
+        if issue.lower() not in OPTIONAL_ISSUE:
+            # A packet without a GitHub issue does not share a coordination
+            # resource, so two such packets do not collide. Dependency and
+            # unlock checks below still run for every packet.
+            if issue in issues:
+                errors.append(f"{packet_id}: shares issue with {issues[issue]}")
+            else:
+                issues[issue] = packet_id
         for dependency in comma_values(attrs["depends-on"]):
             if dependency not in packets:
                 errors.append(f"{packet_id}: unknown dependency {dependency}")
@@ -234,16 +260,86 @@ def validate_graph(packets: dict[str, dict[str, str]]) -> list[str]:
     return errors
 
 
+def validate_index_consistency(
+    packets: dict[str, dict[str, str]], index_text: str
+) -> list[str]:
+    """Cross-check index.adoc against packet statuses.
+
+    The index presents packets as active, next, locked, or completed work. The
+    structural validator previously checked packet metadata and the dependency
+    graph but never compared the index to the packets, so the index could list
+    finished packets as live work (or live work as completed) without failing.
+    This check closes that gap.
+
+    Rules:
+
+    * A terminal packet (done/invalidated/abandoned) listed under a live-work
+      heading is drift; so is a non-terminal packet listed as completed work.
+    * A packet-shaped cross-reference that resolves to no packet is a typo.
+    * Every packet must be referenced somewhere in the index (no orphans).
+
+    Document anchors such as <<philosophy>> or <<program-scorecard>> are not
+    packet references and are left alone.
+    """
+    errors: list[str] = []
+    packet_by_anchor = {packet_id.lower(): packet_id for packet_id in packets}
+    referenced: set[str] = set()
+    heading = ""
+    for line in index_text.splitlines():
+        section = SECTION_HEADING.match(line)
+        if section:
+            heading = section.group(1)
+            continue
+        for match in XREF.finditer(line):
+            anchor = match.group(1)
+            packet_id = packet_by_anchor.get(anchor)
+            if packet_id is None:
+                # Not a packet: either a document anchor (leave alone) or a
+                # packet-shaped typo (flag it).
+                if PACKET_SHAPE.match(anchor):
+                    errors.append(
+                        f"index.adoc: dangling packet reference <<{anchor}>>"
+                    )
+                continue
+            referenced.add(anchor)
+            status = packets[packet_id]["status"]
+            live = bool(LIVE_HEADING.search(heading)) and not COMPLETED_HEADING.search(
+                heading
+            )
+            completed = bool(COMPLETED_HEADING.search(heading))
+            if live and status in TERMINAL_STATES:
+                errors.append(
+                    f"index.adoc: '{heading}' presents {packet_id} as live work, "
+                    f"but its status is {status}"
+                )
+            elif completed and status not in TERMINAL_STATES:
+                errors.append(
+                    f"index.adoc: '{heading}' presents {packet_id} as completed "
+                    f"work, but its status is {status}"
+                )
+    for packet_id in sorted(packets):
+        if packet_id.lower() not in referenced:
+            errors.append(f"index.adoc: packet {packet_id} is not referenced")
+    return errors
+
+
 def main() -> int:
     packets, errors = load_packets()
     errors.extend(validate_graph(packets))
     errors.extend(validate_authority_metadata())
+    if INDEX.is_file():
+        errors.extend(
+            validate_index_consistency(packets, INDEX.read_text(encoding="utf-8"))
+        )
     if errors:
         for error in errors:
             print(f"ERROR: {error}")
         print(f"roadmap validation failed: {len(errors)} error(s)")
         return 1
-    print(f"roadmap validation passed: {len(packets)} packet(s), dependency graph acyclic")
+    print(
+        f"roadmap validation passed: {len(packets)} packet(s), "
+        "dependency graph acyclic, index consistent"
+    )
     return 0
 
 

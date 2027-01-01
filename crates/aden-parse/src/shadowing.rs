@@ -16,22 +16,41 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// What the nearest binding of a name refers to.
-#[derive(Clone, Copy, PartialEq)]
-enum Binding {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Binding<'a> {
     /// A runtime value whose target is unknown.
     Value,
     /// A function, class or import that name-based linking may resolve.
     Definition,
+    /// A unique, immutable top-level same-file function that a `const` alias may target.
+    ImmutableFunction(&'a str),
+    /// An immutable `const` alias bound directly to a same-file `ImmutableFunction`.
+    ConstAlias(&'a str),
 }
 
-type Scope<'a> = HashMap<&'a str, Binding>;
+type Scope<'a> = HashMap<&'a str, Binding<'a>>;
 
 enum Step<'a> {
     Visit(Node<'a>),
     Enter(Scope<'a>),
     /// Add names to the current scope, for languages that bind in statement order.
     Bind(Vec<&'a str>),
+    /// Promote an immutable top-level function once its declaration has run.
+    BindImmutableFunction(&'a str),
+    /// Bind an immutable `const` alias if `target` resolves to an `ImmutableFunction`.
+    BindConstAlias {
+        alias: &'a str,
+        target: &'a str,
+    },
     Exit,
+}
+
+/// Lexical call bindings extracted for a TypeScript/JavaScript file.
+pub(crate) struct TsCallBindings {
+    /// Start bytes of bare callee identifiers shadowed by a local value.
+    pub(crate) shadowed: HashSet<usize>,
+    /// Start bytes of bare callee identifiers resolved via an immutable same-file `const` alias.
+    pub(crate) aliases: HashMap<usize, String>,
 }
 
 /// Walk `root`, letting `expand` schedule each node's children and scopes in
@@ -39,9 +58,18 @@ enum Step<'a> {
 fn shadowed_calls<'a>(
     root: Node<'a>,
     source: &'a str,
-    mut expand: impl FnMut(Node<'a>, &mut Vec<Step<'a>>),
+    expand: impl FnMut(Node<'a>, &mut Vec<Step<'a>>),
 ) -> HashSet<usize> {
+    walk_call_bindings(root, source, expand).shadowed
+}
+
+fn walk_call_bindings<'a>(
+    root: Node<'a>,
+    source: &'a str,
+    mut expand: impl FnMut(Node<'a>, &mut Vec<Step<'a>>),
+) -> TsCallBindings {
     let mut shadowed = HashSet::new();
+    let mut aliases = HashMap::new();
     let mut scopes: Vec<Scope<'a>> = Vec::new();
     let mut pending = vec![Step::Visit(root)];
     while let Some(step) = pending.pop() {
@@ -55,15 +83,40 @@ fn shadowed_calls<'a>(
                     scope.extend(names.into_iter().map(|name| (name, Binding::Value)));
                 }
             }
+            Step::BindImmutableFunction(name) => {
+                if let Some(scope) = scopes.last_mut() {
+                    scope.insert(name, Binding::ImmutableFunction(name));
+                }
+            }
+            Step::BindConstAlias { alias, target } => {
+                let resolved = scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.get(target).copied());
+                if let Some(Binding::ImmutableFunction(func_name)) = resolved
+                    && let Some(scope) = scopes.last_mut()
+                {
+                    scope.insert(alias, Binding::ConstAlias(func_name));
+                }
+            }
             Step::Visit(node) => {
                 if matches!(node.kind(), "call" | "call_expression")
                     && let Some(callee) = node.child_by_field_name("function")
                     && callee.kind() == "identifier"
                 {
                     let name = text(callee, source);
-                    let nearest = scopes.iter().rev().find_map(|scope| scope.get(name));
-                    if nearest == Some(&Binding::Value) {
-                        shadowed.insert(callee.start_byte());
+                    let nearest = scopes
+                        .iter()
+                        .rev()
+                        .find_map(|scope| scope.get(name).copied());
+                    match nearest {
+                        Some(Binding::Value) => {
+                            shadowed.insert(callee.start_byte());
+                        }
+                        Some(Binding::ConstAlias(target)) => {
+                            aliases.insert(callee.start_byte(), target.to_string());
+                        }
+                        _ => {}
                     }
                 }
                 if node.named_child_count() == 0 {
@@ -75,7 +128,7 @@ fn shadowed_calls<'a>(
             }
         }
     }
-    shadowed
+    TsCallBindings { shadowed, aliases }
 }
 
 fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
@@ -370,12 +423,17 @@ pub(crate) fn go_shadowed_calls<'a>(root: Node<'a>, source: &'a str) -> HashSet<
 ///
 /// `is_assigned_function` reports names of indexed functions that were assigned
 /// after an empty declaration, as in `let run; run = () => {}`.
-pub(crate) fn ts_shadowed_calls<'a>(
+/// When `resolve_const_aliases` is true (TypeScript files), an immutable `const`
+/// alias initialized directly from a unique, in-scope same-file immutable function
+/// resolves bare calls to that function without transitive value propagation.
+pub(crate) fn ts_call_bindings<'a>(
     root: Node<'a>,
     source: &'a str,
+    resolve_const_aliases: bool,
     is_import: impl Fn(&str) -> bool,
     is_assigned_function: impl Fn(&str) -> bool,
-) -> HashSet<usize> {
+    is_indexed_function: impl Fn(Node<'a>) -> bool,
+) -> TsCallBindings {
     let declare = |declarator: Node<'a>, scope: &mut Scope<'a>| {
         let Some(pattern) = declarator.child_by_field_name("name") else {
             return;
@@ -409,7 +467,105 @@ pub(crate) fn ts_shadowed_calls<'a>(
             }
         }
     };
-    shadowed_calls(root, source, |node, steps| match node.kind() {
+    let schedule_lexical_declaration =
+        |decl: Node<'a>,
+         allow_alias: bool,
+         unique_top_level: Option<&HashMap<&'a str, usize>>,
+         steps: &mut Vec<Step<'a>>| {
+            let is_const = is_const_lexical_declaration(decl, source);
+            for child in children(decl) {
+                steps.push(Step::Visit(child));
+                if !resolve_const_aliases || !is_const || child.kind() != "variable_declarator" {
+                    continue;
+                }
+                if let Some(counts) = unique_top_level
+                    && let Some(pattern) = child.child_by_field_name("name")
+                    && pattern.kind() == "identifier"
+                    && let Some(value) = child.child_by_field_name("value")
+                    && matches!(value.kind(), "arrow_function" | "function_expression")
+                    && is_indexed_function(value)
+                {
+                    let name = text(pattern, source);
+                    if counts.get(name) == Some(&1) && !is_import(name) {
+                        steps.push(Step::BindImmutableFunction(name));
+                        continue;
+                    }
+                }
+                if allow_alias && let Some((alias, target)) = ts_const_alias_target(child, source) {
+                    steps.push(Step::BindConstAlias { alias, target });
+                }
+            }
+        };
+    walk_call_bindings(root, source, |node, steps| match node.kind() {
+        "program" if resolve_const_aliases => {
+            let top_children = children(node);
+            let mut counts: HashMap<&'a str, usize> = HashMap::new();
+            let mut scope = Scope::new();
+            for &child in &top_children {
+                let decl = ts_unwrap_export(child);
+                match decl.kind() {
+                    "function_declaration" | "generator_function_declaration" => {
+                        if let Some(name_node) = decl.child_by_field_name("name") {
+                            let name = text(name_node, source);
+                            *counts.entry(name).or_insert(0) += 1;
+                            scope.insert(name, Binding::Definition);
+                        }
+                    }
+                    "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
+                        if let Some(name_node) = decl.child_by_field_name("name") {
+                            let name = text(name_node, source);
+                            *counts.entry(name).or_insert(0) += 1;
+                            scope.insert(name, Binding::Definition);
+                        }
+                    }
+                    "lexical_declaration" | "variable_declaration" => {
+                        for declarator in children(decl) {
+                            if let Some(pattern) = declarator.child_by_field_name("name") {
+                                let mut names = Vec::new();
+                                ts_pattern_names(pattern, source, &mut names);
+                                for name in names {
+                                    *counts.entry(name).or_insert(0) += 1;
+                                }
+                            }
+                            declare(declarator, &mut scope);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Hoisted top-level `function` declarations are immutable targets from program entry.
+            for &child in &top_children {
+                let decl = ts_unwrap_export(child);
+                if matches!(
+                    decl.kind(),
+                    "function_declaration" | "generator_function_declaration"
+                ) && is_indexed_function(decl)
+                    && let Some(name_node) = decl.child_by_field_name("name")
+                {
+                    let name = text(name_node, source);
+                    if counts.get(name) == Some(&1) && !is_import(name) {
+                        scope.insert(name, Binding::ImmutableFunction(name));
+                    }
+                }
+            }
+            steps.push(Step::Enter(scope));
+            for child in top_children {
+                let decl = ts_unwrap_export(child);
+                if decl.kind() == "lexical_declaration" {
+                    schedule_lexical_declaration(decl, true, Some(&counts), steps);
+                    if child != decl {
+                        for other in children(child) {
+                            if other != decl {
+                                steps.push(Step::Visit(other));
+                            }
+                        }
+                    }
+                } else {
+                    steps.push(Step::Visit(child));
+                }
+            }
+            steps.push(Step::Exit);
+        }
         kind if is_ts_function(kind) => {
             // A computed method name is evaluated outside the method.
             let name = node.child_by_field_name("name");
@@ -467,7 +623,7 @@ pub(crate) fn ts_shadowed_calls<'a>(
             if node.kind() == "switch_body" {
                 statements = statements.into_iter().flat_map(children).collect();
             }
-            for statement in statements {
+            for &statement in &statements {
                 match statement.kind() {
                     "lexical_declaration" => {
                         for declarator in children(statement) {
@@ -498,11 +654,67 @@ pub(crate) fn ts_shadowed_calls<'a>(
             }
             bind_values(&mut scope, names);
             steps.push(Step::Enter(scope));
-            visit_children(node, steps);
+            if resolve_const_aliases && matches!(node.kind(), "statement_block" | "for_statement") {
+                for child in children(node) {
+                    if child.kind() == "lexical_declaration" {
+                        schedule_lexical_declaration(child, true, None, steps);
+                    } else {
+                        steps.push(Step::Visit(child));
+                    }
+                }
+            } else {
+                visit_children(node, steps);
+            }
             steps.push(Step::Exit);
         }
         _ => visit_children(node, steps),
     })
+}
+
+fn ts_unwrap_export<'a>(node: Node<'a>) -> Node<'a> {
+    if matches!(node.kind(), "export_statement" | "export_declaration")
+        && let Some(declaration) = node.child_by_field_name("declaration")
+    {
+        return declaration;
+    }
+    node
+}
+
+fn is_const_lexical_declaration(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "lexical_declaration"
+        && node
+            .child_by_field_name("kind")
+            .or_else(|| node.child(0))
+            .is_some_and(|kind| text(kind, source) == "const")
+}
+
+/// For `const alias = target`, return `(alias, target)` when the binding is a
+/// bare identifier initialized from a bare identifier (stripping only grouping
+/// and TypeScript type assertions, never `await`).
+fn ts_const_alias_target<'a>(declarator: Node<'a>, source: &'a str) -> Option<(&'a str, &'a str)> {
+    let pattern = declarator.child_by_field_name("name")?;
+    if pattern.kind() != "identifier" {
+        return None;
+    }
+    let value = ts_unwrap_const_alias(declarator.child_by_field_name("value")?);
+    if value.kind() != "identifier" {
+        return None;
+    }
+    Some((text(pattern, source), text(value, source)))
+}
+
+fn ts_unwrap_const_alias(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) && let Some(inner) = node.named_child(0)
+    {
+        node = inner;
+    }
+    node
 }
 
 fn is_ts_function(kind: &str) -> bool {

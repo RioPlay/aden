@@ -31,7 +31,9 @@ mod shadowing;
 pub mod tree_sitter_common;
 pub mod typescript_resolver;
 
-pub use extractor::{LanguageExtractor, ParseCacheGuard, enter_parse_cache};
+pub use extractor::{
+    LanguageExtractor, ParseCacheGuard, ProjectRootCache, enter_parse_cache, infer_project_root,
+};
 pub use router::{LanguageRouter, supported_extensions};
 
 /// Resolve a tree-sitter language by name through the pack's own registry.

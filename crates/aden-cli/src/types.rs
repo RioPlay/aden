@@ -69,7 +69,19 @@ use std::path::PathBuf;
 /// 26: Reparse JavaScript and TypeScript calls shadowed by parameter bindings.
 /// 27: Reparse Python, Go, JavaScript and TypeScript calls shadowed by local
 ///     values, lambda parameters or an enclosing function.
-pub const GEN_LOGIC_VERSION: u32 = 27;
+/// 28: Reparse Python calls through absolute from-imports.
+/// 29: Reparse Python calls through relative from-imports.
+/// 30: Rebuild Python calls using configured import roots.
+/// 31: Rebuild Python from-imports without unqualified fallback edges.
+/// 32: Rebuild Python from-imports for additional static layouts and script siblings.
+/// 33: Rebuild Python imports against indexed module paths and local export bindings.
+/// 34: Rebuild static re-exports and imports with additional layout and sibling support.
+/// 35: Rebuild Python calls after explicit backend roots and initializer mutability checks.
+/// 36: Rebuild calls after current-module access and Hatch source-prefix resolution.
+/// 37: Rebuild C calls using declaration, definition and file-local linkage evidence.
+/// 38: Reparse TypeScript calls through immutable same-file const function aliases.
+/// 39: Reparse TypeScript/JavaScript barrel re-exports and tsconfig path aliases.
+pub const GEN_LOGIC_VERSION: u32 = 39;
 
 /// Incremental generation cache: maps contract file path → metadata.
 #[derive(Default, Serialize, Deserialize)]

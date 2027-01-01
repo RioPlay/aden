@@ -68,6 +68,10 @@ python3 scripts/agent_bench.py --protocol agent-usage-v1 --runs 1 --json usage-v
 
 Use `--runs 3` for comparison-quality results.
 
+In paired runs, baseline starts the first task's first trial. The starting arm
+alternates across repetitions of a task and across tasks in selected corpus
+order. JSON records are listed in execution order.
+
 JSON report schema 2 records protocol, exact per-run prompts and SHA-256 hashes,
 answer schema/version/hash, requested model/settings, harness and corpus hashes,
 source revisions, tracked dirty patches, untracked-file hashes, and resolved
@@ -76,6 +80,11 @@ binary hashes. Missing binaries have explicit unknown identities. Set
 named file arguments are fingerprinted; transitive dependencies are not captured.
 Repository state is captured before the read-only trials. Reports from the two
 protocols have distinct labels and cannot be pooled by the aggregate function.
+
+The Markdown grounded completion rate uses all recorded attempts, including
+errors. JSON reports expose this rate as `grounded_completion_all_attempts`
+alongside `attempted_runs`. The `runs` and `grounded_completion` fields describe
+scored runs. A condition with zero attempts has no all-attempt completion rate.
 
 ## Multiple providers
 

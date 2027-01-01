@@ -1,0 +1,68 @@
+:packet-id: OE-101
+:status: proposed
+:priority: P1
+:depends-on: AP-107
+:unlocks: OE-102
+:scope: scripts,docs/roadmap/scorecard.adoc
+:issue: none
+:acceptance-version: 1
+:evidence-level: E3
+
+[[oe-101]]
+= OE-101: Outcome evaluation harness
+
+== Outcome
+
+A reproducible rig measures whether Aden helps a person or agent reach a correct
+decision with less total work, and records the result with failures included.
+This packet builds the measurement; it does not yet rank Aden against anything.
+
+== Current evidence
+
+`docs/companion-assessment.adoc` records that engineering benchmarks exist but
+no matched task study does, and names "how often a human or agent completes a
+real task correctly with the same time and context budget" as the decisive
+missing measurement. `docs/performance-security-engineering-review.adoc`
+sketches a serial fixed request sequence and an exploratory task pilot. Neither
+is executable as a repeatable harness. The program scorecard's "Downstream
+quality" gate ("With/without-Aden task evaluation") has no evidence behind it.
+
+== Scope
+
+A fixed request-sequence measurement (known-file value, exact symbol, unfamiliar
+relationship, post-edit lookup) separated into cold startup, warm steady state,
+dirty refresh, and reader contention. A task-pilot runner that holds model,
+prompt, permissions, checkout, and rubric constant across arms, rotates arm
+order, and preserves retries, failures, timeouts, and interventions. Pin
+hardware, binary and features, repository state, and cache state. Record phase
+distributions and bytes read, not only elapsed time.
+
+== Non-goals
+
+No population-level productivity claim. No ranking of Aden against competitors.
+No new product behavior. No change to freshness or trust guarantees to meet a
+latency target.
+
+== Acceptance
+
+* The fixed sequence runs from a clean checkout and reports cold, warm, dirty,
+  and contention phases with p50/p95 and failure counts.
+* The task-pilot runner executes the same task set under matched conditions for
+  each arm and records every started run, including failures and abandoned tasks.
+* A predeclared task-time target and overhead allowance are written down before
+  the pilot runs, not after.
+* Re-running the harness on the same pinned build reproduces the phase
+  distributions within a stated tolerance.
+
+== Failure modes and rollback
+
+A harness that silently searches fewer files, reuses an obsolete revision, or
+drops an anchor invalidates the measurement. Treat any such result as a harness
+defect, not an Aden result. Roll back by deleting the harness; it introduces no
+runtime dependency.
+
+== Completion evidence
+
+The harness scripts, a recorded baseline run on a pinned build, and the
+predeclared target. The program scorecard's "Downstream quality" gate cites this
+evidence.

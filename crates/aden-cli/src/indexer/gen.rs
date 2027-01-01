@@ -12,7 +12,9 @@ mod bounded;
 #[path = "bounded_diagnostic.rs"]
 mod bounded_diagnostic;
 
-use crate::indexer::link::{EdgeRecords, link_include_edges, link_store_edges};
+use crate::indexer::link::{
+    EdgeRecords, is_c_path, link_include_edges, link_store_edges_with_root,
+};
 use crate::indexer::merge::{slim_doc_for_store, write_merge_proposals};
 use crate::types::{FileDispositionEntry, GenCacheEntry};
 use crate::util::{
@@ -310,19 +312,21 @@ fn cmd_gen_inner(
     // deliberately has no freshness manifest: an unreadable source can never
     // authoritatively bind the graph to the working tree, so reads fail closed
     // until a later successful generation fingerprints every source.
-    let mut indexed_source_fingerprint = match super::fresh::source_fingerprint(&root) {
-        Ok(fingerprint) => Some(fingerprint),
-        Err(e) => {
-            if !silent {
-                eprintln!(
-                    "WARN: Cannot establish authoritative freshness before generation: {e}; \
+    let mut python_imports = super::python_imports::PythonImportConfigs::default();
+    let mut indexed_source_fingerprint =
+        match super::fresh::source_fingerprint_with_python(&root, &mut python_imports) {
+            Ok(fingerprint) => Some(fingerprint),
+            Err(e) => {
+                if !silent {
+                    eprintln!(
+                        "WARN: Cannot establish authoritative freshness before generation: {e}; \
                      unreadable sources will be recorded and reads remain stale until recovery."
-                );
+                    );
+                }
+                super::fresh::clear_freshness_manifest(&root);
+                None
             }
-            super::fresh::clear_freshness_manifest(&root);
-            None
-        }
-    };
+        };
 
     // Deterministic integration-test seam for the otherwise timing-sensitive
     // "tree changes while a read-triggered generation is running" case.  The
@@ -796,6 +800,11 @@ fn cmd_gen_inner(
                 aden_parse::macro_declarations::config_fingerprint(p).map(|hash| (p.clone(), hash))
             })
             .collect::<aden_core::Result<_>>()?;
+        python_imports.prepare(sources.iter().map(|path| path.as_path()));
+        let ts_configs = super::link::TsConfigFingerprints::load(
+            &root,
+            sources.iter().map(|path| path.as_path()),
+        )?;
 
         sources.sort();
         // Retain compact link records across batches, but drain full documents
@@ -967,7 +976,13 @@ fn cmd_gen_inner(
                         }
                     };
 
-                    let source_digest = if let Some(config) = macro_config_fingerprints.get(src_path) {
+                    let python_config = python_imports.for_source(src_path);
+                    let config_fingerprint = macro_config_fingerprints
+                        .get(src_path)
+                        .map(String::as_str)
+                        .or_else(|| python_config.map(|(_, config)| config.fingerprint.as_str()))
+                        .or_else(|| ts_configs.for_source(src_path));
+                    let source_digest = if let Some(config) = config_fingerprint {
                         aden_core::hash_source(&format!("{}:{config}", aden_core::hash_source(&source)))
                     } else {
                         aden_core::stable_hash(source.as_bytes())
@@ -1059,7 +1074,18 @@ fn cmd_gen_inner(
                         // drop the redundant edge:: listing so the store stays compact.
                         // Real containment/Calls edges are built in link_store_edges,
                         // so the old parent-module relationship boilerplate is gone.
-                        let callees = extract_callees(&doc);
+                        let callees = if let Some((project, config)) = python_config {
+                            // Python's visible table omits the machine import prefix.
+                            let mut calls = extract_edge_macro(&doc, "calls");
+                            let relative = src_path.strip_prefix(project)
+                                .map_or_else(|_| crate::util::project_relative(project, src_path), Path::to_path_buf);
+                            if relative.is_relative() {
+                                config.qualify_calls(&normalize_sep(&relative), &mut calls);
+                            }
+                            calls
+                        } else {
+                            extract_callees(&doc)
+                        };
                         let uses = extract_uses(&doc);
                         let refs = extract_doc_refs(&doc);
                         let includes = extract_doc_includes(&doc);
@@ -1456,16 +1482,23 @@ fn cmd_gen_inner(
         // calls from several files; clearing it is safe only if every owner
         // participated and the linker can replay all their contributions.
         // A pinned store may also contain owners outside this project's cache.
-        if existing_store && !recovery.is_empty() && std::env::var_os("ADEN_STORE").is_none() {
+        let relink_c = pending_recovery
+            || recovery.keys().any(|key| is_c_path(key))
+            || stale_anchors.iter().any(|anchor| {
+                anchor
+                    .rsplit_once('#')
+                    .is_some_and(|(file, _)| is_c_path(file))
+            });
+        if existing_store
+            && (!recovery.is_empty() || relink_c)
+            && std::env::var_os("ADEN_STORE").is_none()
+        {
             let mut refreshed: std::collections::HashSet<&str> = recovery
                 .keys()
                 .filter_map(|key| cache.entries.get(key))
                 .flat_map(|entry| entry.anchors.iter().map(String::as_str))
                 .collect();
             if !refreshed.is_empty() {
-                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
-                store_mutated = true;
-                // Keep each storage transaction bounded even on a forced reparse.
                 for (key, entry) in &cache.entries {
                     if !recovery.contains_key(key) {
                         for anchor in &entry.anchors {
@@ -1473,6 +1506,35 @@ fn cmd_gen_inner(
                         }
                     }
                 }
+            }
+            if relink_c {
+                // A changed or removed C declaration can invalidate a binding
+                // in an unchanged file. Replay the parser's saved callee facts
+                // against the newly indexed candidates.
+                for (key, entry) in &cache.entries {
+                    if !is_c_path(key) || recovery.contains_key(key) {
+                        continue;
+                    }
+                    for anchor in &entry.anchors {
+                        let Some(callees) = storage.get_document(anchor)?.and_then(|mut doc| {
+                            doc.attributes
+                                .remove(aden_parse::c_resolver::C_DIRECT_CALLEES_ATTR)
+                        }) else {
+                            continue;
+                        };
+                        refreshed.insert(anchor);
+                        link_records
+                            .push((anchor.clone(), callees.lines().map(str::to_owned).collect()));
+                        if crate::commands::query::is_test_source_path(key) {
+                            test_anchors.insert(anchor.clone());
+                        }
+                    }
+                }
+            }
+            if !refreshed.is_empty() {
+                ensure_lexicon_invalidated(&mut lexicon_invalidated)?;
+                store_mutated = true;
+                // Keep each storage transaction bounded even on a forced reparse.
                 let mut batch = Vec::with_capacity(256);
                 for anchor in refreshed {
                     batch.push(anchor);
@@ -1624,7 +1686,7 @@ fn cmd_gen_inner(
             trace.count("cochange_pairs", cochange.len());
             super::generation_job::checkpoint("linking", None, None)?;
             trace.stage("linking");
-            let callee_stats = match link_store_edges(
+            let callee_stats = match link_store_edges_with_root(
                 &storage,
                 EdgeRecords {
                     calls: &link_records,
@@ -1640,6 +1702,7 @@ fn cmd_gen_inner(
                     cochange: &cochange,
                     test_anchors: &test_anchors,
                 },
+                Some(&root),
             ) {
                 Ok(stats) => stats,
                 Err(e) => {

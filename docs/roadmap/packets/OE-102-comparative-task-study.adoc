@@ -1,0 +1,68 @@
+:packet-id: OE-102
+:status: proposed
+:priority: P1
+:depends-on: OE-101
+:unlocks: none
+:scope: docs,docs/roadmap/scorecard.adoc
+:issue: none
+:acceptance-version: 1
+:evidence-level: E4
+
+[[oe-102]]
+= OE-102: Comparative task study
+
+== Outcome
+
+Evidence for whether Aden changes task outcomes, reported by task type and
+repository size, with correctness checked independently of speed. This is the
+measurement the program has not yet made and the one that decides any ranking
+claim.
+
+== Current evidence
+
+`docs/companion-assessment.adoc` states there is insufficient evidence to rank
+Aden above other companions and describes the study needed: held-out
+repositories, tasks with known correct answers, at least one ambiguous target,
+one genuinely absent symbol, and one edit during indexing; separate agent and
+human arms; report successful-task latency separately from failure-inclusive
+elapsed time and wasted work. `docs/performance-security-engineering-review.adoc`
+adds the pilot shape: three task types, three fresh-context runs per arm,
+competent native tools versus adaptive Aden.
+
+== Scope
+
+Run the task pilot from <<oe-101>> on held-out repositories for two arms:
+ordinary shell and editor tools alone, and the same tools plus Aden. For agents,
+pin model, prompt, reasoning setting, tool permissions, time, and token budget;
+use fresh contexts and counterbalance order. For people, separate successful
+unaided, assisted, and incomplete attempts. Score patches with hidden tests and
+independent review. Judge actual diff and behavior, blinded where practical.
+
+== Non-goals
+
+No marketing claim. No single aggregate score that hides regressions. No
+weakening of freshness or trust to improve latency. No change to Aden's public
+surfaces.
+
+== Acceptance
+
+* Tasks include tracing a request, finding callers across files, deciding
+  whether deletion is safe, fixing a bug, reviewing a diff, and locating a stale
+  document.
+* Every started run counts toward completion rate; failures and abandoned tasks
+  are reported, not dropped.
+* Results are broken out by task type and repository size, and examples where
+  Aden was slower or wrong are published.
+* The study is repeated on a later release to check stability.
+
+== Failure modes and rollback
+
+A study that pools away task regressions or matches answers by regex instead of
+behavior is invalid. Report it as inconclusive rather than favorable. Roll back
+by withdrawing the claim; the harness from <<oe-101>> remains reusable.
+
+== Completion evidence
+
+The study record with per-task results, arm labels, sample counts, median and
+spread, and the independent scoring method. The program scorecard's "Downstream
+quality" gate cites this record.

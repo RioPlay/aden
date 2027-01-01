@@ -615,6 +615,246 @@ function callbackOwner() { register(() => leaf()); }
 }
 
 #[test]
+fn typescript_immutable_const_function_aliases_link_without_general_propagation() {
+    let src = r#"
+export function runTask(): number { return 42; }
+export function run(): number { return 0; }
+const topAlias = runTask;
+
+const earlyConstAlias = constTask;
+export const constTask = (): number => 7;
+const lateConstAlias = constTask;
+
+let mutableTarget = (): number => 9;
+
+export function direct(): number { return runTask(); }
+export function directDecoyRun(): number { return run(); }
+export function viaLocalConst(): number {
+    const run = runTask;
+    return run();
+}
+export function viaTypedAndWrappedConst(): number {
+    const run: () => number = (runTask) as () => number;
+    return run();
+}
+export function viaTopLevelAlias(): number {
+    return topAlias();
+}
+export function viaNestedBlockAndCallback(): number {
+    const run = runTask;
+    if (true) {
+        return (() => run())();
+    }
+    return 0;
+}
+export function viaConstArrowTarget(): number {
+    const run = constTask;
+    return run();
+}
+export function viaLateTopLevelConstTarget(): number {
+    return lateConstAlias();
+}
+export function viaMutableLet(): number {
+    let run = runTask;
+    return run();
+}
+export function viaMutableVar(): number {
+    var run = runTask;
+    return run();
+}
+export function viaParamDefault(run: () => number = runTask): number {
+    return run();
+}
+export function viaMutableTarget(): number {
+    const run = mutableTarget;
+    return run();
+}
+export function viaChainedAlias(): number {
+    const first = runTask;
+    const second = first;
+    return second();
+}
+export async function viaAwaitWrapper(): Promise<number> {
+    const run = await runTask;
+    return run();
+}
+export function viaShadowedAliasInBlock(other: () => number): number {
+    const run = runTask;
+    {
+        const run = other;
+        run();
+    }
+    return 0;
+}
+export function viaShadowedAliasInCallback(): number {
+    const run = runTask;
+    return ((run: () => number) => run())(() => 0);
+}
+export function viaShadowedTargetParam(runTask: () => number): number {
+    const run = runTask;
+    return run();
+}
+export function viaShadowedTargetLocal(): number {
+    const runTask = (): number => 0;
+    const run = runTask;
+    return run();
+}
+export function viaShadowedTargetNestedFn(): number {
+    function runTask(): number { return 0; }
+    const run = runTask;
+    return run();
+}
+export function viaCallBeforeAlias(): number {
+    const result = run();
+    const run = runTask;
+    return result;
+}
+export function viaAliasBeforeLaterShadow(): number {
+    const run = runTask;
+    const runTask = (): number => 0;
+    return run();
+}
+export function viaSelfTdz(): number {
+    const runTask = runTask;
+    return runTask();
+}
+export function viaEarlyTopLevelConstAlias(): number {
+    return earlyConstAlias();
+}
+export function viaSwitchCase(flag: number): number {
+    switch (flag) {
+        case 1:
+            const run = runTask;
+            return 1;
+        case 2:
+            return run();
+        default:
+            return 0;
+    }
+}
+"#;
+    let docs = crate::typescript_resolver::TypeScriptResolver::new()
+        .extract_documents(src, Path::new("worker.ts"))
+        .unwrap();
+    let calls = |name: &str| symbol_call_listing(&docs, name);
+
+    for caller in [
+        "direct",
+        "viaLocalConst",
+        "viaTypedAndWrappedConst",
+        "viaTopLevelAlias",
+        "viaNestedBlockAndCallback",
+    ] {
+        assert!(
+            calls(caller).contains("edge::calls[runTask]"),
+            "expected {caller} to call runTask; got:\n{}",
+            calls(caller)
+        );
+        assert!(
+            !calls(caller).contains("edge::calls[run]"),
+            "expected {caller} NOT to call decoy run; got:\n{}",
+            calls(caller)
+        );
+    }
+
+    assert!(calls("directDecoyRun").contains("edge::calls[run]"));
+    assert!(!calls("directDecoyRun").contains("edge::calls[runTask]"));
+
+    for caller in ["viaConstArrowTarget", "viaLateTopLevelConstTarget"] {
+        assert!(
+            calls(caller).contains("edge::calls[constTask]"),
+            "expected {caller} to call constTask; got:\n{}",
+            calls(caller)
+        );
+    }
+
+    for non_caller in [
+        "viaMutableLet",
+        "viaMutableVar",
+        "viaParamDefault",
+        "viaChainedAlias",
+        "viaAwaitWrapper",
+        "viaShadowedAliasInBlock",
+        "viaShadowedAliasInCallback",
+        "viaShadowedTargetParam",
+        "viaShadowedTargetLocal",
+        "viaShadowedTargetNestedFn",
+        "viaCallBeforeAlias",
+        "viaAliasBeforeLaterShadow",
+        "viaSelfTdz",
+        "viaSwitchCase",
+    ] {
+        assert!(
+            !calls(non_caller).contains("edge::calls[runTask]"),
+            "expected {non_caller} NOT to call runTask; got:\n{}",
+            calls(non_caller)
+        );
+        assert!(
+            !calls(non_caller).contains("edge::calls[run]"),
+            "expected {non_caller} NOT to call decoy run; got:\n{}",
+            calls(non_caller)
+        );
+    }
+
+    assert!(
+        !calls("viaMutableTarget").contains("edge::calls[mutableTarget]"),
+        "mutable let target must not resolve through const alias"
+    );
+    assert!(
+        !calls("viaEarlyTopLevelConstAlias").contains("edge::calls[constTask]"),
+        "top-level const alias before const target must not resolve"
+    );
+
+    // JavaScript files remain unchanged until JS-specific evidence is added.
+    let js_src = r#"
+export function runTask() { return 42; }
+export function viaLocalConst() {
+    const run = runTask;
+    return run();
+}
+"#;
+    let js_docs = crate::typescript_resolver::TypeScriptResolver::new()
+        .extract_documents(js_src, Path::new("worker.js"))
+        .unwrap();
+    assert!(
+        !symbol_call_listing(&js_docs, "viaLocalConst").contains("edge::calls[runTask]"),
+        "JS const alias resolution should stay off by default"
+    );
+}
+
+#[test]
+fn ts_barrel_reexports_emit_module_attribute_and_skip_type_only_exports() {
+    let src = r#"
+export { runTask, helper as runHelper, type TypeOnly } from './worker';
+export * from './wild';
+export * as ns from './ns';
+export type { Ignored } from './types';
+export type * from './more-types';
+"#;
+    let docs = crate::typescript_resolver::TypeScriptResolver::new()
+        .extract_documents(src, Path::new("src/index.ts"))
+        .unwrap();
+    let module_doc = docs
+        .iter()
+        .find(|d| d.node_type == aden_core::NodeType::Module)
+        .expect("pure barrel file should emit a Module document");
+    let raw = module_doc
+        .attributes
+        .get(crate::typescript_resolver::TS_REEXPORTS_ATTR)
+        .expect("Module document should carry ts_reexports");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "*\t./wild\t*",
+            "ns\t./ns\t*",
+            "runHelper\t./worker\thelper",
+            "runTask\t./worker\trunTask",
+        ]
+    );
+}
+
+#[test]
 fn python_self_method_call_emits_self_prefix() {
     // `self.prepare()` must emit `self.prepare` so the linker re-qualifies it to
     // `Command.prepare` (the zero-FP self path). End-to-end this is what gives

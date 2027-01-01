@@ -24,7 +24,13 @@ pub enum Stage {
     AnchorResolve,
     GraphLoad,
     SourceSpans,
+    GrepDiscovery,
+    GrepScan,
+    FingerprintDiscovery,
+    FingerprintLayout,
 }
+
+const STAGE_COUNT: usize = Stage::FingerprintLayout as usize + 1;
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
 struct StageTotal {
@@ -33,7 +39,7 @@ struct StageTotal {
 }
 
 struct Stats {
-    stages: [StageTotal; 12],
+    stages: [StageTotal; STAGE_COUNT],
     fingerprint_files: u64,
     fingerprint_bytes: u64,
     index_cache_hits: u64,
@@ -47,7 +53,7 @@ impl Stats {
             stages: [StageTotal {
                 calls: 0,
                 elapsed_us: 0,
-            }; 12],
+            }; STAGE_COUNT],
             fingerprint_files: 0,
             fingerprint_bytes: 0,
             index_cache_hits: 0,
@@ -104,6 +110,10 @@ impl Request {
                 "anchor_resolve": stats.stages[Stage::AnchorResolve as usize],
                 "graph_load": stats.stages[Stage::GraphLoad as usize],
                 "source_spans": stats.stages[Stage::SourceSpans as usize],
+                "grep_discovery": stats.stages[Stage::GrepDiscovery as usize],
+                "grep_scan": stats.stages[Stage::GrepScan as usize],
+                "fingerprint_discovery": stats.stages[Stage::FingerprintDiscovery as usize],
+                "fingerprint_layout": stats.stages[Stage::FingerprintLayout as usize],
             },
             "counters": {
                 "fingerprint_scans": stats.stages[Stage::Fingerprint as usize].calls,

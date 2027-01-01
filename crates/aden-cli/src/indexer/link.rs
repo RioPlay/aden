@@ -1,9 +1,12 @@
 // Copyright (c) 2026 RioPlay <rioplay@rioplay.dev>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use aden_parse::c_resolver::{C_FUNCTION_ROLE_ATTR, C_LOCAL_HEADERS_ATTR, CFunctionRole};
+use aden_parse::typescript_resolver::TS_REEXPORTS_ATTR;
 use aden_store::{GraphStorage, StoreError};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 /// Lookup abstraction over the symbol-name index so owned (`Cow`) and borrowed
 /// (`&str`) maps work identically in production linking and unit tests.
@@ -198,6 +201,9 @@ fn resolve_callee<'a, I: NameLookup<'a> + ?Sized>(
     if callee.starts_with("aden://module/") {
         return resolve_anchor_target(callee, name_index);
     }
+    if let Some(import) = callee.strip_prefix("py-import:") {
+        return resolve_python_import(import, caller, name_index);
+    }
     let caller_file = anchor_file(caller);
     let caller_crate = module_from_anchor(caller);
     let pick = |cands: &[&'a str]| pick_local(cands, caller_file, caller_crate);
@@ -274,6 +280,44 @@ fn resolve_callee<'a, I: NameLookup<'a> + ?Sized>(
     None
 }
 
+/// Resolve a Python from-import that generation qualified against the project layout.
+fn resolve_python_import<'a, I: NameLookup<'a> + ?Sized>(
+    import: &str,
+    caller: &str,
+    name_index: &I,
+) -> Option<&'a str> {
+    let (project, _) = anchor_file(caller)?.split_once('/')?;
+    let (path, symbol) = import.split_once('#')?;
+    let package = match path.strip_suffix('/') {
+        Some("") => format!("{project}/__init__.py"),
+        Some(dir) => format!("{project}/{dir}"),
+        None => format!("{project}/{path}"),
+    };
+    find_python_import(&package, !path.ends_with('/'), symbol, name_index)
+}
+
+fn find_python_import<'a, I: NameLookup<'a> + ?Sized>(
+    package: &str,
+    allow_module_file: bool,
+    symbol: &str,
+    name_index: &I,
+) -> Option<&'a str> {
+    let module_file = allow_module_file.then(|| format!("{package}.py"));
+    let mut matches = name_index
+        .get_cands(symbol)?
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            anchor_file(candidate)
+                .is_some_and(|file| file == package || module_file.as_deref() == Some(file))
+                && candidate
+                    .rsplit_once('#')
+                    .is_some_and(|(_, fragment)| fragment == symbol)
+        });
+    let target = matches.next()?;
+    matches.next().is_none().then_some(target)
+}
+
 const TS_EXTENSIONS: [&str; 6] = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"];
 
 fn ts_file_stem(path: &str) -> Option<&str> {
@@ -284,7 +328,10 @@ fn ts_file_stem(path: &str) -> Option<&str> {
 }
 
 fn has_explicit_ts_module_prefix(callee: &str) -> bool {
-    callee.starts_with("./") || callee.starts_with("../") || callee.starts_with('@')
+    callee.starts_with("./")
+        || callee.starts_with("../")
+        || callee.starts_with('@')
+        || callee.starts_with("~/")
 }
 
 fn is_known_ts_external(callee: &str) -> bool {
@@ -374,11 +421,452 @@ fn ts_module_callee<'a, 'b, I: NameLookup<'b> + ?Sized>(
     None
 }
 
+const MAX_TS_REEXPORT_DEPTH: usize = 8;
+const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 4;
+const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+struct TsReexport {
+    exported: String,
+    specifier: String,
+    original: String,
+}
+
+#[derive(Clone, Debug)]
+struct TsConfigPaths {
+    /// Project-relative directory (forward slashes, "" for root) that `paths` targets resolve against.
+    paths_base_dir: String,
+    /// Explicit `compilerOptions.baseUrl` resolved as a project-relative directory, if set.
+    explicit_base_url: Option<String>,
+    /// Ordered `(pattern, targets)` from `compilerOptions.paths`.
+    paths: Vec<(String, Vec<String>)>,
+}
+
+/// Strip JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]`
+/// while preserving string literals.
+fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_string = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                no_comments.push(bytes[i]);
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        no_comments.push(b);
+        i += 1;
+    }
+
+    // Strip trailing commas before `}` or `]` outside strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if b == b'\\' && j + 1 < no_comments.len() {
+                j += 1;
+                out.push(no_comments[j]);
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && matches!(no_comments[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(b);
+        j += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_rel_dir(base: &str, rel: &str) -> Option<String> {
+    let normalized = rel.replace('\\', "/");
+    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn project_relative_dir(path: &Path, project_root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(project_root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(s) => parts.push(s.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn load_tsconfig_paths(
+    config_path: &Path,
+    project_root: &Path,
+    depth: usize,
+    seen: &mut Vec<PathBuf>,
+) -> Option<TsConfigPaths> {
+    let canonical_root = std::fs::canonicalize(project_root).ok()?;
+    load_tsconfig_paths_checked(config_path, &canonical_root, depth, seen)
+        .ok()
+        .flatten()
+}
+
+fn load_tsconfig_paths_checked(
+    config_path: &Path,
+    canonical_root: &Path,
+    depth: usize,
+    seen: &mut Vec<PathBuf>,
+) -> std::io::Result<Option<TsConfigPaths>> {
+    if depth > MAX_TSCONFIG_EXTENDS_DEPTH {
+        return Ok(None);
+    }
+    let canonical_cfg = match std::fs::canonicalize(config_path) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !canonical_cfg.starts_with(canonical_root) || seen.contains(&canonical_cfg) {
+        return Ok(None);
+    }
+    let meta = match std::fs::metadata(&canonical_cfg) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.len() as usize > MAX_TSCONFIG_BYTES {
+        return Ok(None);
+    }
+    seen.push(canonical_cfg.clone());
+
+    let raw = match std::fs::read_to_string(&canonical_cfg) {
+        Ok(raw) => raw,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let cleaned = strip_jsonc(raw.trim_start_matches('\u{feff}'));
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) else {
+        return Ok(None);
+    };
+
+    let Some(cfg_dir_abs) = canonical_cfg.parent() else {
+        return Ok(None);
+    };
+    let Some(cfg_dir_rel) = project_relative_dir(cfg_dir_abs, canonical_root) else {
+        return Ok(None);
+    };
+
+    let mut parent_cfg = None;
+    if let Some(extends) = parsed.get("extends").and_then(|v| v.as_str())
+        && (extends.starts_with("./") || extends.starts_with("../"))
+    {
+        let direct = cfg_dir_abs.join(extends);
+        let candidate = if direct.is_file() {
+            Some(direct)
+        } else {
+            let with_json = cfg_dir_abs.join(format!("{extends}.json"));
+            with_json.is_file().then_some(with_json)
+        };
+        if let Some(parent_path) = candidate {
+            parent_cfg =
+                load_tsconfig_paths_checked(&parent_path, canonical_root, depth + 1, seen)?;
+        }
+    }
+
+    let compiler_opts = parsed.get("compilerOptions").and_then(|v| v.as_object());
+    let own_base_url = compiler_opts
+        .and_then(|o| o.get("baseUrl"))
+        .and_then(|v| v.as_str())
+        .and_then(|base| normalize_rel_dir(&cfg_dir_rel, base));
+
+    let own_paths = compiler_opts
+        .and_then(|o| o.get("paths"))
+        .and_then(|v| v.as_object())
+        .map(|map| {
+            let mut rules: Vec<(String, Vec<String>)> = map
+                .iter()
+                .filter_map(|(pattern, val)| {
+                    let targets: Vec<String> = val
+                        .as_array()?
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect();
+                    (!targets.is_empty()).then_some((pattern.clone(), targets))
+                })
+                .collect();
+            // Sort deterministically: exact matches first, then longest prefix.
+            rules.sort_by(|(a, _), (b, _)| {
+                let a_wild = a.contains('*');
+                let b_wild = b.contains('*');
+                a_wild.cmp(&b_wild).then_with(|| {
+                    let a_prefix = a.split('*').next().unwrap_or(a).len();
+                    let b_prefix = b.split('*').next().unwrap_or(b).len();
+                    b_prefix.cmp(&a_prefix).then_with(|| a.cmp(b))
+                })
+            });
+            rules
+        });
+
+    let explicit_base_url = own_base_url.clone().or_else(|| {
+        parent_cfg
+            .as_ref()
+            .and_then(|p| p.explicit_base_url.clone())
+    });
+
+    let (paths, paths_base_dir) = match own_paths {
+        Some(paths) => {
+            let base = own_base_url
+                .or_else(|| explicit_base_url.clone())
+                .unwrap_or(cfg_dir_rel);
+            (paths, base)
+        }
+        None => match parent_cfg {
+            Some(parent) => {
+                let base = own_base_url.unwrap_or(parent.paths_base_dir);
+                (parent.paths, base)
+            }
+            None => (Vec::new(), explicit_base_url.clone().unwrap_or(cfg_dir_rel)),
+        },
+    };
+
+    if paths.is_empty() && explicit_base_url.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(TsConfigPaths {
+        paths_base_dir,
+        explicit_base_url,
+        paths,
+    }))
+}
+
+impl TsConfigPaths {
+    fn fingerprint(&self) -> String {
+        use std::fmt::Write;
+        let mut buf = String::new();
+        let _ = write!(
+            buf,
+            "b:{}:{}",
+            self.paths_base_dir.len(),
+            self.paths_base_dir
+        );
+        match &self.explicit_base_url {
+            Some(base) => {
+                let _ = write!(buf, "|u:1:{}:{}", base.len(), base);
+            }
+            None => buf.push_str("|u:0"),
+        }
+        let _ = write!(buf, "|p:{}", self.paths.len());
+        for (pattern, targets) in &self.paths {
+            let _ = write!(buf, "|k:{}:{}:{}", pattern.len(), pattern, targets.len());
+            for target in targets {
+                let _ = write!(buf, "|t:{}:{}", target.len(), target);
+            }
+        }
+        aden_core::hash_source(&buf)
+    }
+
+    fn map_specifier(&self, specifier: &str) -> Vec<(String, String)> {
+        let mut mapped = Vec::new();
+        // Match first (most specific) rule in `paths`.
+        for (pattern, targets) in &self.paths {
+            if let Some((prefix, suffix)) = pattern.split_once('*') {
+                // Only single-wildcard patterns are valid in tsconfig `paths`.
+                if suffix.contains('*') {
+                    continue;
+                }
+                if specifier.len() >= prefix.len() + suffix.len()
+                    && specifier.starts_with(prefix)
+                    && specifier.ends_with(suffix)
+                {
+                    let middle = &specifier[prefix.len()..specifier.len() - suffix.len()];
+                    for target in targets {
+                        let replaced = if let Some((tp, ts)) = target.split_once('*') {
+                            format!("{tp}{middle}{ts}")
+                        } else {
+                            target.clone()
+                        };
+                        mapped.push((self.paths_base_dir.clone(), replaced));
+                    }
+                    return mapped;
+                }
+            } else if specifier == pattern {
+                for target in targets {
+                    mapped.push((self.paths_base_dir.clone(), target.clone()));
+                }
+                return mapped;
+            }
+        }
+        if let Some(ref base_url) = self.explicit_base_url {
+            mapped.push((base_url.clone(), specifier.to_string()));
+        }
+        mapped
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TsConfigFingerprints {
+    by_parent: HashMap<PathBuf, String>,
+}
+
+fn is_ts_js_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ts_file_stem(name).is_some())
+}
+
+impl TsConfigFingerprints {
+    /// Resolve effective tsconfig/jsconfig path-alias fingerprints per TS/JS
+    /// source directory under `project_root`. Directories with no applicable
+    /// `paths` / `baseUrl` config are omitted so non-TS and unconfigured repos
+    /// pay zero invalidation overhead.
+    pub(super) fn load<'a>(
+        project_root: &Path,
+        sources: impl IntoIterator<Item = &'a Path>,
+    ) -> std::io::Result<Self> {
+        let mut parents: Vec<&Path> = Vec::new();
+        let mut seen_parents: HashSet<&Path> = HashSet::new();
+        for source in sources {
+            if is_ts_js_path(source)
+                && let Some(parent) = source.parent()
+                && seen_parents.insert(parent)
+            {
+                parents.push(parent);
+            }
+        }
+        if parents.is_empty() {
+            return Ok(Self::default());
+        }
+        let canonical_root = match std::fs::canonicalize(project_root) {
+            Ok(root) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let mut parsed_configs: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut by_parent: HashMap<PathBuf, String> = HashMap::new();
+        for parent in parents {
+            let lookup_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let canonical_parent = match std::fs::canonicalize(lookup_dir) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !canonical_parent.starts_with(&canonical_root) {
+                continue;
+            }
+            let mut cur = canonical_parent.as_path();
+            loop {
+                let candidate = ["tsconfig.json", "jsconfig.json"]
+                    .into_iter()
+                    .map(|name| cur.join(name))
+                    .find(|p| p.is_file());
+                if let Some(cfg_path) = candidate {
+                    let fp = if let Some(cached) = parsed_configs.get(&cfg_path) {
+                        cached.clone()
+                    } else {
+                        let mut seen = Vec::new();
+                        let loaded =
+                            load_tsconfig_paths_checked(&cfg_path, &canonical_root, 0, &mut seen)?
+                                .map(|cfg| cfg.fingerprint());
+                        parsed_configs.insert(cfg_path, loaded.clone());
+                        loaded
+                    };
+                    if let Some(fp) = fp {
+                        by_parent.insert(parent.to_path_buf(), fp);
+                    }
+                    break;
+                }
+                if cur == canonical_root {
+                    break;
+                }
+                let Some(next) = cur.parent() else {
+                    break;
+                };
+                cur = next;
+            }
+        }
+        Ok(Self { by_parent })
+    }
+
+    pub(super) fn for_source(&self, source: &Path) -> Option<&str> {
+        if !is_ts_js_path(source) {
+            return None;
+        }
+        self.by_parent.get(source.parent()?).map(String::as_str)
+    }
+}
+
 /// Paths in module anchors already use forward slashes and include the project.
 #[derive(Default)]
 struct TsFileIndex<'a> {
     by_path: HashMap<&'a str, Vec<&'a str>>,
     by_package: HashMap<&'a str, HashMap<&'a str, Vec<&'a str>>>,
+    reexports: HashMap<&'a str, Vec<TsReexport>>,
+    tsconfig_by_dir: HashMap<String, Option<TsConfigPaths>>,
 }
 
 impl<'a> TsFileIndex<'a> {
@@ -413,6 +901,100 @@ impl<'a> TsFileIndex<'a> {
         index
     }
 
+    fn with_storage_and_root<S: GraphStorage>(
+        anchors: &'a HashSet<String>,
+        storage: &S,
+        project_root: Option<&Path>,
+    ) -> Result<Self, StoreError> {
+        let mut index = Self::new(anchors);
+        // Load static re-exports from TS/JS Module documents (anchors with empty `#` fragment).
+        for anchor in anchors {
+            if anchor
+                .rsplit_once('#')
+                .is_some_and(|(_, sym)| !sym.is_empty())
+            {
+                continue;
+            }
+            let Some(file) = anchor_file(anchor) else {
+                continue;
+            };
+            if ts_file_stem(file).is_none() {
+                continue;
+            }
+            if let Some(doc) = storage.get_document(anchor)?
+                && let Some(raw) = doc.attributes.get(TS_REEXPORTS_ATTR)
+            {
+                let entries: Vec<TsReexport> = raw
+                    .lines()
+                    .filter_map(|line| {
+                        let mut parts = line.splitn(3, '\t');
+                        let exported = parts.next()?.to_string();
+                        let specifier = parts.next()?.to_string();
+                        let original = parts.next()?.to_string();
+                        (!exported.is_empty() && !specifier.is_empty() && !original.is_empty())
+                            .then_some(TsReexport {
+                                exported,
+                                specifier,
+                                original,
+                            })
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    index.reexports.insert(file, entries);
+                }
+            }
+        }
+
+        // Load nearest tsconfig.json / jsconfig.json per TS source directory.
+        if let Some(root) = project_root {
+            let mut parsed_configs: HashMap<PathBuf, Option<TsConfigPaths>> = HashMap::new();
+            let mut dirs: Vec<String> = index
+                .by_path
+                .keys()
+                .filter_map(|file| {
+                    let (_, rel_file) = file.split_once('/')?;
+                    let dir = rel_file.rsplit_once('/').map_or("", |(d, _)| d);
+                    Some(dir.to_string())
+                })
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            for dir in dirs {
+                let mut cur = dir.as_str();
+                let mut found = None;
+                loop {
+                    let abs_dir = if cur.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(cur)
+                    };
+                    let candidate = ["tsconfig.json", "jsconfig.json"]
+                        .into_iter()
+                        .map(|name| abs_dir.join(name))
+                        .find(|p| p.is_file());
+                    if let Some(cfg_path) = candidate {
+                        found = parsed_configs
+                            .entry(cfg_path.clone())
+                            .or_insert_with(|| {
+                                let mut seen = Vec::new();
+                                load_tsconfig_paths(&cfg_path, root, 0, &mut seen)
+                            })
+                            .clone();
+                        break;
+                    }
+                    match cur.rsplit_once('/') {
+                        Some((parent, _)) => cur = parent,
+                        None if !cur.is_empty() => cur = "",
+                        None => break,
+                    }
+                }
+                index.tsconfig_by_dir.insert(dir, found);
+            }
+        }
+
+        Ok(index)
+    }
+
     fn resolve(
         &self,
         specifier: &str,
@@ -420,18 +1002,160 @@ impl<'a> TsFileIndex<'a> {
         caller_file: &str,
         is_callable: &mut impl FnMut(&'a str) -> Result<bool, StoreError>,
     ) -> Result<Option<&'a str>, StoreError> {
+        let mut visited = Vec::new();
+        self.resolve_specifier(specifier, symbol, caller_file, is_callable, 0, &mut visited)
+    }
+
+    fn resolve_candidate_file(&self, candidate: &str) -> Option<&'a str> {
+        if let Some((&file, _)) = self.by_path.get_key_value(candidate) {
+            return Some(file);
+        }
+        inferred_ts_paths(candidate)
+            .find_map(|path| self.by_path.get_key_value(path.as_str()).map(|(&k, _)| k))
+    }
+
+    fn resolve_in_file(
+        &self,
+        target_file: &'a str,
+        symbol: &str,
+        is_callable: &mut impl FnMut(&'a str) -> Result<bool, StoreError>,
+        depth: usize,
+        visited: &mut Vec<(&'a str, String)>,
+    ) -> Result<Option<&'a str>, StoreError> {
+        if let Some(anchors) = self.by_path.get(target_file)
+            && let Some(direct) =
+                pick_imported_symbol(anchors.iter().copied(), symbol, is_callable)?
+        {
+            return Ok(Some(direct));
+        }
+
+        if depth >= MAX_TS_REEXPORT_DEPTH
+            || visited
+                .iter()
+                .any(|(file, sym)| *file == target_file && sym == symbol)
+        {
+            return Ok(None);
+        }
+        let Some(reexports) = self.reexports.get(target_file) else {
+            return Ok(None);
+        };
+        visited.push((target_file, symbol.to_string()));
+
+        // Pass 1: explicit named or namespace re-exports take precedence over `export *`.
+        let mut named_match: Option<&'a str> = None;
+        let mut saw_named_rule = false;
+        for re in reexports {
+            if re.exported == "*" {
+                continue;
+            }
+            let next_symbol = if re.exported == symbol && re.original != "*" {
+                Some(re.original.clone())
+            } else if let Some(rest) = symbol
+                .strip_prefix(re.exported.as_str())
+                .and_then(|s| s.strip_prefix('.'))
+            {
+                if re.original == "*" {
+                    Some(rest.to_string())
+                } else {
+                    Some(format!("{}.{rest}", re.original))
+                }
+            } else {
+                None
+            };
+            let Some(next_sym) = next_symbol else {
+                continue;
+            };
+            saw_named_rule = true;
+            if let Some(hit) = self.resolve_specifier(
+                &re.specifier,
+                &next_sym,
+                target_file,
+                is_callable,
+                depth + 1,
+                visited,
+            )? {
+                if named_match.is_some_and(|prev| prev != hit) {
+                    visited.pop();
+                    return Ok(None);
+                }
+                named_match = Some(hit);
+            }
+        }
+        if saw_named_rule {
+            visited.pop();
+            return Ok(named_match);
+        }
+
+        // Pass 2: wildcard `export * from '...'` — link only when unambiguous.
+        let mut star_match: Option<&'a str> = None;
+        for re in reexports {
+            if re.exported != "*" {
+                continue;
+            }
+            if let Some(hit) = self.resolve_specifier(
+                &re.specifier,
+                symbol,
+                target_file,
+                is_callable,
+                depth + 1,
+                visited,
+            )? {
+                if star_match.is_some_and(|prev| prev != hit) {
+                    visited.pop();
+                    return Ok(None);
+                }
+                star_match = Some(hit);
+            }
+        }
+        visited.pop();
+        Ok(star_match)
+    }
+
+    fn resolve_specifier(
+        &self,
+        specifier: &str,
+        symbol: &str,
+        caller_file: &str,
+        is_callable: &mut impl FnMut(&'a str) -> Result<bool, StoreError>,
+        depth: usize,
+        visited: &mut Vec<(&'a str, String)>,
+    ) -> Result<Option<&'a str>, StoreError> {
         if specifier.starts_with("./") || specifier.starts_with("../") {
             let Some(path) = relative_ts_path(caller_file, specifier) else {
                 return Ok(None);
             };
             // Choose the module before looking for its exports. A missing
             // symbol cannot make a lower-priority file shadow the first one.
-            let Some(anchors) = self.by_path.get(path.as_str()).or_else(|| {
-                inferred_ts_paths(&path).find_map(|candidate| self.by_path.get(candidate.as_str()))
-            }) else {
+            let Some(target_file) = self.resolve_candidate_file(&path) else {
                 return Ok(None);
             };
-            return pick_imported_symbol(anchors.iter().copied(), symbol, is_callable);
+            return self.resolve_in_file(target_file, symbol, is_callable, depth, visited);
+        }
+
+        // Try nearest tsconfig.json / jsconfig.json `paths` and `baseUrl`.
+        if let Some((project, rel_file)) = caller_file.split_once('/') {
+            let dir = rel_file.rsplit_once('/').map_or("", |(d, _)| d);
+            if let Some(Some(tsconfig)) = self.tsconfig_by_dir.get(dir) {
+                for (base_dir, mapped_rel) in tsconfig.map_specifier(specifier) {
+                    let Some(joined) = normalize_rel_dir(&base_dir, &mapped_rel) else {
+                        continue;
+                    };
+                    let anchored = if joined.is_empty() {
+                        project.to_string()
+                    } else {
+                        format!("{project}/{joined}")
+                    };
+                    if let Some(target_file) = self.resolve_candidate_file(&anchored) {
+                        return self.resolve_in_file(
+                            target_file,
+                            symbol,
+                            is_callable,
+                            depth,
+                            visited,
+                        );
+                    }
+                }
+            }
         }
 
         let package_path = if specifier.starts_with('@') {
@@ -458,7 +1182,20 @@ impl<'a> TsFileIndex<'a> {
             .filter_map(|path| self.by_path.get(*path))
             .flatten()
             .copied();
-        pick_imported_symbol(anchors, symbol, is_callable)
+        if let Some(direct) = pick_imported_symbol(anchors, symbol, is_callable)? {
+            return Ok(Some(direct));
+        }
+        // Follow barrel re-exports from matched package entry files.
+        let mut target: Option<&'a str> = None;
+        for file in paths {
+            if let Some(hit) = self.resolve_in_file(file, symbol, is_callable, depth, visited)? {
+                if target.is_some_and(|prev| prev != hit) {
+                    return Ok(None);
+                }
+                target = Some(hit);
+            }
+        }
+        Ok(target)
     }
 }
 
@@ -680,6 +1417,174 @@ fn resolve_callee_with_files<'a, I: NameLookup<'a> + ?Sized>(
         }
     }
     Ok(resolve_callee(callee, caller, name_index))
+}
+
+#[derive(Default)]
+struct CLinkEvidence {
+    role: Option<CFunctionRole>,
+    start_byte: Option<usize>,
+    file: String,
+    headers: Vec<String>,
+}
+
+/// Retain only the C linkage facts from a candidate document.
+fn load_c_link_evidence<'a>(
+    storage: &impl GraphStorage,
+    cache: &mut HashMap<&'a str, CLinkEvidence>,
+    anchor: &'a str,
+) -> Result<(), StoreError> {
+    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(anchor) {
+        let evidence =
+            storage
+                .get_document(anchor)?
+                .map_or_else(CLinkEvidence::default, |mut doc| {
+                    let file = doc.attributes.remove("source_file").unwrap_or_default();
+                    let headers = doc
+                        .attributes
+                        .get(C_LOCAL_HEADERS_ATTR)
+                        .into_iter()
+                        .flat_map(|paths| paths.lines())
+                        .filter_map(|header| c_header_path(&file, header))
+                        .collect();
+                    CLinkEvidence {
+                        role: (doc.node_type == aden_core::NodeType::Function).then(|| {
+                            CFunctionRole::from_attribute(
+                                doc.attributes
+                                    .get(C_FUNCTION_ROLE_ATTR)
+                                    .map_or("", String::as_str),
+                            )
+                        }),
+                        start_byte: doc.source_span.map(|span| span.start_byte),
+                        file,
+                        headers,
+                    }
+                });
+        entry.insert(evidence);
+    }
+    Ok(())
+}
+
+/// Interpret a direct quoted include relative to the indexed source file.
+fn c_header_path(file: &str, include: &str) -> Option<String> {
+    let mut parts: Vec<_> = file
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.split('/').collect())
+        .unwrap_or_default();
+    for part in include.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn c_source_file(anchor: &str) -> Option<&str> {
+    let file = anchor_file(anchor)?;
+    is_c_path(file).then_some(file)
+}
+
+pub(super) fn is_c_path(file: &str) -> bool {
+    file.ends_with(".c") || file.ends_with(".h")
+}
+
+/// Prefer a caller-local symbol. Promote an external declaration only when the
+/// indexed project has one ordinary matching definition and no conflicting evidence.
+fn resolve_c_call<'a>(
+    storage: &impl GraphStorage,
+    cache: &mut HashMap<&'a str, CLinkEvidence>,
+    caller: &'a str,
+    candidates: &[&'a str],
+    fallback: Option<&'a str>,
+) -> Result<Option<&'a str>, StoreError> {
+    let Some(caller_file) = c_source_file(caller) else {
+        return Ok(fallback);
+    };
+    if let [candidate] = candidates {
+        if c_source_file(candidate).is_some_and(|file| file != caller_file && file.ends_with(".c"))
+        {
+            load_c_link_evidence(storage, cache, candidate)?;
+            if matches!(
+                cache[candidate].role,
+                Some(CFunctionRole::Internal | CFunctionRole::PossiblyInternal)
+            ) {
+                return Ok(None);
+            }
+        }
+        return Ok(fallback);
+    }
+    let c_files: Vec<_> = candidates
+        .iter()
+        .copied()
+        .filter_map(|anchor| c_source_file(anchor).map(|file| (anchor, file)))
+        .collect();
+    if c_files.is_empty() {
+        return Ok(fallback);
+    }
+    load_c_link_evidence(storage, cache, caller)?;
+    for (anchor, _) in &c_files {
+        load_c_link_evidence(storage, cache, anchor)?;
+    }
+    let caller_evidence = &cache[caller];
+    let functions: Vec<_> = c_files
+        .into_iter()
+        .filter_map(|(anchor, file)| cache[anchor].role.map(|role| (anchor, file, role)))
+        .collect();
+    let local = functions.iter().find(|(_, file, _)| *file == caller_file);
+    let local_anchor = local.map(|(anchor, _, _)| *anchor);
+    if local.is_some_and(|(_, _, role)| *role != CFunctionRole::Declaration) {
+        return Ok(local_anchor);
+    }
+    let mut visible_headers = functions.iter().filter(|(anchor, file, _)| {
+        file.ends_with(".h") && caller_evidence.headers.contains(&cache[*anchor].file)
+    });
+    let visible_header = visible_headers.next();
+    if visible_headers.next().is_some() {
+        return Ok(local_anchor);
+    }
+    let visible_declaration = match visible_header {
+        Some(&(header, _, CFunctionRole::Declaration)) => Some(header),
+        Some(&(header, _, CFunctionRole::Internal)) => return Ok(local_anchor.or(Some(header))),
+        Some(_) => return Ok(local_anchor),
+        None => None,
+    };
+    let known_declaration = local_anchor.or(visible_declaration);
+    if functions.iter().any(|(_, _, role)| {
+        matches!(
+            role,
+            CFunctionRole::Uncertain | CFunctionRole::PossiblyInternal
+        )
+    }) {
+        return Ok(known_declaration);
+    }
+    let mut bodies = functions.iter().filter(|(anchor, _, role)| {
+        *role == CFunctionRole::Definition
+            && !functions.iter().any(|(header, file, header_role)| {
+                *header_role == CFunctionRole::Internal
+                    && file.ends_with(".h")
+                    && cache[*anchor].headers.contains(&cache[*header].file)
+            })
+    });
+    let Some(&(body, _, _)) = bodies.next() else {
+        return Ok(known_declaration);
+    };
+    if bodies.next().is_some() {
+        return Ok(known_declaration);
+    }
+    let declared_here = local_anchor.is_some_and(|anchor| {
+        cache[anchor]
+            .start_byte
+            .zip(caller_evidence.start_byte)
+            .is_some_and(|(declaration, caller)| declaration < caller)
+    });
+    if declared_here || visible_declaration.is_some() {
+        Ok(Some(body))
+    } else {
+        Ok(known_declaration)
+    }
 }
 
 /// Disambiguate candidate anchors by locality: a unique candidate wins
@@ -1197,9 +2102,18 @@ fn build_symbol_name_index(anchors: &HashSet<String>) -> HashMap<Cow<'_, str>, V
 /// - Mentions (Wave 2): backtick prose mentions (`doc_mentions` records)
 ///   become doc --Mentions--> symbol edges, only when the name resolves to
 ///   exactly ONE code symbol.
+#[cfg(test)]
 pub(crate) fn link_store_edges<S: GraphStorage>(
     storage: &S,
     records: EdgeRecords<'_>,
+) -> Result<CalleeStats, Box<dyn std::error::Error>> {
+    link_store_edges_with_root(storage, records, None)
+}
+
+pub(crate) fn link_store_edges_with_root<S: GraphStorage>(
+    storage: &S,
+    records: EdgeRecords<'_>,
+    project_root: Option<&Path>,
 ) -> Result<CalleeStats, Box<dyn std::error::Error>> {
     // Destructure back into the original per-kind bindings so the linking body
     // below is unchanged; only the call surface collapsed to one struct.
@@ -1239,7 +2153,7 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         .iter()
         .any(|(caller, _)| anchor_file(caller).and_then(ts_file_stem).is_some())
     {
-        TsFileIndex::new(&anchors)
+        TsFileIndex::with_storage_and_root(&anchors, storage, project_root)?
     } else {
         TsFileIndex::default()
     };
@@ -1367,19 +2281,37 @@ pub(crate) fn link_store_edges<S: GraphStorage>(
         Ok(target)
     };
     let mut callee_stats = CalleeStats::default();
+    let mut c_link_evidence = HashMap::new();
+    // Pinned stores can contain owners outside this generation's cache and
+    // cannot replace all affected outgoing C edges safely.
+    let link_c = std::env::var_os("ADEN_STORE").is_none();
     for (anchor, callees) in link_records {
         for callee in callees {
-            let mut resolved = resolve_callee_with_files(
-                callee,
-                anchor,
-                &name_index,
-                &ts_files,
-                &mut is_callable,
-            )?;
-            if resolved.is_none() {
-                resolved =
-                    resolve_type_alias_callee(callee, anchor, &name_index, &mut lookup_type_alias)?;
-            }
+            let resolved = if link_c && c_source_file(anchor).is_some() && is_plain_ident(callee) {
+                resolve_c_call(
+                    storage,
+                    &mut c_link_evidence,
+                    anchor,
+                    name_index.get_cands(callee).unwrap_or_default(),
+                    resolve_callee(callee, anchor, &name_index),
+                )?
+            } else {
+                match resolve_callee_with_files(
+                    callee,
+                    anchor,
+                    &name_index,
+                    &ts_files,
+                    &mut is_callable,
+                )? {
+                    Some(target) => Some(target),
+                    None => resolve_type_alias_callee(
+                        callee,
+                        anchor,
+                        &name_index,
+                        &mut lookup_type_alias,
+                    )?,
+                }
+            };
             match resolved {
                 Some(target) if target != anchor.as_str() => {
                     callee_stats.resolved += 1;

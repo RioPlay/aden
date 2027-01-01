@@ -41,7 +41,8 @@ verification cost. Keep the simpler path available for smaller questions.
 For example, an incorrect caller can misdirect a change even on a fresh graph.
 Test shadowing and aliases before optimizing the cost of serving that answer.
 For a text lookup, compare a direct search with the cost and benefit of adding
-symbol evidence. See <<program-scorecard>> for outcome measures.
+symbol evidence. See link:../companion-assessment.adoc[the companion workflow assessment]
+for examples and <<program-scorecard>> for outcome measures.
 
 These objectives guide selection within the existing dependencies. The dated
 sequence below records the program baseline. Consult the packet and linked
@@ -59,34 +60,40 @@ A landed change is not done until its promised outcome is measured.
 
 == Active sequence
 
+The program baseline below is complete: every packet it names is `done`.
+Milestone 2 (outcome evaluation) is proposed and not yet admitted.
+
 [source,text]
 ----
-AP-000
-  +-> LG-101 +-> AP-101A +-> AP-102/AP-103/AP-104/AP-105/AP-106
-  |                         +-> AP-101B +-> AP-107
-  +-> LG-103
-  +-> LG-105
+AP-000                                                  [done]
+  +-> LG-101 +-> AP-101A +-> AP-102/AP-103/AP-104/AP-105/AP-106  [done]
+  |                         +-> AP-101B +-> AP-107                [done]
+  +-> LG-103                                              [done]
+  +-> LG-105                                              [done]
 
-AP-101A +-> DX-101/DX-102/DX-103 +-> AP-107
-AP-107 +-> Milestone 2: outcome evaluation
+AP-101A +-> DX-101/DX-102/DX-103 +-> AP-107               [done]
+
+AP-107 +-> OE-101 +-> OE-102          [Milestone 2: proposed]
 ----
 
-Only packets with `:status: ready` may be claimed. A claim is valid only when
-the matching GitHub issue has one assignee and an unexpired lease.
+Only packets with `:status: ready` may be claimed. Record the claim lease in the
+linked GitHub issue when present, or in the packet delivery or active session
+record otherwise. The Milestone 2 packets are `proposed` pending admission.
 
-== Active packet
+== Completed packets
+
+Every packet in the baseline above is `done`. They are listed here as the
+program record; their evidence lives in each packet's "Completion evidence"
+section and in <<program-scorecard>>.
+
+=== Program control and governance
 
 * <<ap-000>> — minimal execution control plane
-
-== Next packets
-
-These become `ready` after AP-000 lands and is measured.
-
 * <<lg-101>> — public compatibility and versioning policy
 * <<lg-103>> — maintainer continuity and ownership
 * <<lg-105>> — roadmap source-of-truth migration
 
-== Locked packets
+=== Trust foundation (Milestone 1)
 
 * <<ap-101a>> / <<ap-101b>> — Context Receipt schema and conformance
 * <<ap-102>> — unified coverage accounting
@@ -95,9 +102,22 @@ These become `ready` after AP-000 lands and is measured.
 * <<ap-105>> — result and exit semantics
 * <<ap-106>> — CLI/MCP/documentation parity
 * <<ap-107>> — trust integration gate
+
+=== Developer and agent experience
+
 * <<dx-101>> — symbol resolution
 * <<dx-102>> — MCP agent contract
 * <<dx-103>> — golden onboarding journeys
+
+== Milestone 2: outcome evaluation (proposed)
+
+Milestone 1 established that the trust foundation works. Milestone 2 measures
+the outcome the product promises: whether a person or agent reaches a correct
+decision with less total work. These packets are `proposed`; they become
+claimable only after admission and once their dependencies are measured.
+
+* <<oe-101>> — outcome evaluation harness
+* <<oe-102>> — comparative task study
 
 See <<execution-protocol>> for claim and review rules and <<program-scorecard>>
 for milestone gates. Run `python3 scripts/validate_roadmap.py` after edits.

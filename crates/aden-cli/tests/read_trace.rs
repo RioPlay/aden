@@ -115,6 +115,124 @@ fn spans_are_loaded_only_for_results_that_use_symbols() {
 }
 
 #[test]
+fn grep_trace_distinguishes_text_work_from_fingerprinting() {
+    let fixture = Fixture::new();
+    assert!(fixture.run(&["gen", "."], false, false).status.success());
+
+    // Warm root literal grep shares the single fingerprint pass (no separate
+    // grep discovery or file-scan pass when there are no grep-only secret files).
+    for (args, grep_discovery, grep_scan) in [
+        (vec!["grep", "trace_fixture", ".", "--json"], 0, 0),
+        (vec!["grep", "trace_fixture", "lib.rs", "--json"], 0, 1),
+        (
+            vec!["grep", "trace_fixture", ".", "--regex", "--json"],
+            1,
+            1,
+        ),
+    ] {
+        let plain = fixture.run(&args, false, false);
+        let traced = fixture.run(&args, true, false);
+        let stages = &trace(&traced)["stages"];
+        assert!(plain.status.success());
+        assert!(plain.stderr.is_empty());
+        assert_eq!(plain.stdout, traced.stdout);
+        assert_eq!(
+            stages["grep_discovery"]["calls"], grep_discovery,
+            "{args:?}"
+        );
+        assert_eq!(stages["grep_scan"]["calls"], grep_scan, "{args:?}");
+        assert_eq!(stages["fingerprint_discovery"]["calls"], 1, "{args:?}");
+        assert_eq!(stages["fingerprint_layout"]["calls"], 1, "{args:?}");
+        assert_eq!(
+            trace(&traced)["counters"]["fingerprint_scans"],
+            1,
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn shared_warm_grep_detects_same_size_restored_mtime_edit_in_streamed_file() {
+    let fixture = Fixture::new();
+    let large = fixture.root.path().join("large.rs");
+    let mut content = format!("// {}\n", "s".repeat(1024 * 1024 + 128)); // > 1 MiB
+    content.push_str("pub fn alpha_streamed_symbol() {}\n");
+    std::fs::write(&large, &content).unwrap();
+
+    assert!(fixture.run(&["gen", "."], false, false).status.success());
+    let before = fixture.run(
+        &["grep", "alpha_streamed_symbol", ".", "--json"],
+        true,
+        false,
+    );
+    let before_json: Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(before_json["total"], 1);
+    assert_eq!(before_json["freshness"], "current");
+    assert!(
+        before_json["matches"][0]["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("#alpha_streamed_symbol")
+    );
+    let before_rev = before_json["context_receipt"]["graph_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before_trace = trace(&before);
+    assert_eq!(before_trace["stages"]["grep_discovery"]["calls"], 0);
+    assert_eq!(before_trace["stages"]["grep_scan"]["calls"], 0);
+    assert_eq!(before_trace["counters"]["fingerprint_scans"], 1);
+
+    // Equal-size edit with exact mtime preserved on the >1 MiB streamed file.
+    let mtime = std::fs::metadata(&large).unwrap().modified().unwrap();
+    let edited = content.replace("alpha_streamed_symbol", "bravo_streamed_symbol");
+    assert_eq!(edited.len(), content.len());
+    std::fs::write(&large, &edited).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    // First verify frozen mode sees the new text hit AND reports lagging/frozen.
+    let frozen = Command::new(env!("CARGO_BIN_EXE_aden"))
+        .args(["grep", "bravo_streamed_symbol", ".", "--json"])
+        .current_dir(fixture.root.path())
+        .env("ADEN_DATA_DIR", fixture.data.path())
+        .env("ADEN_SKIP_AUTO_GEN", "1")
+        .env_remove("ADEN_STORE")
+        .output()
+        .unwrap();
+    assert!(frozen.status.success());
+    let frozen_json: Value = serde_json::from_slice(&frozen.stdout).unwrap();
+    assert_eq!(frozen_json["total"], 1);
+    assert_ne!(frozen_json["freshness"], "current");
+    assert_eq!(frozen_json["context_receipt"]["refresh_cause"], "frozen");
+
+    // Normal mode must auto-refresh, update revision, and attribute the new anchor.
+    let after = fixture.run(
+        &["grep", "bravo_streamed_symbol", ".", "--json"],
+        false,
+        false,
+    );
+    assert!(after.status.success());
+    let after_json: Value = serde_json::from_slice(&after.stdout).unwrap();
+    assert_eq!(after_json["total"], 1);
+    assert_eq!(after_json["freshness"], "current");
+    assert_ne!(
+        after_json["context_receipt"]["graph_revision"].as_str(),
+        Some(before_rev.as_str())
+    );
+    assert!(
+        after_json["matches"][0]["anchor"]
+            .as_str()
+            .unwrap()
+            .ends_with("#bravo_streamed_symbol")
+    );
+}
+
+#[test]
 fn disabled_trace_leaves_source_output_and_stderr_unchanged() {
     let fixture = Fixture::new();
     let plain = fixture.run(&["read", "lib.rs"], false, false);

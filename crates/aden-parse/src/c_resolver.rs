@@ -13,8 +13,44 @@ use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
 use aden_core::{Block, Document, NodeType, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+
+pub const C_FUNCTION_ROLE_ATTR: &str = "c_function_role";
+pub const C_LOCAL_HEADERS_ATTR: &str = "c_local_headers";
+pub const C_DIRECT_CALLEES_ATTR: &str = "c_direct_callees";
+
+/// Source-level evidence used by the C call linker.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CFunctionRole {
+    Definition,
+    Declaration,
+    Internal,
+    PossiblyInternal,
+    Uncertain,
+}
+
+impl CFunctionRole {
+    pub fn from_attribute(value: &str) -> Self {
+        match value {
+            "definition" => Self::Definition,
+            "declaration" => Self::Declaration,
+            "internal" => Self::Internal,
+            "possibly_internal" => Self::PossiblyInternal,
+            _ => Self::Uncertain,
+        }
+    }
+
+    fn attribute(self) -> &'static str {
+        match self {
+            Self::Definition => "definition",
+            Self::Declaration => "declaration",
+            Self::Internal => "internal",
+            Self::PossiblyInternal => "possibly_internal",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
 
 /// Deep C extractor.
 pub struct CResolver;
@@ -67,9 +103,26 @@ impl LanguageExtractor for CResolver {
             non_function_bindings: &non_function_bindings,
         };
 
+        let mut functions = HashMap::<&str, CFunctionEvidence>::new();
+        for sym in symbols.iter().filter(|sym| sym.kind == NodeType::Function) {
+            let evidence = functions.entry(&sym.name).or_default();
+            evidence.bodies += usize::from(sym.node.kind() == "function_definition");
+            let role = function_role(sym.node, source, file_name.ends_with(".h"));
+            evidence.internal |= role == CFunctionRole::Internal;
+            evidence.uncertain |= role == CFunctionRole::Uncertain;
+            evidence.has_static |= has_static(sym.node, source);
+        }
+
         let mut docs = Vec::new();
         for sym in &symbols {
-            if let Some(doc) = emit_c_symbol(
+            let evidence = (sym.kind == NodeType::Function).then(|| &functions[sym.name.as_str()]);
+            let has_body = sym.node.kind() == "function_definition";
+            // A prototype and body in one file share an anchor. Keep the body
+            // regardless of where the redundant declaration appears.
+            if !has_body && evidence.is_some_and(|evidence| evidence.bodies == 1) {
+                continue;
+            }
+            if let Some(mut doc) = emit_c_symbol(
                 file_source,
                 sym,
                 source,
@@ -78,7 +131,55 @@ impl LanguageExtractor for CResolver {
                 &module_name,
                 file_name,
             ) {
+                if let Some(evidence) = evidence {
+                    let role = evidence.role(has_body);
+                    doc.attributes
+                        .insert(C_FUNCTION_ROLE_ATTR.to_owned(), role.attribute().to_owned());
+                    let headers = context
+                        .includes
+                        .iter()
+                        .filter(|include| {
+                            include.direct && include.start_byte < sym.node.start_byte()
+                        })
+                        .map(|include| include.path.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !headers.is_empty() {
+                        doc.attributes
+                            .insert(C_LOCAL_HEADERS_ATTR.to_owned(), headers);
+                    }
+                }
                 docs.push(doc);
+            }
+        }
+
+        // Conditional bodies share an anchor. Cold linking sees them all,
+        // but the store retains one document, so each variant must carry the
+        // same callee names for later incremental replay.
+        let mut branch_callees = HashMap::<String, BTreeSet<String>>::new();
+        for doc in &docs {
+            let Some((_, name)) = doc.anchor.rsplit_once('#') else {
+                continue;
+            };
+            if functions
+                .get(name)
+                .is_some_and(|evidence| evidence.bodies > 1)
+                && let Some(callees) = doc.attributes.get(C_DIRECT_CALLEES_ATTR)
+            {
+                branch_callees
+                    .entry(doc.anchor.clone())
+                    .or_default()
+                    .extend(callees.lines().map(str::to_owned));
+            }
+        }
+        let branch_callees: HashMap<_, _> = branch_callees
+            .into_iter()
+            .map(|(anchor, callees)| (anchor, callees.into_iter().collect::<Vec<_>>().join("\n")))
+            .collect();
+        for doc in &mut docs {
+            if let Some(callees) = branch_callees.get(&doc.anchor) {
+                doc.attributes
+                    .insert(C_DIRECT_CALLEES_ATTR.to_owned(), callees.clone());
             }
         }
 
@@ -89,6 +190,32 @@ impl LanguageExtractor for CResolver {
 struct CInclude {
     path: String,
     is_system: bool,
+    direct: bool,
+    start_byte: usize,
+}
+
+#[derive(Default)]
+struct CFunctionEvidence {
+    bodies: usize,
+    internal: bool,
+    uncertain: bool,
+    has_static: bool,
+}
+
+impl CFunctionEvidence {
+    fn role(&self, has_body: bool) -> CFunctionRole {
+        if self.has_static && (self.uncertain || self.bodies > 1) {
+            CFunctionRole::PossiblyInternal
+        } else if self.uncertain || self.bodies > 1 {
+            CFunctionRole::Uncertain
+        } else if self.internal {
+            CFunctionRole::Internal
+        } else if has_body {
+            CFunctionRole::Definition
+        } else {
+            CFunctionRole::Declaration
+        }
+    }
 }
 
 struct CFileContext<'a> {
@@ -187,6 +314,83 @@ fn walk_translation_unit<'a>(
 fn extract_function_name(node: tree_sitter::Node, source: &str) -> Option<String> {
     let declarator = node.child_by_field_name("declarator")?;
     find_declarator_name(declarator, source)
+}
+
+/// Recognize ordinary file-scope function declarations and definitions.
+fn function_role(node: tree_sitter::Node<'_>, source: &str, header: bool) -> CFunctionRole {
+    let Some(parent) = node.parent() else {
+        return CFunctionRole::Uncertain;
+    };
+    let has_body = node.kind() == "function_definition";
+    if node.has_error()
+        || (parent.kind() != "translation_unit" && !(header && is_header_guard(parent, source)))
+    {
+        return CFunctionRole::Uncertain;
+    }
+    if has_static(node, source) {
+        return CFunctionRole::Internal;
+    }
+    // Attributed and inline functions can have different linkage or symbol
+    // names. A header body can be instantiated in multiple translation units.
+    let special = |part: tree_sitter::Node<'_>| {
+        let kind = part.kind();
+        (kind == "storage_class_specifier" && node_text(part, source) != "extern")
+            || kind.contains("attribute")
+            || kind.contains("asm")
+            || kind.contains("declspec")
+    };
+    let mut cursor = node.walk();
+    if (has_body && header)
+        || node.named_children(&mut cursor).any(special)
+        || std::iter::successors(node.child_by_field_name("declarator"), |part| {
+            inner_declarator(*part)
+        })
+        .any(|part| {
+            let mut cursor = part.walk();
+            part.named_children(&mut cursor).any(special)
+        })
+    {
+        return CFunctionRole::Uncertain;
+    }
+    if has_body {
+        CFunctionRole::Definition
+    } else {
+        CFunctionRole::Declaration
+    }
+}
+
+fn has_static(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(|child| {
+        child.kind() == "storage_class_specifier" && node_text(child, source) == "static"
+    })
+}
+
+/// Recognize the conventional outer #ifndef / #define header guard.
+fn is_header_guard(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    if node.kind() != "preproc_ifdef"
+        || node
+            .parent()
+            .is_none_or(|parent| parent.kind() != "translation_unit")
+        || node
+            .child(0)
+            .is_none_or(|directive| directive.kind() != "#ifndef")
+        || node.child_by_field_name("alternative").is_some()
+    {
+        return false;
+    }
+    let Some(guard) = node.child_by_field_name("name") else {
+        return false;
+    };
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| *child != guard && child.kind() != "comment")
+        .is_some_and(|define| {
+            define.kind() == "preproc_def"
+                && define
+                    .child_by_field_name("name")
+                    .is_some_and(|name| node_text(name, source) == node_text(guard, source))
+        })
 }
 
 /// Extract name + kind from a declaration node (prototype, struct, enum, etc.).
@@ -351,12 +555,14 @@ fn find_declarator_name(node: tree_sitter::Node, source: &str) -> Option<String>
 fn extract_include(node: tree_sitter::Node, source: &str, includes: &mut Vec<CInclude>) {
     let mut path_str = None;
     let mut is_system = false;
+    let mut is_quoted = false;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
             "string_literal" => {
                 let raw = node_text(child, source).trim();
                 path_str = Some(raw.trim_matches('"').to_string());
+                is_quoted = true;
             }
             "system_lib_string" => {
                 let raw = node_text(child, source).trim();
@@ -371,7 +577,17 @@ fn extract_include(node: tree_sitter::Node, source: &str, includes: &mut Vec<CIn
         }
     }
     if let Some(path) = path_str {
-        includes.push(CInclude { path, is_system });
+        includes.push(CInclude {
+            direct: is_quoted
+                && !path.starts_with('/')
+                && !path.contains(['\\', ':', '\n', '\r'])
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "translation_unit"),
+            path,
+            is_system,
+            start_byte: node.start_byte(),
+        });
     }
 }
 
@@ -403,7 +619,7 @@ fn emit_c_symbol<'a>(
     let path = file_source.path;
     let anchor = make_anchor(module, file_name, &sym.name);
     let span = node_to_span(sym.node, path);
-    let attrs = file_source.attributes(&format!("{:?}", sym.kind).to_lowercase(), &span);
+    let mut attrs = file_source.attributes(&format!("{:?}", sym.kind).to_lowercase(), &span);
     let mut blocks = Vec::new();
 
     if let Some(ref doc) = sym.doc_comment {
@@ -445,6 +661,12 @@ fn emit_c_symbol<'a>(
         if !calls.is_empty() {
             let (direct_calls, indirect_calls): (Vec<_>, Vec<_>) =
                 calls.iter().partition(|c| !c.indirect);
+            if !direct_calls.is_empty() {
+                let mut names: Vec<_> = direct_calls.iter().map(|c| c.callee.as_str()).collect();
+                names.sort_unstable();
+                names.dedup();
+                attrs.insert(C_DIRECT_CALLEES_ATTR.to_owned(), names.join("\n"));
+            }
             // `Callee` rows are also consumed as direct graph-edge evidence.
             // Keep known object invocations visible without making them eligible
             // to link to a same-named function in another translation unit.

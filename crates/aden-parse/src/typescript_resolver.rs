@@ -16,10 +16,16 @@
 use crate::extractor::{
     CodeSource, LanguageExtractor, infer_project_name_and_root, make_anchor, project_relative_file,
 };
-use crate::shadowing::ts_shadowed_calls;
+use crate::shadowing::{TsCallBindings, ts_call_bindings};
 use aden_core::{Block, Document, NodeType, Parameter, Result};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
+
+/// Module-document attribute encoding static TypeScript/JavaScript re-exports
+/// (`export { orig as name } from './mod'`, `export * from './mod'`,
+/// `export * as ns from './mod'`) as tab-separated lines:
+/// `<exported>\t<specifier>\t<original>`.
+pub const TS_REEXPORTS_ATTR: &str = "ts_reexports";
 
 /// Deep TypeScript / JavaScript extractor.
 pub struct TypeScriptResolver;
@@ -61,11 +67,28 @@ impl LanguageExtractor for TypeScriptResolver {
 
         let mut symbols: Vec<TsSymbol> = Vec::new();
         let mut imports: Vec<TsImport> = Vec::new();
-        walk_program(tree.root_node(), source, &mut symbols, &mut imports);
-
-        let shadowed = ts_shadowed_calls(
+        let mut reexports: Vec<TsReexport> = Vec::new();
+        walk_program(
             tree.root_node(),
             source,
+            &mut symbols,
+            &mut imports,
+            &mut reexports,
+        );
+
+        let resolve_const_aliases =
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ts")
+                        || ext.eq_ignore_ascii_case("tsx")
+                        || ext.eq_ignore_ascii_case("mts")
+                        || ext.eq_ignore_ascii_case("cts")
+                });
+        let call_bindings = ts_call_bindings(
+            tree.root_node(),
+            source,
+            resolve_const_aliases,
             |name| {
                 imports
                     .iter()
@@ -76,6 +99,11 @@ impl LanguageExtractor for TypeScriptResolver {
                     symbol.name == name
                         && matches!(symbol.node.kind(), "arrow_function" | "function_expression")
                 })
+            },
+            |node| {
+                symbols
+                    .iter()
+                    .any(|symbol| symbol.kind == NodeType::Function && symbol.node == node)
             },
         );
 
@@ -88,7 +116,7 @@ impl LanguageExtractor for TypeScriptResolver {
                 &file_source,
                 &symbols,
                 &imports,
-                &shadowed,
+                &call_bindings,
                 make_anchor(&proj_name, file_name, &sym.name),
             ) {
                 docs.push(doc);
@@ -104,7 +132,7 @@ impl LanguageExtractor for TypeScriptResolver {
         //   `const x = require('./lib')` → `./lib`
         // One edge per unique source path (multiple named imports from the same
         // module do not repeat the edge).
-        if !imports.is_empty() {
+        if !imports.is_empty() || !reexports.is_empty() {
             let mut seen: Vec<String> = Vec::new();
             let mut import_edges: Vec<String> = Vec::new();
             for imp in &imports {
@@ -113,16 +141,36 @@ impl LanguageExtractor for TypeScriptResolver {
                     import_edges.push(format!("edge::imports[{}]", imp.source_path));
                 }
             }
-            if !import_edges.is_empty() {
+            let mut attributes = HashMap::new();
+            if !reexports.is_empty() {
+                let mut encoded: Vec<String> = reexports
+                    .iter()
+                    .map(|re| {
+                        format!(
+                            "{}\t{}\t{}",
+                            re.exported_name, re.source_path, re.original_name
+                        )
+                    })
+                    .collect();
+                encoded.sort();
+                encoded.dedup();
+                attributes.insert(TS_REEXPORTS_ATTR.to_string(), encoded.join("\n"));
+            }
+            if !import_edges.is_empty() || !attributes.is_empty() {
                 let file_anchor = make_anchor(&proj_name, file_name, "");
+                let blocks = if import_edges.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Block::Listing {
+                        language: None,
+                        code: import_edges.join("\n"),
+                    }]
+                };
                 let file_doc = Document {
                     anchor: file_anchor,
                     node_type: NodeType::Module,
-                    attributes: Default::default(),
-                    blocks: vec![Block::Listing {
-                        language: None,
-                        code: import_edges.join("\n"),
-                    }],
+                    attributes,
+                    blocks,
                     source_span: None,
                     metadata: None,
                     confidence: 0.85,
@@ -143,6 +191,13 @@ struct TsImport {
 }
 
 #[derive(Debug)]
+struct TsReexport {
+    exported_name: String, // "*" for wildcard `export * from '...'`
+    source_path: String,   // raw module specifier
+    original_name: String, // "*" for wildcard / `export * as ns from '...'`
+}
+
+#[derive(Debug)]
 struct TsSymbol<'a> {
     name: String,
     kind: NodeType,
@@ -158,13 +213,14 @@ fn walk_program<'a>(
     source: &str,
     symbols: &mut Vec<TsSymbol<'a>>,
     imports: &mut Vec<TsImport>,
+    reexports: &mut Vec<TsReexport>,
 ) {
     // A flat generated union can be tens of thousands of AST levels deep.
     // Keep both walks off the native stack, including on Rayon parser threads.
     let mut pending = vec![node];
     while let Some(node) = pending.pop() {
         let start = pending.len();
-        visit_program_node(node, source, symbols, imports, &mut pending);
+        visit_program_node(node, source, symbols, imports, reexports, &mut pending);
         // Pop the newly scheduled children in their original source order.
         pending[start..].reverse();
     }
@@ -175,6 +231,7 @@ fn visit_program_node<'a>(
     source: &str,
     symbols: &mut Vec<TsSymbol<'a>>,
     imports: &mut Vec<TsImport>,
+    reexports: &mut Vec<TsReexport>,
     pending: &mut Vec<tree_sitter::Node<'a>>,
 ) {
     if !node.is_named() {
@@ -216,6 +273,7 @@ fn visit_program_node<'a>(
             extract_require_statement(node, source, imports);
         }
         "export_statement" | "export_declaration" => {
+            extract_reexport_statement(node, source, reexports);
             // If the export wraps a declaration, unwrap and mark as exported.
             // We extract the declaration here and then visit its *children*
             // (not the declaration node itself) to catch nested symbols such as
@@ -452,6 +510,98 @@ fn extract_ts_params(node: tree_sitter::Node, source: &str) -> Vec<Parameter> {
     params
 }
 
+fn extract_reexport_statement(
+    node: tree_sitter::Node,
+    source: &str,
+    reexports: &mut Vec<TsReexport>,
+) {
+    let Some(source_node) = node.child_by_field_name("source") else {
+        return;
+    };
+    let source_path = node_text(source_node, source)
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string();
+    if source_path.is_empty() {
+        return;
+    }
+    // Skip `export type { ... } from '...'` and `export type * from '...'`.
+    let mut cursor = node.walk();
+    let is_type_only = node.children(&mut cursor).any(|c| c.kind() == "type")
+        || node_text(node, source)
+            .trim_start()
+            .strip_prefix("export")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix("type"))
+            .is_some_and(|after| {
+                after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '*'))
+            });
+    if is_type_only {
+        return;
+    }
+
+    let mut has_star = false;
+    let mut has_clause_or_ns = false;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "*" => {
+                has_star = true;
+            }
+            "namespace_export" => {
+                has_clause_or_ns = true;
+                let mut ns_cursor = child.walk();
+                if let Some(id) = child
+                    .named_children(&mut ns_cursor)
+                    .find(|n| n.kind() == "identifier")
+                {
+                    reexports.push(TsReexport {
+                        exported_name: node_text(id, source).to_string(),
+                        source_path: source_path.clone(),
+                        original_name: "*".to_string(),
+                    });
+                }
+            }
+            "export_clause" => {
+                has_clause_or_ns = true;
+                let mut clause_cursor = child.walk();
+                for spec in child.children(&mut clause_cursor) {
+                    if spec.kind() != "export_specifier" {
+                        continue;
+                    }
+                    let mut spec_cursor = spec.walk();
+                    if spec.children(&mut spec_cursor).any(|c| c.kind() == "type") {
+                        continue;
+                    }
+                    let Some(orig_node) = spec.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let original = node_text(orig_node, source).to_string();
+                    let exported = spec
+                        .child_by_field_name("alias")
+                        .map(|n| node_text(n, source).to_string())
+                        .unwrap_or_else(|| original.clone());
+                    if !original.is_empty() && !exported.is_empty() {
+                        reexports.push(TsReexport {
+                            exported_name: exported,
+                            source_path: source_path.clone(),
+                            original_name: original,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_star && !has_clause_or_ns {
+        reexports.push(TsReexport {
+            exported_name: "*".to_string(),
+            source_path,
+            original_name: "*".to_string(),
+        });
+    }
+}
+
 fn extract_import_statement(node: tree_sitter::Node, source: &str, imports: &mut Vec<TsImport>) {
     let source_node = node.child_by_field_name("source");
     let source_path = source_node
@@ -621,7 +771,7 @@ fn emit_ts_symbol<'a>(
     file_source: &CodeSource<'_>,
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
     anchor: String,
 ) -> Option<Document> {
     let span = node_to_span(sym.node, file_source.path);
@@ -746,7 +896,7 @@ fn emit_ts_symbol<'a>(
         all_symbols,
         imports,
         enclosing_class,
-        shadowed,
+        call_bindings,
     );
     if !calls.is_empty() {
         let call_rows: Vec<Vec<String>> = calls
@@ -819,7 +969,7 @@ fn resolve_ts_call_sites<'a>(
     all_symbols: &[TsSymbol<'a>],
     imports: &[TsImport],
     enclosing_class: Option<&str>,
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
 ) -> Vec<TsCallSite> {
     let mut calls = Vec::new();
     enum Step<'a> {
@@ -831,7 +981,8 @@ fn resolve_ts_call_sites<'a>(
         let node = match step {
             Step::Visit(node) => node,
             Step::Call(func) => {
-                let callee = resolve_ts_callee(func, source, imports, enclosing_class, shadowed);
+                let callee =
+                    resolve_ts_callee(func, source, imports, enclosing_class, call_bindings);
                 if callee.len() >= 2 && !is_ts_std_noise(&callee) {
                     let line = func.start_position().row + 1;
                     calls.push(TsCallSite { callee, line });
@@ -882,7 +1033,7 @@ fn resolve_ts_callee(
     source: &str,
     imports: &[TsImport],
     enclosing_class: Option<&str>,
-    shadowed: &HashSet<usize>,
+    call_bindings: &TsCallBindings,
 ) -> String {
     while node.kind() == "call_expression" {
         let Some(func) = node.child_by_field_name("function") else {
@@ -893,8 +1044,11 @@ fn resolve_ts_callee(
     match node.kind() {
         "identifier" => {
             let name = node_text(node, source);
-            if shadowed.contains(&node.start_byte()) {
+            if call_bindings.shadowed.contains(&node.start_byte()) {
                 return String::new();
+            }
+            if let Some(target) = call_bindings.aliases.get(&node.start_byte()) {
+                return target.clone();
             }
             // Try import resolution
             for imp in imports {

@@ -396,40 +396,355 @@ fn extract_import_from_statement<'a>(
         rel_parts.join("")
     };
 
-    // Collect each `name` / `alias` pair.
-    //
-    // Tree-sitter Python emits imported names as `dotted_name` or `identifier`
-    // children of `import_from_statement`.  The module path also appears as a
-    // `dotted_name` child.  Distinguish them by ID: skip the node that was
-    // already used as `module_name`, then treat the remaining `dotted_name` and
-    // bare `identifier` children as imported names.
-    let module_name_id = node.child_by_field_name("module_name").map(|n| n.id());
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if Some(child.id()) == module_name_id {
-            continue;
-        }
-        if child.kind() == "dotted_name" || child.kind() == "identifier" {
-            let original_name = node_text(child, source).to_string();
-            if original_name.is_empty() {
+    for child in node.children_by_field_name("name", &mut cursor) {
+        let (name, alias) = if child.kind() == "aliased_import" {
+            let Some(name) = child.child_by_field_name("name") else {
                 continue;
-            }
-            // For `as`-aliased imports the identifier is the local name, and
-            // the call-resolution path already re-checks aliases. Keep
-            // original_name as the imported symbol name for edge emission.
-            let local = original_name
-                .split('.')
-                .next()
-                .unwrap_or(&original_name)
-                .to_string();
-            ctx.imports.push(ImportBinding {
-                local_name: local,
-                module_path: module_path.clone(),
-                original_name: Some(original_name),
-            });
-        }
-        // alias children handled by walking further
+            };
+            (name, child.child_by_field_name("alias"))
+        } else {
+            (child, None)
+        };
+        let original_name = node_text(name, source);
+        let local_name = alias
+            .map(|alias| node_text(alias, source))
+            .unwrap_or_else(|| original_name.split('.').next().unwrap_or(original_name));
+        ctx.imports.push(ImportBinding {
+            local_name: local_name.to_string(),
+            module_path: module_path.clone(),
+            original_name: Some(original_name.to_string()),
+        });
     }
+}
+
+/// Read explicit re-exports whose names have no other static module bindings.
+/// A wildcard import makes the initializer opaque because it can rebind any name.
+/// Runtime mutations from imported helpers are outside this static analysis.
+/// Direct access to the current module through sys.modules is opaque, as are calls
+/// named like namespace builtins, including qualified calls and calls with arguments.
+/// General control flow, including top-level try blocks and type-checking else blocks, is opaque.
+pub fn static_package_reexports(source: &str) -> Result<Vec<(String, String)>> {
+    // Re-exports can only originate from an `import` statement; skip tree-sitter
+    // setup for empty or comment-only package initializers.
+    if !source.contains("import") {
+        return Ok(Vec::new());
+    }
+    let language =
+        crate::get_ts_language("python").map_err(|e| aden_core::Error::Parse(e.to_string()))?;
+    let Some(tree) = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+        .map_err(|e| aden_core::Error::Parse(e.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut other_bindings = HashSet::new();
+    if !scan_initializer_mutations(root, source, &mut other_bindings) {
+        return Ok(Vec::new());
+    }
+    let mut ctx = ExtractionContext {
+        symbols: Vec::new(),
+        imports: Vec::new(),
+        shadowed_calls: HashSet::new(),
+    };
+    let mut statements: Vec<_> = root
+        .named_children(&mut cursor)
+        .map(|node| (node, true))
+        .collect();
+    while let Some((statement, unconditional)) = statements.pop() {
+        let statement = if statement.kind() == "expression_statement" {
+            statement.named_child(0).unwrap_or(statement)
+        } else {
+            statement
+        };
+        let kind = statement.kind();
+        if kind == "import_from_statement"
+            && statement
+                .named_children(&mut statement.walk())
+                .any(|node| node.kind() == "wildcard_import")
+        {
+            return Ok(Vec::new());
+        }
+        match kind {
+            "import_from_statement" if unconditional => {
+                extract_import_from_statement(statement, source, &mut ctx);
+            }
+            "future_import_statement" | "import_statement" | "import_from_statement" => {
+                let mut cursor = statement.walk();
+                for imported in statement.children_by_field_name("name", &mut cursor) {
+                    let binding = if imported.kind() == "aliased_import" {
+                        imported
+                            .child_by_field_name("alias")
+                            .map(|name| node_text(name, source))
+                    } else {
+                        node_text(imported, source).split('.').next()
+                    };
+                    other_bindings.extend(binding);
+                }
+            }
+            "comment" => {}
+            "string" if plain_string(statement) => {}
+            "call" => {}
+            "if_statement"
+                if statement
+                    .child_by_field_name("condition")
+                    .is_some_and(|condition| {
+                        matches!(
+                            node_text(condition, source),
+                            "TYPE_CHECKING" | "typing.TYPE_CHECKING"
+                        )
+                    })
+                    && statement.child_by_field_name("alternative").is_none() =>
+            {
+                let Some(block) = statement.child_by_field_name("consequence") else {
+                    return Ok(Vec::new());
+                };
+                statements.extend(
+                    block
+                        .named_children(&mut block.walk())
+                        .map(|node| (node, false)),
+                );
+            }
+            "assignment" | "augmented_assignment" => {
+                let mut assignment = statement;
+                loop {
+                    let Some(left) = assignment.child_by_field_name("left") else {
+                        return Ok(Vec::new());
+                    };
+                    if !add_assignment_bindings(left, source, &mut other_bindings) {
+                        return Ok(Vec::new());
+                    }
+                    let Some(next) = assignment
+                        .child_by_field_name("right")
+                        .filter(|right| right.kind() == "assignment")
+                    else {
+                        break;
+                    };
+                    assignment = next;
+                }
+            }
+            "function_definition" | "class_definition" | "decorated_definition" => {
+                let definition = statement
+                    .child_by_field_name("definition")
+                    .unwrap_or(statement);
+                let Some(name) = definition.child_by_field_name("name") else {
+                    return Ok(Vec::new());
+                };
+                if node_text(name, source) == "__getattr__" {
+                    return Ok(Vec::new());
+                }
+                other_bindings.insert(node_text(name, source));
+            }
+            _ => return Ok(Vec::new()),
+        }
+    }
+    ctx.imports
+        .sort_unstable_by(|a, b| a.local_name.cmp(&b.local_name));
+    Ok(ctx
+        .imports
+        .chunk_by(|a, b| a.local_name == b.local_name)
+        .filter_map(|bindings| {
+            let unique = unique_import(bindings, &bindings[0].local_name).ok()??;
+            if other_bindings.contains(unique.local_name.as_str()) {
+                return None;
+            }
+            let original = unique.original_name.as_deref()?;
+            Some((
+                unique.local_name.clone(),
+                import_target(&unique.module_path, original),
+            ))
+        })
+        .collect())
+}
+
+fn add_assignment_bindings<'a>(
+    target: tree_sitter::Node<'a>,
+    source: &'a str,
+    bindings: &mut HashSet<&'a str>,
+) -> bool {
+    let mut pending = vec![target];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" => {
+                bindings.insert(node_text(node, source));
+            }
+            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
+                pending.extend(node.named_children(&mut node.walk()));
+            }
+            "comment" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Find bindings and opaque namespace access even inside an expression or nested definition.
+fn scan_initializer_mutations<'a>(
+    root: tree_sitter::Node<'a>,
+    source: &'a str,
+    bindings: &mut HashSet<&'a str>,
+) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "global_statement" => bindings.extend(
+                node.named_children(&mut node.walk())
+                    .filter(|name| name.kind() == "identifier")
+                    .map(|name| node_text(name, source)),
+            ),
+            "named_expression" => {
+                let Some(name) = node.child_by_field_name("name") else {
+                    return false;
+                };
+                bindings.insert(node_text(name, source));
+            }
+            "subscript" if accesses_current_module(node, source) => return false,
+            "call" => {
+                if let Some(function) = node.child_by_field_name("function") {
+                    let callee = function
+                        .child_by_field_name("attribute")
+                        .unwrap_or(function);
+                    if matches!(
+                        node_text(callee, source),
+                        "globals" | "vars" | "locals" | "setattr" | "delattr" | "exec" | "eval"
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        pending.extend(node.named_children(&mut node.walk()));
+    }
+    true
+}
+
+fn accesses_current_module(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let Some(value) = node
+        .child_by_field_name("value")
+        .filter(|value| value.kind() == "attribute")
+    else {
+        return false;
+    };
+    value
+        .child_by_field_name("object")
+        .is_some_and(|object| node_text(object, source) == "sys")
+        && value
+            .child_by_field_name("attribute")
+            .is_some_and(|name| node_text(name, source) == "modules")
+        && node
+            .child_by_field_name("subscript")
+            .is_some_and(|key| node_text(key, source) == "__name__")
+}
+
+fn plain_string(node: tree_sitter::Node<'_>) -> bool {
+    node.kind() == "string"
+        && node
+            .named_children(&mut node.walk())
+            .all(|part| part.kind() != "interpolation")
+}
+
+/// Read a single literal default package directory from a top-level setup() call.
+pub fn static_setup_package_root(source: &str) -> Result<Option<String>> {
+    let language =
+        crate::get_ts_language("python").map_err(|e| aden_core::Error::Parse(e.to_string()))?;
+    let Some(tree) = crate::tree_sitter_common::parse_with_ts_language(&language, source)
+        .map_err(|e| aden_core::Error::Parse(e.to_string()))?
+        .filter(|tree| !tree.root_node().has_error())
+    else {
+        return Ok(None);
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let mut setups = root.named_children(&mut cursor).filter_map(|statement| {
+        let call = if statement.kind() == "expression_statement" {
+            statement.named_child(0)?
+        } else {
+            statement
+        };
+        if call.kind() != "call" {
+            return None;
+        }
+        let function = node_text(call.child_by_field_name("function")?, source);
+        matches!(function, "setup" | "setuptools.setup")
+            .then(|| call.child_by_field_name("arguments"))
+            .flatten()
+    });
+    let Some(arguments) = setups.next().filter(|_| setups.next().is_none()) else {
+        return Ok(None);
+    };
+    let mut cursor = arguments.walk();
+    let mut mappings = arguments
+        .named_children(&mut cursor)
+        .filter_map(|argument| {
+            let name = argument.child_by_field_name("name")?;
+            (argument.kind() == "keyword_argument" && node_text(name, source) == "package_dir")
+                .then(|| argument.child_by_field_name("value"))
+                .flatten()
+        });
+    let Some(mapping) = mappings
+        .next()
+        .filter(|mapping| mapping.kind() == "dictionary" && mappings.next().is_none())
+    else {
+        return Ok(None);
+    };
+    let mut cursor = mapping.walk();
+    let mut pairs = mapping
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() != "comment");
+    let Some(pair) = pairs.next().filter(|_| pairs.next().is_none()) else {
+        return Ok(None);
+    };
+    let key = pair
+        .child_by_field_name("key")
+        .map(|key| node_text(key, source));
+    if !matches!(key, Some("''" | "\"\"")) {
+        return Ok(None);
+    }
+    let Some(value) = pair
+        .child_by_field_name("value")
+        .filter(|value| value.kind() == "string")
+    else {
+        return Ok(None);
+    };
+    let literal = node_text(value, source);
+    let path = literal
+        .strip_prefix('\'')
+        .and_then(|value| value.strip_suffix('\''))
+        .or_else(|| {
+            literal
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+        });
+    Ok(path
+        .filter(|path| !path.contains(['\'', '"', '\\', '\n', '\r']))
+        .map(str::to_owned))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConflictingImports;
+
+/// Identical imports agree across scopes and branches. Different targets remain ambiguous.
+fn unique_import<'a>(
+    imports: &'a [ImportBinding],
+    name: &str,
+) -> std::result::Result<Option<&'a ImportBinding>, ConflictingImports> {
+    let mut matches = imports.iter().filter(|binding| binding.local_name == name);
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.any(|other| {
+        other.module_path != first.module_path || other.original_name != first.original_name
+    }) {
+        return Err(ConflictingImports);
+    }
+    Ok(Some(first))
+}
+
+fn import_target(module: &str, original: &str) -> String {
+    let separator = if module.ends_with('.') { "" } else { "." };
+    format!("{module}{separator}{original}")
 }
 
 fn find_alias(node: tree_sitter::Node, source: &str) -> Option<String> {
@@ -551,7 +866,10 @@ fn emit_symbol_document<'a>(
     if !calls.is_empty() {
         let call_rows: Vec<Vec<String>> = calls
             .iter()
-            .map(|c| vec![c.callee.clone(), c.line.to_string()])
+            .map(|c| {
+                let callee = c.callee.strip_prefix("py-import:").unwrap_or(&c.callee);
+                vec![callee.to_string(), c.line.to_string()]
+            })
             .collect();
         blocks.push(Block::Table(aden_core::Table {
             headers: vec!["Callee".to_string(), "Line".to_string()],
@@ -680,15 +998,18 @@ fn resolve_callee<'a>(
                 return String::new();
             }
             let name = node_text(node, source).trim().to_string();
-            // Try to resolve via imports.
-            for imp in &ctx.imports {
-                if imp.local_name == name {
-                    return format!(
-                        "{}.{}",
-                        imp.module_path,
-                        imp.original_name.as_ref().unwrap_or(&imp.local_name)
-                    );
+            let Ok(import) = unique_import(&ctx.imports, &name) else {
+                return String::new();
+            };
+            if let Some(imp) = import {
+                if let Some(original) = &imp.original_name {
+                    return format!("py-import:{}", import_target(&imp.module_path, original));
                 }
+                return format!(
+                    "{}.{}",
+                    imp.module_path,
+                    imp.original_name.as_ref().unwrap_or(&imp.local_name)
+                );
             }
             // Local symbol?
             if ctx.symbols.iter().any(|s| s.name == name) {
@@ -872,6 +1193,117 @@ fn apply_module_entry_mapping_python(rel: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn python_static_reexports_reject_initializer_overwrites() {
+        for overwrite in [
+            "globals().update(target=replacement)",
+            "globals().__setitem__('target', replacement)",
+            "setattr(sys.modules[__name__], 'target', replacement)",
+            "def _patch():\n    global target\n    target = replacement\n_patch()",
+            "builtins.exec('target = replacement')",
+            "_x = (target := replacement)",
+            "_x = globals().update(target=replacement)",
+            "builtins.vars().update(target=replacement)",
+            "builtins.locals().update(target=replacement)",
+            "builtins.eval('globals().clear()')",
+            "sys.modules[__name__].__dict__.update(target=None)",
+            "def patch():\n    sys.modules[__name__].target = None\npatch()",
+            "def patch():\n    sys.modules[__name__].__dict__['target'] = None\npatch()",
+        ] {
+            let source = format!("from .helpers import target\n{overwrite}\n");
+            assert!(
+                static_package_reexports(&source).unwrap().is_empty(),
+                "{overwrite}"
+            );
+        }
+        assert_eq!(
+            static_package_reexports(
+                "from .helpers import target, keep\n_x = (target := replacement)\n"
+            )
+            .unwrap(),
+            [("keep".to_owned(), ".helpers.keep".to_owned())],
+        );
+    }
+
+    #[test]
+    fn python_static_layout_and_export_metadata() {
+        let setup = "from setuptools import setup\nsetup(package_dir={'': 'src'})\n";
+        let exports = "from __future__ import annotations\nfrom .helpers import target\n__all__ = ['target']\n__version__ = '1.0'\n";
+        assert_eq!(
+            static_setup_package_root(setup).unwrap().as_deref(),
+            Some("src")
+        );
+        assert_eq!(
+            static_package_reexports(exports).unwrap(),
+            [("target".to_owned(), ".helpers.target".to_owned())]
+        );
+        assert_eq!(
+            static_setup_package_root("setup(package_dir=get_layout())\n").unwrap(),
+            None
+        );
+        assert!(
+            static_package_reexports("from .helpers import target\ntarget = other\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            static_package_reexports("from .helpers import target\nfrom .other import *\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            static_package_reexports(concat!(
+                "from .helpers import target, keep\n",
+                "target, extra = 1, 2\n",
+                "if TYPE_CHECKING:\n    from typing import Any\n",
+            ))
+            .unwrap(),
+            [("keep".to_owned(), ".helpers.keep".to_owned())],
+        );
+    }
+
+    #[test]
+    fn python_import_call_records_are_independent_of_package_layout() {
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join("pyproject.toml");
+        let source = "from pkg.helpers import target as absolute\n\
+                      from .helpers import target as relative\n\
+                      def run(): return absolute(), relative()\n\
+                      def shadowed(absolute): return absolute()\n";
+        for (layout, manifest) in [
+            ("src/pkg", "[project]\nname = 'src-layout'\n"),
+            (
+                "vendor/actual",
+                "[tool.setuptools.package-dir]\npkg = 'vendor/actual'\n",
+            ),
+        ] {
+            fs::write(&config, manifest).unwrap();
+            let path = project.path().join(layout).join("app.py");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, source).unwrap();
+            let docs = PythonResolver::new()
+                .extract_documents(source, &path)
+                .unwrap();
+            let calls: Vec<_> = docs
+                .iter()
+                .flat_map(|doc| &doc.blocks)
+                .filter_map(|block| match block {
+                    Block::Listing { code, .. } => Some(code.lines()),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|line| line.starts_with("edge::calls["))
+                .collect();
+            assert_eq!(
+                calls,
+                [
+                    "edge::calls[py-import:pkg.helpers.target]",
+                    "edge::calls[py-import:.helpers.target]",
+                ],
+            );
+        }
+    }
 
     /// Gap 7: __init__.py should map its file component to the parent directory
     /// path, representing the Python package it defines.
